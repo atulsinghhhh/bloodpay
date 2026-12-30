@@ -1,0 +1,167 @@
+namespace ledger
+
+// Model checking the hold lifecycle with `verify`.
+//
+// Scenario: a wallet (credit-normal, no_negative) holds 10. A hold of 3 against it expires at
+// time 3. The model is a tiny pure state machine; `verify` explores EVERY reachable state, then
+// replays every edge against the real `Ledger` and compares what the ledger reports with what the
+// model predicts. Actions: advance the clock, post the full 3, post 1 (partial), try to post 4
+// (more than held), void, and a competing spend of 8 (possible only if the held 3 is free).
+//
+// Expiry is lazy, exactly as in the ledger: ticking only moves the clock; the next command
+// applies any due expiry first, even if that command is then refused.
+
+@derive(Copy, Eq, Hash, Show)
+priv struct HS {
+    /// 0 pending, 1 posted, 2 voided, 3 expired
+    st: u64
+    posted: u64
+    now: u64
+    /// wallet balance
+    bal: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum HA { Tick, PostFull, PostPartial, PostOver, Void, Spend }
+
+@derive(Copy)
+priv struct HoldModel {}
+
+priv fn lazy_expire(s: HS) -> HS {
+    if s.st == 0 && s.now >= 3 { HS { st: 3, posted: s.posted, now: s.now, bal: s.bal } } else { s }
+}
+
+priv fn reserved(s: HS) -> u64 { if s.st == 0 { 3 } else { 0 } }
+
+impl verify.Model<HS, HA> for HoldModel {
+    fn init(m: HoldModel, mut out: Vec<HS>) {
+        out.push(HS { st: 0, posted: 0, now: 0, bal: 10 })
+    }
+
+    fn actions(m: HoldModel, s: HS, mut out: Vec<HA>) {
+        out.push(HA.Tick)
+        out.push(HA.PostFull)
+        out.push(HA.PostPartial)
+        out.push(HA.PostOver)
+        out.push(HA.Void)
+        out.push(HA.Spend)
+    }
+
+    fn step(m: HoldModel, s: HS, a: HA) -> Option<HS> {
+        if a == HA.Tick {
+            if s.now >= 5 { return .None }
+            return .Some(HS { st: s.st, posted: s.posted, now: s.now + 1, bal: s.bal })
+        }
+        // every command first applies any expiry that is due, even one that is then refused
+        let e = lazy_expire(s)
+        let done: Option<HS> = command(e, a)
+        if done is .Some(x) { return .Some(x) }
+        // refused: the state still changes if an expiry was just applied; otherwise nothing happened
+        if e != s { return .Some(e) }
+        .None
+    }
+}
+
+/// The command itself, on a state whose due expiry has already been applied. `.None` = refused.
+priv fn command(e: HS, a: HA) -> Option<HS> {
+    if a == HA.PostFull {
+        if e.st != 0 { return .None }
+        return .Some(HS { st: 1, posted: 3, now: e.now, bal: e.bal - 3 })
+    }
+    if a == HA.PostPartial {
+        if e.st != 0 { return .None }
+        return .Some(HS { st: 1, posted: 1, now: e.now, bal: e.bal - 1 })
+    }
+    if a == HA.PostOver { return .None }          // 4 > 3 held: always refused
+    if a == HA.Void {
+        if e.st != 0 { return .None }
+        return .Some(HS { st: 2, posted: 0, now: e.now, bal: e.bal })
+    }
+    // Spend 8: allowed only when available (balance minus what is still reserved) covers it
+    if e.bal >= 8 + reserved(e) {
+        return .Some(HS { st: e.st, posted: e.posted, now: e.now, bal: e.bal - 8 })
+    }
+    .None
+}
+
+impl verify.Named<HA> for HoldModel {
+    fn action_name(m: HoldModel, a: HA) -> str { "${a}" }
+}
+
+/// The real ledger, driven by the same actions.
+priv struct HoldSut { l: Ledger, now: u64, n: u64 }
+
+priv fn fixture() -> Ledger fails { Error } {
+    let l = Ledger.new([5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5])
+    Ledger.open_account(mut l, "o1", "cash", money.Currency.INR, .Debit, false, 0)?
+    Ledger.open_account(mut l, "o2", "wallet", money.Currency.INR, .Credit, true, 0)?
+    Ledger.open_account(mut l, "o3", "revenue", money.Currency.INR, .Credit, false, 0)?
+    Ledger.post(mut l, "dep", [Entry { account: 1, amount: 10 }, Entry { account: 2, amount: -10 }], "", 0)?
+    Ledger.hold(mut l, "hold", 2, 3, 3, 3, 0)?
+    l
+}
+
+impl verify.Sut<HS, HA> for HoldSut {
+    fn reset(mut sut: HoldSut) {
+        sut.l = fixture() ?? Ledger.new([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        sut.now = 0
+        sut.n = 0
+    }
+
+    fn apply(mut sut: HoldSut, a: HA) fails { verify.Refused } {
+        sut.n += 1
+        let k = "k${sut.n}"
+        let before = verify.Sut.observe(sut)
+        let ok = if a == HA.Tick {
+            if sut.now >= 5 { false } else { sut.now += 1; true }
+        } else if a == HA.PostFull {
+            (try { Ledger.post_hold(mut sut.l, k, 1, 3, sut.now)? }) is .Ok(_)
+        } else if a == HA.PostPartial {
+            (try { Ledger.post_hold(mut sut.l, k, 1, 1, sut.now)? }) is .Ok(_)
+        } else if a == HA.PostOver {
+            (try { Ledger.post_hold(mut sut.l, k, 1, 4, sut.now)? }) is .Ok(_)
+        } else if a == HA.Void {
+            (try { Ledger.void_hold(mut sut.l, k, 1, sut.now)? }) is .Ok(_)
+        } else {
+            (try { Ledger.post(mut sut.l, k, [Entry { account: 2, amount: 8 }, Entry { account: 1, amount: -8 }], "", sut.now)? }) is .Ok(_)
+        }
+        // A refused command changes nothing, except that a hold already due is expired first.
+        if !ok && verify.Sut.observe(sut) == before { fail verify.Refused {} }
+    }
+
+    fn observe(sut: HoldSut) -> HS {
+        let h = Ledger.get_hold(sut.l, 1) ?? Hold {
+            id: 0, debit: 0, credit: 0, amount: 0, placed_at: 0, expires_at: 0, state: .Pending, posted: 0, resolved_at: 0
+        }
+        let st = match h.state { .Pending => 0, .Posted => 1, .Voided => 2, .Expired => 3 }
+        let bal = (Ledger.balance(sut.l, 2) ?? money.Money.new(0, money.Currency.INR)).minor
+        HS { st, posted: h.posted.to_u64(), now: sut.now, bal: bal.to_u64() }
+    }
+}
+
+test "hold model: every reachable state is explored and the real ledger conforms on every edge" {
+    let sp = verify.spec<HoldModel, HS, HA>(HoldModel {})
+    let g = sp.explore(verify.ExploreOptions {})
+    // (explore itself asserts the walk was exhaustive: Proved, not Bounded)
+    let sut = HoldSut { l: fixture()?, now: 0, n: 0 }
+    sp.conform(g, mut sut, verify.ConformOptions {})
+}
+
+test "hold model: invariants hold in every reachable state" {
+    let sp = verify.spec<HoldModel, HS, HA>(HoldModel {})
+    let g = sp.explore(verify.ExploreOptions {})
+    let i: u64 = 0
+    let seen_expired_then_spend = false
+    let n: u64 = 0
+    while g.get_cloned(i) is .Some(s) {
+        n += 1
+        assert s.posted <= 3                          // a post can never exceed the held amount
+        assert s.bal <= 10                            // money is never created
+        assert (s.st == 1) == (s.posted > 0)          // posted amount only in the Posted state
+        if s.st == 3 && s.bal == 2 { seen_expired_then_spend = true }
+        i += 1
+    }
+    assert n > 20
+    // the freed-by-expiry spend is reachable: expired hold, then the competing 8 succeeded
+    assert seen_expired_then_spend
+}

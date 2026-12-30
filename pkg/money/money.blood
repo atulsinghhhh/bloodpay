@@ -1,0 +1,177 @@
+namespace money
+
+// Money is an integer count of minor units (paise, cents) plus a currency.
+// There is no floating point anywhere in this package. Every operation that can
+// overflow or mix currencies fails with `money.Error` instead of wrapping.
+
+/// Why a money operation was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Overflow
+    DivisionByZero
+    CurrencyMismatch
+    UnknownCurrency
+    InvalidAmount
+    InvalidRatio
+}
+
+/// ISO 4217 currencies BloodPay knows. Adding one means adding it to every match below.
+@derive(Copy, Eq, Show)
+pub enum Currency { INR, USD, EUR, GBP, JPY, AED, SGD, AUD, CAD, CHF, CNY, HKD, KWD, BHD }
+
+/// Three-letter ISO code.
+pub fn Currency.code(c: Currency) -> str {
+    match c {
+        .INR => "INR"
+        .USD => "USD"
+        .EUR => "EUR"
+        .GBP => "GBP"
+        .JPY => "JPY"
+        .AED => "AED"
+        .SGD => "SGD"
+        .AUD => "AUD"
+        .CAD => "CAD"
+        .CHF => "CHF"
+        .CNY => "CNY"
+        .HKD => "HKD"
+        .KWD => "KWD"
+        .BHD => "BHD"
+    }
+}
+
+/// Number of decimal digits in the minor unit (ISO 4217): 2 for INR, 0 for JPY, 3 for KWD.
+pub fn Currency.exponent(c: Currency) -> u8 {
+    match c {
+        .JPY => 0
+        .KWD => 3
+        .BHD => 3
+        _ => 2
+    }
+}
+
+/// Display symbol, or "" when the code should be shown instead.
+pub fn Currency.symbol(c: Currency) -> str {
+    match c {
+        .INR => "₹"
+        .USD => "$"
+        .EUR => "€"
+        .GBP => "£"
+        .JPY => "¥"
+        _ => ""
+    }
+}
+
+/// Look up a currency by its exact upper-case ISO code.
+pub fn Currency.from_code(code: str) -> Currency fails { Error } {
+    if code == "INR" { return .INR }
+    if code == "USD" { return .USD }
+    if code == "EUR" { return .EUR }
+    if code == "GBP" { return .GBP }
+    if code == "JPY" { return .JPY }
+    if code == "AED" { return .AED }
+    if code == "SGD" { return .SGD }
+    if code == "AUD" { return .AUD }
+    if code == "CAD" { return .CAD }
+    if code == "CHF" { return .CHF }
+    if code == "CNY" { return .CNY }
+    if code == "HKD" { return .HKD }
+    if code == "KWD" { return .KWD }
+    if code == "BHD" { return .BHD }
+    fail .UnknownCurrency
+}
+
+/// 10 to the power of the currency's exponent.
+pub fn Currency.minor_per_major(c: Currency) -> u64 {
+    let e = Currency.exponent(c)
+    let p: u64 = 1
+    for _i in 0..e.to_u64() { p = p * 10 }
+    p
+}
+
+/// An exact amount: `minor` units of `currency`. Negative values are allowed (refunds, debits).
+@derive(Copy, Eq, Show)
+pub struct Money { minor: i64, currency: Currency }
+
+pub fn Money.new(minor: i64, currency: Currency) -> Money {
+    Money { minor, currency }
+}
+
+pub fn Money.zero(currency: Currency) -> Money {
+    Money { minor: 0, currency }
+}
+
+pub fn Money.is_zero(m: Money) -> bool { m.minor == 0 }
+pub fn Money.is_negative(m: Money) -> bool { m.minor < 0 }
+pub fn Money.is_positive(m: Money) -> bool { m.minor > 0 }
+
+// ── checked integer helpers (std failures mapped to money.Error) ─────────────
+
+priv fn add_i64(a: i64, b: i64) -> i64 fails { Error } {
+    try { std.i64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn sub_i64(a: i64, b: i64) -> i64 fails { Error } {
+    try { std.i64.checked_sub(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn mul_i64(a: i64, b: i64) -> i64 fails { Error } {
+    try { std.i64.checked_mul(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn add_u64(a: u64, b: u64) -> u64 fails { Error } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn same_currency(a: Money, b: Money) -> () fails { Error } {
+    if a.currency != b.currency { fail .CurrencyMismatch }
+}
+
+// ── arithmetic ───────────────────────────────────────────────────────────────
+
+/// a + b. Fails on different currencies or overflow.
+pub fn Money.add(a: Money, b: Money) -> Money fails { Error } {
+    same_currency(a, b)?
+    Money { minor: add_i64(a.minor, b.minor)?, currency: a.currency }
+}
+
+/// a - b. Fails on different currencies or overflow.
+pub fn Money.sub(a: Money, b: Money) -> Money fails { Error } {
+    same_currency(a, b)?
+    Money { minor: sub_i64(a.minor, b.minor)?, currency: a.currency }
+}
+
+/// -m. Fails only for the most negative i64.
+pub fn Money.neg(m: Money) -> Money fails { Error } {
+    Money { minor: sub_i64(0, m.minor)?, currency: m.currency }
+}
+
+/// |m|. Fails only for the most negative i64.
+pub fn Money.abs(m: Money) -> Money fails { Error } {
+    if m.minor < 0 { return Money.neg(m)? }
+    m
+}
+
+/// m * k for a whole-number multiplier (quantity). Fails on overflow.
+pub fn Money.mul_int(m: Money, k: i64) -> Money fails { Error } {
+    Money { minor: mul_i64(m.minor, k)?, currency: m.currency }
+}
+
+/// -1, 0 or 1. Fails on different currencies: comparing INR with USD is meaningless.
+pub fn Money.sign_of_diff(a: Money, b: Money) -> i64 fails { Error } {
+    same_currency(a, b)?
+    if a.minor < b.minor { return -1 }
+    if a.minor > b.minor { return 1 }
+    0
+}
+
+/// Sum of a list, all in one currency. An empty list is rejected because it has no currency.
+pub fn Money.sum(items: [Money]) -> Money fails { Error } {
+    if items.len() == 0 { fail .InvalidAmount }
+    let total = items[0]
+    let i: u64 = 1
+    while i < items.len() {
+        total = Money.add(total, items[i])?
+        i += 1
+    }
+    total
+}

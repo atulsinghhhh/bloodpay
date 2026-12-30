@@ -1,0 +1,14 @@
+/// Dev tool: one harmless HTTPS GET to prove TLS works on this machine. Sends no BloodPay data.
+/// Usage: blood run tlscheck.main            (defaults to https://example.com/)
+///        blood run tlscheck.main -- URL
+Package {
+    name: "tlscheck"
+    version: "0.1.0"
+    entry: "tlscheck.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Env]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

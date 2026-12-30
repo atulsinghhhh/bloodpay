@@ -1,0 +1,331 @@
+namespace money
+
+priv fn inr(n: i64) -> Money { Money.new(n, .INR) }
+
+// ── Currency ─────────────────────────────────────────────────────────────────
+
+test "currency codes, exponents and lookup" {
+    assert Currency.code(.INR) == "INR"
+    assert Currency.exponent(.INR) == 2
+    assert Currency.exponent(.JPY) == 0
+    assert Currency.exponent(.KWD) == 3
+    assert Currency.minor_per_major(.USD) == 100
+    assert Currency.minor_per_major(.JPY) == 1
+    assert Currency.minor_per_major(.BHD) == 1000
+    assert Currency.from_code("USD")? == Currency.USD
+    // lookup is exact: lower case and unknown codes are refused
+    assert (try { Currency.from_code("usd")? }) is .Err(.UnknownCurrency)
+    assert (try { Currency.from_code("XXX")? }) is .Err(.UnknownCurrency)
+}
+
+// ── Checked arithmetic ───────────────────────────────────────────────────────
+
+test "add, sub, neg, abs" {
+    assert Money.add(inr(100), inr(250))? == inr(350)
+    assert Money.sub(inr(100), inr(250))? == inr(-150)
+    assert Money.neg(inr(5))? == inr(-5)
+    assert Money.abs(inr(-5))? == inr(5)
+    assert Money.mul_int(inr(499), 3)? == inr(1497)
+    assert Money.sum([inr(1), inr(2), inr(3)])? == inr(6)
+}
+
+test "currency mismatch is refused, never converted" {
+    let usd = Money.new(100, .USD)
+    assert (try { Money.add(inr(1), usd)? }) is .Err(.CurrencyMismatch)
+    assert (try { Money.sub(inr(1), usd)? }) is .Err(.CurrencyMismatch)
+    assert (try { Money.sign_of_diff(inr(1), usd)? }) is .Err(.CurrencyMismatch)
+    assert (try { Money.sum([inr(1), usd])? }) is .Err(.CurrencyMismatch)
+}
+
+test "overflow is an error, never a wrap" {
+    let max = inr(std.i64.MAX)
+    let min = inr(std.i64.MIN)
+    assert (try { Money.add(max, inr(1))? }) is .Err(.Overflow)
+    assert (try { Money.sub(min, inr(1))? }) is .Err(.Overflow)
+    assert (try { Money.neg(min)? }) is .Err(.Overflow)
+    assert (try { Money.abs(min)? }) is .Err(.Overflow)
+    assert (try { Money.mul_int(max, 2)? }) is .Err(.Overflow)
+    // the largest valid values still work
+    assert Money.add(max, inr(0))? == max
+    assert Money.sub(inr(0), max)? == inr(0 - std.i64.MAX)
+}
+
+test "empty sum is refused" {
+    let none: Vec<Money> = []
+    assert (try { Money.sum(none.view_of())? }) is .Err(.InvalidAmount)
+}
+
+test "comparison" {
+    assert Money.sign_of_diff(inr(1), inr(2))? == -1
+    assert Money.sign_of_diff(inr(2), inr(2))? == 0
+    assert Money.sign_of_diff(inr(3), inr(2))? == 1
+}
+
+// ── Rounding ─────────────────────────────────────────────────────────────────
+// mul_div(n, 1, 10, mode) rounds n/10, which makes ties and fractions easy to write.
+
+priv fn r10(n: i64, mode: Rounding) -> i64 fails { Error } { mul_div(n, 1, 10, mode)? }
+
+test "rounding: positive values" {
+    // 7.1  7.5  7.9  and exactly 7
+    assert r10(71, .TowardZero)? == 7 && r10(75, .TowardZero)? == 7 && r10(79, .TowardZero)? == 7
+    assert r10(71, .AwayFromZero)? == 8 && r10(75, .AwayFromZero)? == 8 && r10(70, .AwayFromZero)? == 7
+    assert r10(71, .Floor)? == 7 && r10(79, .Floor)? == 7
+    assert r10(71, .Ceiling)? == 8 && r10(70, .Ceiling)? == 7
+    assert r10(74, .HalfUp)? == 7 && r10(75, .HalfUp)? == 8 && r10(76, .HalfUp)? == 8
+    assert r10(74, .HalfDown)? == 7 && r10(75, .HalfDown)? == 7 && r10(76, .HalfDown)? == 8
+    assert r10(75, .HalfEven)? == 8 && r10(65, .HalfEven)? == 6 && r10(76, .HalfEven)? == 8
+}
+
+test "rounding: negative values mirror correctly" {
+    assert r10(-71, .TowardZero)? == -7 && r10(-79, .TowardZero)? == -7
+    assert r10(-71, .AwayFromZero)? == -8 && r10(-70, .AwayFromZero)? == -7
+    assert r10(-71, .Floor)? == -8 && r10(-70, .Floor)? == -7
+    assert r10(-71, .Ceiling)? == -7 && r10(-79, .Ceiling)? == -7
+    assert r10(-75, .HalfUp)? == -8 && r10(-74, .HalfUp)? == -7
+    assert r10(-75, .HalfDown)? == -7 && r10(-76, .HalfDown)? == -8
+    assert r10(-75, .HalfEven)? == -8 && r10(-65, .HalfEven)? == -6
+}
+
+test "rounding: negative divisor behaves like negative numerator" {
+    assert mul_div(75, 1, -10, .HalfUp)? == -8
+    assert mul_div(-75, 1, -10, .HalfUp)? == 8
+    assert mul_div(-75, -1, 10, .HalfUp)? == 8
+}
+
+test "mul_div: exact results never change, zero is zero" {
+    for mode in [Rounding.TowardZero, .AwayFromZero, .Floor, .Ceiling, .HalfUp, .HalfDown, .HalfEven] {
+        assert mul_div(100, 3, 10, mode)? == 30
+        assert mul_div(-100, 3, 10, mode)? == -30
+        assert mul_div(0, 5, 7, mode)? == 0
+    }
+}
+
+test "mul_div: 128-bit intermediate, and overflow only when the answer does not fit" {
+    // (i64::MAX * 2) / 2 would overflow a plain i64 multiply but the answer fits.
+    assert mul_div(std.i64.MAX, 2, 2, .HalfUp)? == std.i64.MAX
+    assert mul_div(std.i64.MAX, std.i64.MAX, std.i64.MAX, .HalfUp)? == std.i64.MAX
+    assert (try { mul_div(std.i64.MAX, 2, 1, .HalfUp)? }) is .Err(.Overflow)
+    assert (try { mul_div(1, 1, 0, .HalfUp)? }) is .Err(.DivisionByZero)
+}
+
+test "tax and fee helpers" {
+    // 18% GST on Rs 499.00 (49900 paise) = 8982 paise exactly
+    assert Money.mul_bps(inr(49900), 1800, .HalfUp)? == inr(8982)
+    // 2% fee on Rs 0.25 = 0.5 paise: tie goes away from zero (HalfUp), to even (HalfEven)
+    assert Money.mul_bps(inr(25), 200, .HalfUp)? == inr(1)
+    assert Money.mul_bps(inr(25), 200, .HalfEven)? == inr(0)
+    assert Money.mul_ratio(inr(1000), 1, 3, .HalfUp)? == inr(333)
+}
+
+// ── Splitting ────────────────────────────────────────────────────────────────
+
+priv fn minor_sum(xs: [Money]) -> i64 {
+    let s: i64 = 0
+    for x in xs { s += x.minor }
+    s
+}
+
+test "split 100 three ways: no paisa lost" {
+    let parts = Money.split_even(inr(100), 3)?
+    assert parts.len() == 3
+    assert parts[0] == inr(34) && parts[1] == inr(33) && parts[2] == inr(33)
+}
+
+test "split by ratio, with the extra unit going to the largest remainder" {
+    // 10 split 1:1:1 -> 4,3,3 ; 5 split 1:2 -> 2,3 (exact 1.67, 3.33) ; 5 split 2:1 -> 3,2
+    let a = Money.allocate(inr(10), [1, 1, 1])?
+    assert a[0] == inr(4) && a[1] == inr(3) && a[2] == inr(3)
+    let b = Money.allocate(inr(5), [1, 2])?
+    assert b[0] == inr(2) && b[1] == inr(3)
+    let c = Money.allocate(inr(5), [2, 1])?
+    assert c[0] == inr(3) && c[1] == inr(2)
+}
+
+test "split: marketplace 70/20/10 with a seller of weight zero" {
+    let p = Money.allocate(inr(999), [70, 20, 10, 0])?
+    assert p[0] == inr(699) && p[1] == inr(200) && p[2] == inr(100) && p[3] == inr(0)
+    assert minor_sum(p.view_of()) == 999
+}
+
+test "split: negative totals mirror positive ones" {
+    let pos = Money.split_even(inr(100), 3)?
+    let neg = Money.split_even(inr(-100), 3)?
+    assert neg[0] == inr(-34) && neg[1] == inr(-33) && neg[2] == inr(-33)
+    assert minor_sum(neg.view_of()) == -100
+    assert pos.len() == neg.len()
+}
+
+test "split: zero, single and invalid inputs" {
+    let z = Money.split_even(inr(0), 4)?
+    assert z.len() == 4 && minor_sum(z.view_of()) == 0
+    let one = Money.allocate(inr(77), [5])?
+    assert one.len() == 1 && one[0] == inr(77)
+    let empty: Vec<u64> = []
+    assert (try { Money.allocate(inr(1), empty.view_of())? }) is .Err(.InvalidRatio)
+    assert (try { Money.allocate(inr(1), [0, 0])? }) is .Err(.InvalidRatio)
+    assert (try { Money.split_even(inr(1), 0)? }) is .Err(.InvalidRatio)
+    assert (try { Money.allocate(inr(1), [std.u64.MAX, 1])? }) is .Err(.Overflow)
+}
+
+test "split: huge amounts do not overflow the intermediate" {
+    let big = Money.allocate(inr(std.i64.MAX), [1, 1])?
+    assert big[0].minor + big[1].minor == std.i64.MAX
+}
+
+// ── Formatting and parsing ───────────────────────────────────────────────────
+
+test "format: Indian and international grouping" {
+    assert Money.format(inr(123456789), .Indian, true) == "₹12,34,567.89"
+    assert Money.format(inr(123456789), .International, true) == "₹1,234,567.89"
+    assert Money.format(inr(0), .Indian, true) == "₹0.00"
+    assert Money.format(inr(5), .Indian, true) == "₹0.05"
+    assert Money.format(inr(99999), .Indian, true) == "₹999.99"
+    assert Money.format(inr(100000), .Indian, true) == "₹1,000.00"
+    assert Money.format(inr(10000000), .Indian, true) == "₹1,00,000.00"
+    assert Money.format(inr(1000000000), .Indian, true) == "₹1,00,00,000.00"
+}
+
+test "format: negative, code style, other currencies" {
+    assert Money.format(inr(-123456), .Indian, true) == "-₹1,234.56"
+    assert Money.format(inr(123456789), .Indian, false) == "12,34,567.89 INR"
+    assert Money.format(Money.new(123456789, .USD), .International, true) == "$1,234,567.89"
+    assert Money.format(Money.new(1000, .AED), .International, true) == "AED 10.00"
+    assert Money.format(Money.new(1234567, .JPY), .International, true) == "¥1,234,567"
+    assert Money.format(Money.new(1234567, .KWD), .International, true) == "KWD 1,234.567"
+    assert Money.display(inr(123456789)) == "₹12,34,567.89"
+    assert Money.display(Money.new(123456789, .EUR)) == "€1,234,567.89"
+}
+
+test "format: the most negative i64 does not break" {
+    assert Money.to_plain(inr(std.i64.MIN)) == "-92233720368547758.08"
+    assert Money.to_plain(inr(std.i64.MAX)) == "92233720368547758.07"
+}
+
+test "to_plain" {
+    assert Money.to_plain(inr(49900)) == "499.00"
+    assert Money.to_plain(inr(-5)) == "-0.05"
+    assert Money.to_plain(Money.new(1234, .JPY)) == "1234"
+    assert Money.to_plain(Money.new(1500, .KWD)) == "1.500"
+}
+
+test "parse_amount: exact and strict" {
+    assert parse_amount("499", .INR)? == inr(49900)
+    assert parse_amount("499.5", .INR)? == inr(49950)
+    assert parse_amount("499.50", .INR)? == inr(49950)
+    assert parse_amount("0.05", .INR)? == inr(5)
+    assert parse_amount("0", .INR)? == inr(0)
+    assert parse_amount("1234", .JPY)? == Money.new(1234, .JPY)
+    assert parse_amount("1.234", .KWD)? == Money.new(1234, .KWD)
+    assert parse_amount("92233720368547758.07", .INR)? == inr(std.i64.MAX)
+}
+
+test "parse_amount: rejects everything ambiguous" {
+    let bad = ["", ".5", "5.", "1.2.3", "-5", "+5", "1,000", "1e3", " 5", "5 ", "abc", "5.005", "1.5"]
+    for s in bad {
+        let cur = if s == "1.5" { Currency.JPY } else { Currency.INR }
+        assert (try { parse_amount(s, cur)? }) is .Err(.InvalidAmount)
+    }
+    assert (try { parse_amount("92233720368547758.08", .INR)? }) is .Err(.Overflow)
+    assert (try { parse_amount("99999999999999999999", .INR)? }) is .Err(.Overflow)
+}
+
+// ── Property tests ───────────────────────────────────────────────────────────
+// Each runs 200 random trials. A failure prints a replay token.
+
+test "property: split always adds back to the total and stays within one unit" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let total = t.uint_span(0, 1000000000000).to_i64()
+        let n = t.uint_span(1, 12)
+        let ratios: Vec<u64> = []
+        let sum: u64 = 0
+        for _i in 0..n {
+            let r = t.uint_span(0, 1000000)
+            ratios.push(r)
+            sum += r
+        }
+        // at least one ratio must be positive
+        if sum == 0 { return true }
+        let parts = Money.allocate(inr(total), ratios.view_of())?
+        let ok = parts.len() == n && minor_sum(parts.view_of()) == total
+        // each share within one unit of exact: |share*sum - total*ratio| < sum
+        let within = true
+        for i in 0..n {
+            let exact = total.to_u64() * ratios[i]
+            let got = parts[i].minor.to_u64() * sum
+            let diff = if got > exact { got - exact } else { exact - got }
+            if diff >= sum { within = false }
+            if ratios[i] == 0 && parts[i].minor != 0 { within = false }
+        }
+        ok && within
+    }
+}
+
+test "property: splitting a negative total mirrors the positive split" {
+    verify.property(seed: 12, trials: 200) { mut t =>
+        let total = t.uint_span(0, 1000000000).to_i64()
+        let n = t.uint_span(1, 8)
+        let a = Money.split_even(inr(total), n)?
+        let b = Money.split_even(inr(0 - total), n)?
+        let ok = true
+        for i in 0..n { if a[i].minor != 0 - b[i].minor { ok = false } }
+        ok
+    }
+}
+
+test "property: rounding is within one unit, and half modes are within half a unit" {
+    verify.property(seed: 13, trials: 600) { mut t =>
+        let a = t.uint_span(0, 2000000).to_i64() - 1000000
+        let b = t.uint_span(0, 2000000).to_i64() - 1000000
+        let d0 = t.uint_span(1, 100000).to_i64()
+        let d = if t.pick(2) == 0 { d0 } else { 0 - d0 }
+        // normalise so the divisor is positive: a*b/d == (a*b*sign)/|d|
+        let num = if d < 0 { 0 - (a * b) } else { a * b }
+        let den = if d < 0 { 0 - d } else { d }
+        let ok = true
+        for mode in [Rounding.TowardZero, .AwayFromZero, .Floor, .Ceiling, .HalfUp, .HalfDown, .HalfEven] {
+            let r = mul_div(a, b, d, mode)?
+            let err = if r * den > num { r * den - num } else { num - r * den }
+            if err >= den { ok = false }
+            let half = mode == .HalfUp || mode == .HalfDown || mode == .HalfEven
+            if half && 2 * err > den { ok = false }
+            if mode == .Floor && r * den > num { ok = false }
+            if mode == .Ceiling && r * den < num { ok = false }
+            if mode == .TowardZero && (if num >= 0 { r * den > num } else { r * den < num }) { ok = false }
+        }
+        ok
+    }
+}
+
+test "property: format then strip separators equals plain; parse(plain) round-trips" {
+    verify.property(seed: 14, trials: 400) { mut t =>
+        let minor = t.uint_span(0, 9000000000000000000).to_i64()
+        let cur = match t.pick(5) {
+            0 => Currency.INR
+            1 => Currency.USD
+            2 => Currency.JPY
+            3 => Currency.KWD
+            _ => Currency.EUR
+        }
+        let m = Money.new(minor, cur)
+        let plain = Money.to_plain(m)
+        let back = parse_amount(plain, cur)?
+        // strip commas and the symbol from the grouped form and compare digits
+        let shown = Money.format(m, .Indian, false)
+        let digits = std.bytes.Bytes.with_capacity(32)
+        for i in 0..shown.len() {
+            let c = shown.byte(i)
+            if (c >= '0' && c <= '9') || c == '.' { digits.push_byte(c) }
+        }
+        back == m && (digits.to_str() ?? "") == plain
+    }
+}
+
+test "property: add then sub is the identity when nothing overflows" {
+    verify.property(seed: 15, trials: 300) { mut t =>
+        let a = t.uint_span(0, 4000000000000000000).to_i64()
+        let b = t.uint_span(0, 4000000000000000000).to_i64()
+        let s = Money.add(inr(a), inr(b))?
+        Money.sub(s, inr(b))? == inr(a)
+    }
+}

@@ -1,0 +1,13 @@
+/// Dev tool: prints QR matrices as text so an independent decoder (tools/qrdump/decode.swift)
+/// can prove the codes scan. Not part of the product.
+Package {
+    name: "qrdump"
+    version: "0.1.0"
+    entry: "qrdump.main"
+    caps: [.Stdio]
+    deps: [
+        Dep { name: "qr", source: .Path { path: "../../pkg/qr" }, caps: [] }
+        Dep { name: "upi", source: .Path { path: "../../pkg/upi" }, caps: [] }
+        Dep { name: "money", source: .Path { path: "../../pkg/money" }, caps: [] }
+    ]
+}

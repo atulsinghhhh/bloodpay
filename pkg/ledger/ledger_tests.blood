@@ -1,0 +1,583 @@
+namespace ledger
+
+// ── fixtures ─────────────────────────────────────────────────────────────────
+
+priv fn fresh() -> Ledger { Ledger.new([7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]) }
+
+priv fn e(account: u64, amount: i64) -> Entry { Entry { account, amount } }
+
+priv fn open(mut l: Ledger, code: str, cur: money.Currency, side: Side, nn: bool) -> u64 {
+    open_at(mut l, code, cur, side, nn, 0)
+}
+
+priv fn open_at(mut l: Ledger, code: str, cur: money.Currency, side: Side, nn: bool, now: u64) -> u64 {
+    let r = try { Ledger.open_account(mut l, "open-${code}", code, cur, side, nn, now)? }
+    // 0 is never a valid id, so a refusal here makes the calling test's id assertion fail loudly
+    if r is .Ok(rc) { return rc.id }
+    0
+}
+
+/// Standard books: 1 cash (debit-normal), 2 wallet (credit-normal, no negative), 3 revenue (credit).
+priv fn books() -> Ledger {
+    let l = fresh()
+    assert open(mut l, "cash", money.Currency.INR, .Debit, false) == 1
+    assert open(mut l, "wallet", money.Currency.INR, .Credit, true) == 2
+    assert open(mut l, "revenue", money.Currency.INR, .Credit, false) == 3
+    l
+}
+
+priv fn inr(n: i64) -> money.Money { money.Money.new(n, money.Currency.INR) }
+
+/// cash +n, wallet -n: customer deposits n.
+priv fn deposit(mut l: Ledger, key: str, n: i64, now: u64) -> Receipt fails { Error } {
+    Ledger.post(mut l, key, [e(1, n), e(2, 0 - n)], "deposit", now)?
+}
+
+// ── accounts ─────────────────────────────────────────────────────────────────
+
+test "accounts: open, look up by id and code" {
+    let l = books()
+    assert Ledger.account_count(l) == 3
+    let a = Ledger.account_by_code(l, "wallet")?
+    assert a.id == 2 && a.normal == Side.Credit && a.no_negative && a.currency == money.Currency.INR
+    assert Ledger.get_account(l, 1)?.code == "cash"
+    assert (try { Ledger.get_account(l, 0)? }) is .Err(.UnknownAccount)
+    assert (try { Ledger.get_account(l, 4)? }) is .Err(.UnknownAccount)
+    assert (try { Ledger.account_by_code(l, "nope")? }) is .Err(.UnknownAccount)
+}
+
+test "accounts: duplicate code and bad input are refused" {
+    let l = books()
+    assert (try { Ledger.open_account(mut l, "k-dup", "cash", money.Currency.INR, .Debit, false, 0)? }) is .Err(.AccountExists)
+    assert (try { Ledger.open_account(mut l, "k-empty", "", money.Currency.INR, .Debit, false, 0)? }) is .Err(.InvalidCode)
+    assert (try { Ledger.open_account(mut l, "k-nl", "a\nb", money.Currency.INR, .Debit, false, 0)? }) is .Err(.InvalidCode)
+    assert (try { Ledger.open_account(mut l, "", "ok", money.Currency.INR, .Debit, false, 0)? }) is .Err(.InvalidKey)
+    assert Ledger.account_count(l) == 3
+}
+
+// ── posting ──────────────────────────────────────────────────────────────────
+
+test "post: a deposit moves balances on the right sides" {
+    let l = books()
+    let r = deposit(mut l, "d1", 1000, 10)?
+    assert r.id == 1 && !r.replayed
+    assert Ledger.balance(l, 1)? == inr(1000)      // cash (debit-normal) up
+    assert Ledger.balance(l, 2)? == inr(1000)      // wallet (credit-normal) up
+    assert Ledger.raw_balance(l, 1)? == 1000 && Ledger.raw_balance(l, 2)? == -1000
+    let t = Ledger.get_transaction(l, 1)?
+    assert t.memo == "deposit" && t.at == 10 && t.reverses == .None && t.hold == .None
+}
+
+test "post: shape rules" {
+    let l = books()
+    assert (try { Ledger.post(mut l, "a", [e(1, 5)], "", 1)? }) is .Err(.TooFewEntries)
+    let none: Vec<Entry> = []
+    assert (try { Ledger.post(mut l, "b", none.view_of(), "", 1)? }) is .Err(.TooFewEntries)
+    assert (try { Ledger.post(mut l, "c", [e(1, 5), e(2, 0), e(3, -5)], "", 1)? }) is .Err(.ZeroEntry)
+    assert (try { Ledger.post(mut l, "d", [e(1, 5), e(1, -5)], "", 1)? }) is .Err(.DuplicateAccount)
+    assert (try { Ledger.post(mut l, "e", [e(1, 5), e(9, -5)], "", 1)? }) is .Err(.UnknownAccount)
+    assert (try { Ledger.post(mut l, "f", [e(1, 5), e(3, -4)], "", 1)? }) is .Err(.Unbalanced)
+    assert (try { Ledger.post(mut l, "g", [e(1, std.i64.MIN), e(3, 1)], "", 1)? }) is .Err(.Overflow)
+    assert (try { Ledger.post(mut l, "h", [e(1, 1), e(3, -1)], "bad\nmemo", 1)? }) is .Err(.InvalidMemo)
+    assert Ledger.tx_count(l) == 0
+}
+
+test "post: at most 100 entries" {
+    let l = fresh()
+    let ids: Vec<u64> = []
+    for i in 0..102 { ids.push(open(mut l, "acct${i}", money.Currency.INR, .Debit, false)) }
+    let hundred: Vec<Entry> = []
+    for i in 0..100 { hundred.push(e(ids[i], if i == 0 { 99 } else { -1 })) }
+    assert Ledger.post(mut l, "ok100", hundred.view_of(), "", 1)?.id == 1
+    let many: Vec<Entry> = []
+    for i in 0..101 { many.push(e(ids[i], if i == 0 { 100 } else { -1 })) }
+    assert (try { Ledger.post(mut l, "bad101", many.view_of(), "", 1)? }) is .Err(.TooManyEntries)
+    assert Ledger.tx_count(l) == 1
+}
+
+test "post: each currency must balance on its own" {
+    let l = books()
+    let usd_a = open(mut l, "usd_cash", money.Currency.USD, .Debit, false)
+    let usd_b = open(mut l, "usd_equity", money.Currency.USD, .Credit, false)
+    // two balanced pairs in one transaction: fine
+    assert Ledger.post(mut l, "mix1", [e(1, 100), e(3, -100), e(usd_a, 5), e(usd_b, -5)], "", 1)?.id == 1
+    // sums to zero overall (+100 INR, -100 as USD) but not per currency: refused
+    assert (try { Ledger.post(mut l, "mix2", [e(1, 100), e(usd_b, -100)], "", 1)? }) is .Err(.Unbalanced)
+    assert Ledger.tx_count(l) == 1
+}
+
+test "post: overflow of a balance is refused, nothing changes" {
+    let l = books()
+    deposit(mut l, "big", std.i64.MAX, 1)?
+    let before = Ledger.digest(l)
+    assert (try { Ledger.post(mut l, "ov", [e(1, 1), e(3, -1)], "", 2)? }) is .Err(.Overflow)
+    assert Ledger.digest(l) == before
+}
+
+test "no_negative: spending past zero is refused, to exactly zero is fine" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    assert (try { Ledger.post(mut l, "w1", [e(2, 1001), e(1, -1001)], "", 2)? }) is .Err(.InsufficientFunds)
+    assert Ledger.balance(l, 2)? == inr(1000)
+    Ledger.post(mut l, "w2", [e(2, 1000), e(1, -1000)], "", 2)?
+    assert Ledger.balance(l, 2)? == inr(0)
+    // an account without the flag may go negative
+    Ledger.post(mut l, "rev", [e(3, 50), e(1, -50)], "", 3)?
+    assert Ledger.balance(l, 3)? == inr(-50)
+}
+
+// ── idempotency ──────────────────────────────────────────────────────────────
+
+test "idempotency: same key and input moves money once" {
+    let l = books()
+    let a = deposit(mut l, "k1", 500, 1)?
+    let b = deposit(mut l, "k1", 500, 9)?     // retried later, same input
+    assert a.id == b.id && !a.replayed && b.replayed
+    assert Ledger.tx_count(l) == 1 && Ledger.balance(l, 2)? == inr(500)
+    assert Ledger.last_time(l) == 1            // the replay changed nothing, not even the clock
+}
+
+test "idempotency: same key with different input is an error" {
+    let l = books()
+    deposit(mut l, "k1", 500, 1)?
+    assert (try { deposit(mut l, "k1", 501, 1)? }) is .Err(.IdempotencyConflict)
+    assert (try { Ledger.post(mut l, "k1", [e(1, 500), e(2, -500)], "other memo", 1)? }) is .Err(.IdempotencyConflict)
+    assert (try { Ledger.reverse(mut l, "k1", 1, 2)? }) is .Err(.IdempotencyConflict)
+    assert (try { Ledger.open_account(mut l, "k1", "x", money.Currency.INR, .Debit, false, 2)? }) is .Err(.IdempotencyConflict)
+    assert Ledger.tx_count(l) == 1 && Ledger.balance(l, 2)? == inr(500)
+}
+
+test "idempotency: a refused command does not use up its key" {
+    let l = books()
+    assert (try { Ledger.post(mut l, "k", [e(2, 10), e(1, -10)], "", 1)? }) is .Err(.InsufficientFunds)
+    deposit(mut l, "k", 700, 1)?               // same key, now a different valid command
+    assert Ledger.balance(l, 2)? == inr(700)
+}
+
+test "idempotency: a replay is answered even if the clock argument is old, and for every command kind" {
+    let l = books()
+    let t = deposit(mut l, "tx", 500, 50)?
+    deposit(mut l, "tx2", 500, 50)?          // so reversing "tx" later cannot overdraw the wallet
+    let h = Ledger.hold(mut l, "hold", 2, 3, 100, 500, 60)?
+    let p = Ledger.post_hold(mut l, "ph", h.id, 40, 70)?
+    let v = Ledger.hold(mut l, "hold2", 2, 3, 10, 900, 80)?
+    let vv = Ledger.void_hold(mut l, "void", v.id, 81)?
+    let rv = Ledger.reverse(mut l, "rev", t.id, 90)?   // fails? deposit already partly spent -> see below
+    assert rv.id > 0
+    let before = Ledger.digest(l)
+    assert Ledger.hold(mut l, "hold", 2, 3, 100, 500, 1)?.replayed
+    assert Ledger.post_hold(mut l, "ph", h.id, 40, 1)? == Receipt { id: p.id, replayed: true }
+    assert Ledger.void_hold(mut l, "void", v.id, 1)? == Receipt { id: vv.id, replayed: true }
+    assert Ledger.reverse(mut l, "rev", t.id, 1)? == Receipt { id: rv.id, replayed: true }
+    assert Ledger.open_account(mut l, "open-cash", "cash", money.Currency.INR, .Debit, false, 1)?.replayed
+    assert Ledger.digest(l) == before
+}
+
+test "idempotency: keys must be 1 to 128 plain bytes" {
+    let l = books()
+    assert (try { deposit(mut l, "", 1, 1)? }) is .Err(.InvalidKey)
+    let long = std.bytes.Bytes.with_capacity(129)
+    for _i in 0..129 { long.push_byte('k') }
+    assert (try { deposit(mut l, long.to_str() ?? "", 1, 1)? }) is .Err(.InvalidKey)
+    assert (try { deposit(mut l, "a\tb", 1, 1)? }) is .Err(.InvalidKey)
+}
+
+// ── reversals ────────────────────────────────────────────────────────────────
+
+test "reverse: posts the mirror image and links both ways" {
+    let l = books()
+    let d = deposit(mut l, "d", 1000, 1)?
+    let r = Ledger.reverse(mut l, "r", d.id, 2)?
+    assert Ledger.balance(l, 1)? == inr(0) && Ledger.balance(l, 2)? == inr(0)
+    let t = Ledger.get_transaction(l, r.id)?
+    assert t.reverses == .Some(d.id) && t.memo == "reversal of 1"
+    assert t.entries[0] == e(1, -1000) && t.entries[1] == e(2, 1000)
+    assert Ledger.reversed_by(l, d.id)? == .Some(r.id) && Ledger.reversed_by(l, r.id)? == .None
+    // the original is untouched
+    assert Ledger.get_transaction(l, d.id)?.entries[0] == e(1, 1000)
+}
+
+test "reverse: only once, never a reversal, never unknown" {
+    let l = books()
+    let d = deposit(mut l, "d", 1000, 1)?
+    let r = Ledger.reverse(mut l, "r1", d.id, 2)?
+    assert (try { Ledger.reverse(mut l, "r2", d.id, 3)? }) is .Err(.AlreadyReversed)
+    assert (try { Ledger.reverse(mut l, "r3", r.id, 3)? }) is .Err(.CannotReverseReversal)
+    assert (try { Ledger.reverse(mut l, "r4", 99, 3)? }) is .Err(.UnknownTransaction)
+    assert (try { Ledger.reverse(mut l, "r5", 0, 3)? }) is .Err(.UnknownTransaction)
+    assert Ledger.tx_count(l) == 2
+}
+
+test "reverse: still respects no_negative" {
+    let l = books()
+    let d = deposit(mut l, "d", 1000, 1)?
+    Ledger.post(mut l, "spend", [e(2, 600), e(1, -600)], "", 2)?   // wallet now 400
+    // reversing the deposit would leave the wallet at -600
+    assert (try { Ledger.reverse(mut l, "r", d.id, 3)? }) is .Err(.InsufficientFunds)
+    assert Ledger.balance(l, 2)? == inr(400)
+    assert Ledger.reversed_by(l, d.id)? == .None
+}
+
+// ── holds ────────────────────────────────────────────────────────────────────
+
+test "hold: reserves available balance, not the balance" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    let h = Ledger.hold(mut l, "h", 2, 3, 300, 100, 2)?     // wallet -> revenue, 300
+    assert Ledger.balance(l, 2)? == inr(1000)
+    assert Ledger.available(l, 2, 3)? == inr(700)
+    assert Ledger.get_hold(l, h.id)?.state == HoldState.Pending
+    // spending reserved money is refused
+    assert (try { Ledger.post(mut l, "w", [e(2, 800), e(1, -800)], "", 4)? }) is .Err(.InsufficientFunds)
+    Ledger.post(mut l, "w2", [e(2, 700), e(1, -700)], "", 4)?
+    assert Ledger.available(l, 2, 4)? == inr(0) && Ledger.balance(l, 2)? == inr(300)
+}
+
+test "hold: refused when funds are not available" {
+    let l = books()
+    deposit(mut l, "d", 100, 1)?
+    assert (try { Ledger.hold(mut l, "h1", 2, 3, 101, 50, 2)? }) is .Err(.InsufficientFunds)
+    Ledger.hold(mut l, "h2", 2, 3, 100, 50, 2)?
+    assert (try { Ledger.hold(mut l, "h3", 2, 3, 1, 50, 2)? }) is .Err(.InsufficientFunds)
+    assert Ledger.hold_count(l) == 1
+}
+
+test "hold: input rules" {
+    let l = books()
+    deposit(mut l, "d", 100, 5)?
+    assert (try { Ledger.hold(mut l, "a", 2, 3, 0, 50, 5)? }) is .Err(.NonPositiveAmount)
+    assert (try { Ledger.hold(mut l, "b", 2, 3, -5, 50, 5)? }) is .Err(.NonPositiveAmount)
+    assert (try { Ledger.hold(mut l, "c", 2, 2, 5, 50, 5)? }) is .Err(.SameAccount)
+    assert (try { Ledger.hold(mut l, "d2", 2, 9, 5, 50, 5)? }) is .Err(.UnknownAccount)
+    assert (try { Ledger.hold(mut l, "e", 2, 3, 5, 5, 5)? }) is .Err(.InvalidExpiry)
+    assert (try { Ledger.hold(mut l, "f", 2, 3, 5, 4, 5)? }) is .Err(.InvalidExpiry)
+    let usd = open_at(mut l, "usd", money.Currency.USD, .Credit, false, 5)
+    assert (try { Ledger.hold(mut l, "g", 2, usd, 5, 50, 5)? }) is .Err(.CurrencyMismatch)
+    assert Ledger.hold_count(l) == 0
+}
+
+test "hold: post the full amount" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    let h = Ledger.hold(mut l, "h", 2, 3, 300, 100, 2)?
+    let p = Ledger.post_hold(mut l, "p", h.id, 300, 3)?
+    assert Ledger.balance(l, 2)? == inr(700) && Ledger.balance(l, 3)? == inr(300)
+    assert Ledger.available(l, 2, 3)? == inr(700)
+    let hh = Ledger.get_hold(l, h.id)?
+    assert hh.state == HoldState.Posted && hh.posted == 300 && hh.resolved_at == 3
+    assert Ledger.get_transaction(l, p.id)?.hold == .Some(h.id)
+}
+
+test "hold: partial post releases the rest" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    let h = Ledger.hold(mut l, "h", 2, 3, 300, 100, 2)?
+    Ledger.post_hold(mut l, "p", h.id, 120, 3)?
+    assert Ledger.balance(l, 2)? == inr(880) && Ledger.balance(l, 3)? == inr(120)
+    assert Ledger.available(l, 2, 3)? == inr(880)         // the other 180 is free again
+    assert Ledger.get_hold(l, h.id)?.posted == 120
+}
+
+test "hold: a post can never exceed the held amount" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    let h = Ledger.hold(mut l, "h", 2, 3, 300, 100, 2)?
+    assert (try { Ledger.post_hold(mut l, "p1", h.id, 301, 3)? }) is .Err(.AmountExceedsHold)
+    assert (try { Ledger.post_hold(mut l, "p2", h.id, 1000, 3)? }) is .Err(.AmountExceedsHold)
+    assert (try { Ledger.post_hold(mut l, "p3", h.id, 0, 3)? }) is .Err(.NonPositiveAmount)
+    assert (try { Ledger.post_hold(mut l, "p4", h.id, -1, 3)? }) is .Err(.NonPositiveAmount)
+    // still pending and still reserved after every refusal
+    assert Ledger.get_hold(l, h.id)?.state == HoldState.Pending
+    assert Ledger.available(l, 2, 3)? == inr(700) && Ledger.tx_count(l) == 1
+}
+
+test "hold: ends exactly once" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    let a = Ledger.hold(mut l, "a", 2, 3, 100, 100, 2)?
+    let b = Ledger.hold(mut l, "b", 2, 3, 100, 100, 2)?
+    Ledger.post_hold(mut l, "pa", a.id, 100, 3)?
+    Ledger.void_hold(mut l, "vb", b.id, 3)?
+    assert (try { Ledger.post_hold(mut l, "pa2", a.id, 100, 4)? }) is .Err(.HoldNotPending)
+    assert (try { Ledger.void_hold(mut l, "va", a.id, 4)? }) is .Err(.HoldNotPending)
+    assert (try { Ledger.post_hold(mut l, "pb", b.id, 50, 4)? }) is .Err(.HoldNotPending)
+    assert (try { Ledger.void_hold(mut l, "vb2", b.id, 4)? }) is .Err(.HoldNotPending)
+    assert (try { Ledger.post_hold(mut l, "px", 99, 50, 4)? }) is .Err(.UnknownHold)
+    assert (try { Ledger.void_hold(mut l, "vx", 0, 4)? }) is .Err(.UnknownHold)
+    assert Ledger.available(l, 2, 4)? == inr(900)
+}
+
+test "hold: a voided hold frees the money at once" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    let h = Ledger.hold(mut l, "h", 2, 3, 1000, 100, 2)?
+    assert Ledger.available(l, 2, 2)? == inr(0)
+    Ledger.void_hold(mut l, "v", h.id, 3)?
+    assert Ledger.available(l, 2, 3)? == inr(1000)
+    assert Ledger.get_hold(l, h.id)?.state == HoldState.Voided
+}
+
+test "hold: reserve lands on whichever account the transfer would reduce" {
+    let l = fresh()
+    // debit-normal bank with no_negative: crediting it spends cash
+    let bank = open(mut l, "bank", money.Currency.INR, .Debit, true)
+    let fee = open(mut l, "fees", money.Currency.INR, .Debit, false)
+    let eq = open(mut l, "equity", money.Currency.INR, .Credit, false)
+    Ledger.post(mut l, "seed", [e(bank, 500), e(eq, -500)], "", 1)?
+    // transfer bank -> fees: debit fees, credit bank. The CREDIT leg (bank) reserves.
+    let h = Ledger.hold(mut l, "h", fee, bank, 400, 100, 2)?
+    assert Ledger.available(l, bank, 2)? == inr(100)
+    assert Ledger.available(l, fee, 2)? == inr(0)          // fees reserve nothing
+    assert (try { Ledger.hold(mut l, "h2", fee, bank, 101, 100, 2)? }) is .Err(.InsufficientFunds)
+    Ledger.post_hold(mut l, "p", h.id, 400, 3)?
+    assert Ledger.balance(l, bank)? == inr(100) && Ledger.balance(l, fee)? == inr(400)
+}
+
+// ── expiry (money is freed before any later command looks at a balance) ──────
+
+test "expiry: a hold expires at exactly expires_at and the money is spendable in that same command" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    Ledger.hold(mut l, "h", 2, 3, 800, 50, 2)?
+    // before expiry the 800 is reserved, so only 200 is free
+    assert (try { Ledger.post(mut l, "w1", [e(2, 500), e(1, -500)], "", 49)? }) is .Err(.InsufficientFunds)
+    // at t == expires_at the reservation is gone; this very command may spend it
+    Ledger.post(mut l, "w2", [e(2, 500), e(1, -500)], "", 50)?
+    assert Ledger.balance(l, 2)? == inr(500)
+    assert Ledger.get_hold(l, 1)?.state == HoldState.Expired
+    assert Ledger.get_hold(l, 1)?.resolved_at == 50
+}
+
+test "expiry: queries see the money as free before any command records the expiry" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    Ledger.hold(mut l, "h", 2, 3, 800, 50, 2)?
+    assert Ledger.available(l, 2, 49)? == inr(200)
+    assert Ledger.available(l, 2, 50)? == inr(1000)        // due, though still recorded Pending
+    assert Ledger.get_hold(l, 1)?.state == HoldState.Pending
+}
+
+test "expiry: an expired hold cannot be posted or voided" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    let a = Ledger.hold(mut l, "a", 2, 3, 100, 50, 2)?
+    let b = Ledger.hold(mut l, "b", 2, 3, 100, 50, 2)?
+    assert (try { Ledger.post_hold(mut l, "pa", a.id, 100, 50)? }) is .Err(.HoldExpired)
+    assert (try { Ledger.void_hold(mut l, "vb", b.id, 51)? }) is .Err(.HoldExpired)
+    assert Ledger.get_hold(l, a.id)?.state == HoldState.Expired
+    assert Ledger.balance(l, 3)? == inr(0)
+}
+
+test "expiry: a refused command still expires what was already due" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    Ledger.hold(mut l, "h", 2, 3, 800, 50, 2)?
+    assert (try { Ledger.post(mut l, "bad", [e(1, 5), e(3, -4)], "", 60)? }) is .Err(.Unbalanced)
+    assert Ledger.get_hold(l, 1)?.state == HoldState.Expired
+    assert Ledger.available(l, 2, 60)? == inr(1000)
+}
+
+test "expiry: expire_due releases oldest first and reports the count" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    Ledger.hold(mut l, "late", 2, 3, 100, 80, 2)?
+    Ledger.hold(mut l, "early", 2, 3, 100, 60, 2)?
+    Ledger.hold(mut l, "later", 2, 3, 100, 900, 2)?
+    assert Ledger.expire_due(mut l, 59)? == 0
+    assert Ledger.expire_due(mut l, 100)? == 2
+    assert Ledger.get_hold(l, 2)?.state == HoldState.Expired && Ledger.get_hold(l, 1)?.state == HoldState.Expired
+    assert Ledger.get_hold(l, 3)?.state == HoldState.Pending
+    // the journal records them oldest-first (hold 2 expires at 60, hold 1 at 80)
+    let j = Ledger.journal(l)
+    let n = j.len()
+    assert j[n - 2] == Record.HoldExpired { hold_id: 2, at: 100 } && j[n - 1] == Record.HoldExpired { hold_id: 1, at: 100 }
+    assert Ledger.expire_due(mut l, 100)? == 0
+}
+
+test "expiry: a hold posted before it expires never expires" {
+    let l = books()
+    deposit(mut l, "d", 1000, 1)?
+    let h = Ledger.hold(mut l, "h", 2, 3, 100, 50, 2)?
+    Ledger.post_hold(mut l, "p", h.id, 100, 49)?
+    assert Ledger.expire_due(mut l, 500)? == 0
+    assert Ledger.get_hold(l, h.id)?.state == HoldState.Posted
+}
+
+// ── time ─────────────────────────────────────────────────────────────────────
+
+test "time: never goes backwards, equal is fine" {
+    let l = books()
+    deposit(mut l, "d1", 100, 10)?
+    deposit(mut l, "d2", 100, 10)?
+    assert (try { deposit(mut l, "d3", 100, 9)? }) is .Err(.TimeWentBackwards)
+    assert (try { Ledger.expire_due(mut l, 9)? }) is .Err(.TimeWentBackwards)
+    assert Ledger.tx_count(l) == 2 && Ledger.last_time(l) == 10
+}
+
+test "balance_at: balance as of any moment" {
+    let l = books()
+    deposit(mut l, "a", 100, 10)?
+    deposit(mut l, "b", 50, 20)?
+    Ledger.post(mut l, "c", [e(2, 30), e(1, -30)], "", 30)?
+    assert Ledger.balance_at(l, 2, 0)? == inr(0)
+    assert Ledger.balance_at(l, 2, 9)? == inr(0)
+    assert Ledger.balance_at(l, 2, 10)? == inr(100)
+    assert Ledger.balance_at(l, 2, 19)? == inr(100)
+    assert Ledger.balance_at(l, 2, 20)? == inr(150)
+    assert Ledger.balance_at(l, 2, 29)? == inr(150)
+    assert Ledger.balance_at(l, 2, 30)? == inr(120)
+    assert Ledger.balance_at(l, 2, 1000000)? == Ledger.balance(l, 2)?
+    assert Ledger.balance_at(l, 1, 25)? == inr(150)
+}
+
+test "entries_for: paging by transaction id" {
+    let l = books()
+    for i in 0..5 { deposit(mut l, "d${i}", 10, 1 + i)? }
+    let p1 = Ledger.entries_for(l, 2, 0, 2)?
+    assert p1.len() == 2 && p1[0].tx == 1 && p1[1].tx == 2 && p1[1].cum == -20
+    let p2 = Ledger.entries_for(l, 2, p1[1].tx, 2)?
+    assert p2.len() == 2 && p2[0].tx == 3 && p2[1].tx == 4
+    let p3 = Ledger.entries_for(l, 2, p2[1].tx, 2)?
+    assert p3.len() == 1 && p3[0].tx == 5
+    assert Ledger.entries_for(l, 2, 5, 2)?.len() == 0
+    assert Ledger.entries_for(l, 2, 0, 0)?.len() == 0
+}
+
+// ── journal, replay, audit ───────────────────────────────────────────────────
+
+/// A varied history: deposits, a reversal, holds in every final state, a USD account.
+priv fn history() -> Ledger fails { Error } {
+    let l = books()
+    let usd = open(mut l, "usd", money.Currency.USD, .Debit, false)
+    let usd2 = open(mut l, "usd2", money.Currency.USD, .Credit, false)
+    let d1 = deposit(mut l, "d1", 1000, 10)?
+    deposit(mut l, "d2", 400, 11)?
+    Ledger.post(mut l, "u", [e(usd, 70), e(usd2, -70)], "usd", 12)?
+    Ledger.reverse(mut l, "r1", d1.id, 13)?
+    let h1 = Ledger.hold(mut l, "h1", 2, 3, 100, 500, 14)?
+    let h2 = Ledger.hold(mut l, "h2", 2, 3, 100, 500, 14)?
+    Ledger.hold(mut l, "h3", 2, 3, 100, 20, 14)?       // will expire
+    Ledger.hold(mut l, "h4", 2, 3, 50, 900, 14)?       // stays pending
+    Ledger.post_hold(mut l, "p1", h1.id, 60, 15)?
+    Ledger.void_hold(mut l, "v2", h2.id, 16)?
+    deposit(mut l, "d3", 5, 30)?                        // 30 >= 20: expires h3
+    l
+}
+
+test "replay: the journal rebuilds exactly the live state" {
+    let l = history()?
+    let again = Ledger.replay([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], Ledger.journal(l))?
+    assert Ledger.digest(again) == Ledger.digest(l)
+    assert Ledger.balance(again, 2)? == Ledger.balance(l, 2)?
+    assert Ledger.journal_len(again) == Ledger.journal_len(l)
+}
+
+test "replay: a damaged journal is refused" {
+    let l = history()?
+    let j = Ledger.journal(l)
+    let k: [u8; 16] = [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7]
+    // missing first record: the second account would be id 2 in an empty ledger
+    let tail = j.to_vec().slice(1, j.len())
+    assert (try { Ledger.replay(k, tail.view_of())? }) is .Err(.CorruptJournal)
+    // a record twice: duplicate id / key
+    let dup: Vec<Record> = []
+    for r in j { dup.push(r.clone()) }
+    dup.push(j[0].clone())
+    assert (try { Ledger.replay(k, dup.view_of())? }) is .Err(.CorruptJournal)
+    // two records swapped: ids out of order
+    let swapped: Vec<Record> = []
+    for r in j { swapped.push(r.clone()) }
+    let a = swapped[3].clone()
+    swapped[3] = swapped[4].clone()
+    swapped[4] = a
+    assert (try { Ledger.replay(k, swapped.view_of())? }) is .Err(.CorruptJournal)
+}
+
+test "audit: passes on a varied history" {
+    let l = history()?
+    Ledger.audit(l)?
+}
+
+test "audit: passes on an empty ledger" {
+    let l = fresh()
+    Ledger.audit(l)?
+}
+
+// The audit must be able to FAIL. Tests share the ledger's namespace, so they can tamper
+// with private state directly; nothing outside this package can.
+
+test "audit: catches a tampered balance" {
+    let l = history()?
+    l.raw[0] = l.raw[0] + 1
+    assert (try { Ledger.audit(l)? }) is .Err(.BalanceMismatch { account: 1 })
+}
+
+test "audit: catches a tampered reservation" {
+    let l = history()?
+    l.reserved[1] = l.reserved[1] + 1
+    assert (try { Ledger.audit(l)? }) is .Err(.ReserveMismatch { account: 2 })
+}
+
+test "audit: catches an unbalanced transaction" {
+    let l = history()?
+    l.txs[0].entries[0] = Entry { account: l.txs[0].entries[0].account, amount: l.txs[0].entries[0].amount + 1 }
+    assert (try { Ledger.audit(l)? }) is .Err(.TxUnbalanced { tx: 1 })
+}
+
+test "audit: catches a hold in an impossible state" {
+    let l = history()?
+    // hold 4 is still pending; pretend it was posted for more than it held
+    l.holds[3].state = .Posted
+    l.holds[3].posted = 9999
+    assert (try { Ledger.audit(l)? }) is .Err(.HoldInvalid { hold: 4 })
+}
+
+test "audit: catches a broken reversal link" {
+    let l = history()?
+    l.reversed_by[0] = 0
+    assert (try { Ledger.audit(l)? }) is .Err(.ReversalInvalid { tx: 1 })
+}
+
+test "audit: catches a missing idempotency record" {
+    let l = history()?
+    std.SecureMap.remove(mut l.keys, "d2")
+    assert (try { Ledger.audit(l)? }) is .Err(.IdempotencyBroken)
+}
+
+test "audit: catches state that replay would not produce" {
+    let l = history()?
+    l.now = l.now + 0
+    l.accounts[0].opened_at = 0       // journal says 0 already; change something the journal pins
+    l.accounts[2].no_negative = true  // the journal says false
+    assert (try { Ledger.audit(l)? }) is .Err(.JournalMismatch)
+}
+
+test "audit: catches a no_negative account below zero" {
+    let l = history()?
+    // force wallet negative by tampering with raw and cumulative entries together
+    let i = 1
+    l.raw[i] = 5
+    l.acct_entries[i][l.acct_entries[i].len() - 1].cum = 5
+    assert (try { Ledger.audit(l)? }) is .Err(.BalanceMismatch { account: 2 })
+}
+
+test "failed commands change nothing" {
+    let l = history()?
+    let before = Ledger.digest(l)
+    let jl = Ledger.journal_len(l)
+    // time moves only to 30, where everything due has already expired, so nothing is due now
+    let bad_calls: u64 = 0
+    if (try { deposit(mut l, "d1", 999, 31)? }) is .Err(.IdempotencyConflict) { bad_calls += 1 }
+    if (try { Ledger.post(mut l, "z1", [e(1, 1), e(3, -2)], "", 31)? }) is .Err(.Unbalanced) { bad_calls += 1 }
+    if (try { Ledger.reverse(mut l, "z2", 1, 31)? }) is .Err(.AlreadyReversed) { bad_calls += 1 }
+    if (try { Ledger.hold(mut l, "z3", 2, 2, 1, 99, 31)? }) is .Err(.SameAccount) { bad_calls += 1 }
+    if (try { Ledger.post_hold(mut l, "z4", 4, 51, 31)? }) is .Err(.AmountExceedsHold) { bad_calls += 1 }
+    if (try { Ledger.void_hold(mut l, "z5", 1, 31)? }) is .Err(.HoldNotPending) { bad_calls += 1 }
+    if (try { Ledger.open_account(mut l, "z6", "cash", money.Currency.INR, .Debit, false, 31)? }) is .Err(.AccountExists) { bad_calls += 1 }
+    assert bad_calls == 7
+    // the clock argument 31 was never recorded because nothing succeeded
+    assert Ledger.journal_len(l) == jl
+    assert Ledger.last_time(l) == 30
+    Ledger.audit(l)?
+    assert before == Ledger.digest(l)
+}

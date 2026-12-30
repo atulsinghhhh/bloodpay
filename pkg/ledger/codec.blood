@@ -1,0 +1,270 @@
+namespace ledger
+
+// Record <-> bytes. Pure: no storage. The store saves these bytes; nothing else interprets them.
+//
+// Layout (all integers little-endian):
+//   byte 0   format version (FORMAT_VERSION). A different value is refused with UnsupportedVersion.
+//   byte 1   record kind (1 AccountOpened, 2 TxPosted, 3 HoldPlaced, 4 HoldPosted, 5 HoldVoided, 6 HoldExpired)
+//   fields   u64 = 8 bytes; i64 = the same 8 bytes as a bit pattern; str = u32 length + bytes;
+//            bool = 1 byte (0 or 1); Option<u64> = 1 byte tag (0 or 1) then u64 when 1;
+//            currency = its ISO code as a str; entries = u32 count then (u64 account, i64 amount) each.
+// Decoding is strict: unknown version, unknown tag, a length that runs past the end, an invalid
+// string, a count above the limits, or bytes left over after the record all fail. It never guesses.
+//
+// Adding a field or kind later means a NEW version number and a decoder that still reads version 1.
+
+pub const FORMAT_VERSION: u8 = 1
+
+/// Largest string the codec will accept (idempotency fp holds up to 100 entries).
+priv const MAX_STR: u64 = 16384
+
+priv fn put_u64(mut o: std.bytes.Bytes, v: u64) { o.push_u64_le(v) }
+priv fn put_i64(mut o: std.bytes.Bytes, v: i64) { o.push_u64_le(v.to_u64()) }
+priv fn put_bool(mut o: std.bytes.Bytes, v: bool) { o.push_byte(if v { 1 } else { 0 }) }
+priv fn put_str(mut o: std.bytes.Bytes, s: str) {
+    o.push_u32_le(s.len().to_u32())
+    o.push_str(s)
+}
+priv fn put_opt(mut o: std.bytes.Bytes, v: Option<u64>) {
+    if v is .Some(x) {
+        o.push_byte(1)
+        o.push_u64_le(x)
+    } else {
+        o.push_byte(0)
+    }
+}
+priv fn put_side(mut o: std.bytes.Bytes, s: Side) { o.push_byte(if s == .Debit { 0 } else { 1 }) }
+priv fn put_account(mut o: std.bytes.Bytes, a: Account) {
+    put_u64(mut o, a.id)
+    put_str(mut o, a.code)
+    put_str(mut o, money.Currency.code(a.currency))
+    put_side(mut o, a.normal)
+    put_bool(mut o, a.no_negative)
+    put_u64(mut o, a.opened_at)
+}
+priv fn put_tx(mut o: std.bytes.Bytes, t: Transaction) {
+    put_u64(mut o, t.id)
+    o.push_u32_le(t.entries.len().to_u32())
+    for e in t.entries {
+        put_u64(mut o, e.account)
+        put_i64(mut o, e.amount)
+    }
+    put_str(mut o, t.memo)
+    put_u64(mut o, t.at)
+    put_opt(mut o, t.reverses)
+    put_opt(mut o, t.hold)
+}
+priv fn put_hold(mut o: std.bytes.Bytes, h: Hold) {
+    put_u64(mut o, h.id)
+    put_u64(mut o, h.debit)
+    put_u64(mut o, h.credit)
+    put_i64(mut o, h.amount)
+    put_u64(mut o, h.placed_at)
+    put_u64(mut o, h.expires_at)
+    o.push_byte(match h.state { .Pending => 0, .Posted => 1, .Voided => 2, .Expired => 3 })
+    put_i64(mut o, h.posted)
+    put_u64(mut o, h.resolved_at)
+}
+
+/// The bytes that represent `r` (version 1).
+pub fn Record.encode(r: Record) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(96)
+    o.push_byte(FORMAT_VERSION)
+    match r {
+        .AccountOpened { key, fp, account } => {
+            o.push_byte(1)
+            put_str(mut o, key)
+            put_str(mut o, fp)
+            put_account(mut o, account)
+        }
+        .TxPosted { key, fp, tx } => {
+            o.push_byte(2)
+            put_str(mut o, key)
+            put_str(mut o, fp)
+            put_tx(mut o, tx)
+        }
+        .HoldPlaced { key, fp, hold } => {
+            o.push_byte(3)
+            put_str(mut o, key)
+            put_str(mut o, fp)
+            put_hold(mut o, hold)
+        }
+        .HoldPosted { key, fp, hold_id, amount, tx } => {
+            o.push_byte(4)
+            put_str(mut o, key)
+            put_str(mut o, fp)
+            put_u64(mut o, hold_id)
+            put_i64(mut o, amount)
+            put_tx(mut o, tx)
+        }
+        .HoldVoided { key, fp, hold_id, at } => {
+            o.push_byte(5)
+            put_str(mut o, key)
+            put_str(mut o, fp)
+            put_u64(mut o, hold_id)
+            put_u64(mut o, at)
+        }
+        .HoldExpired { hold_id, at } => {
+            o.push_byte(6)
+            put_u64(mut o, hold_id)
+            put_u64(mut o, at)
+        }
+    }
+    o
+}
+
+// ── decoding ─────────────────────────────────────────────────────────────────
+
+priv fn need(b: [u8], pos: u64, n: u64) -> () fails { Error } {
+    if pos > b.len() || n > b.len() - pos { fail .CorruptRecord }
+}
+
+priv fn get_byte(b: [u8], mut pos: u64) -> u8 fails { Error } {
+    need(b, pos, 1)?
+    let x = b[pos]
+    pos += 1
+    x
+}
+
+priv fn get_u64(b: [u8], mut pos: u64) -> u64 fails { Error } {
+    need(b, pos, 8)?
+    let v: u64 = 0
+    for i in 0..8 {
+        v = v | (b[pos + i].to_u64() << (8 * i))
+    }
+    pos += 8
+    v
+}
+
+priv fn get_i64(b: [u8], mut pos: u64) -> i64 fails { Error } {
+    get_u64(b, mut pos)?.to_i64()
+}
+
+priv fn get_u32(b: [u8], mut pos: u64) -> u64 fails { Error } {
+    need(b, pos, 4)?
+    let v: u64 = 0
+    for i in 0..4 {
+        v = v | (b[pos + i].to_u64() << (8 * i))
+    }
+    pos += 4
+    v
+}
+
+priv fn get_bool(b: [u8], mut pos: u64) -> bool fails { Error } {
+    let x = get_byte(b, mut pos)?
+    if x > 1 { fail .CorruptRecord }
+    x == 1
+}
+
+priv fn get_str(b: [u8], mut pos: u64) -> str fails { Error } {
+    let n = get_u32(b, mut pos)?
+    if n > MAX_STR { fail .CorruptRecord }
+    need(b, pos, n)?
+    let o = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { o.push_byte(b[pos + i]) }
+    pos += n
+    try { o.to_str()? } catch { _ => fail .CorruptRecord }
+}
+
+priv fn get_opt(b: [u8], mut pos: u64) -> Option<u64> fails { Error } {
+    let t = get_byte(b, mut pos)?
+    if t == 0 { return .None }
+    if t != 1 { fail .CorruptRecord }
+    .Some(get_u64(b, mut pos)?)
+}
+
+priv fn get_account(b: [u8], mut pos: u64) -> Account fails { Error } {
+    let id = get_u64(b, mut pos)?
+    let code = get_str(b, mut pos)?
+    let cur_code = get_str(b, mut pos)?
+    let currency = try { money.Currency.from_code(cur_code)? } catch { _ => fail .CorruptRecord }
+    let side_byte = get_byte(b, mut pos)?
+    if side_byte > 1 { fail .CorruptRecord }
+    let normal = if side_byte == 0 { Side.Debit } else { Side.Credit }
+    let no_negative = get_bool(b, mut pos)?
+    let opened_at = get_u64(b, mut pos)?
+    Account { id, code, currency, normal, no_negative, opened_at }
+}
+
+priv fn get_tx(b: [u8], mut pos: u64) -> Transaction fails { Error } {
+    let id = get_u64(b, mut pos)?
+    let n = get_u32(b, mut pos)?
+    if n > MAX_ENTRIES { fail .CorruptRecord }
+    let entries: Vec<Entry> = []
+    for _i in 0..n {
+        let account = get_u64(b, mut pos)?
+        let amount = get_i64(b, mut pos)?
+        entries.push(Entry { account, amount })
+    }
+    let memo = get_str(b, mut pos)?
+    let at = get_u64(b, mut pos)?
+    let reverses = get_opt(b, mut pos)?
+    let hold = get_opt(b, mut pos)?
+    Transaction { id, entries: move entries, memo, at, reverses, hold }
+}
+
+priv fn get_hold(b: [u8], mut pos: u64) -> Hold fails { Error } {
+    let id = get_u64(b, mut pos)?
+    let debit = get_u64(b, mut pos)?
+    let credit = get_u64(b, mut pos)?
+    let amount = get_i64(b, mut pos)?
+    let placed_at = get_u64(b, mut pos)?
+    let expires_at = get_u64(b, mut pos)?
+    let sb = get_byte(b, mut pos)?
+    let state = match sb {
+        0 => HoldState.Pending
+        1 => HoldState.Posted
+        2 => HoldState.Voided
+        3 => HoldState.Expired
+        _ => fail .CorruptRecord
+    }
+    let posted = get_i64(b, mut pos)?
+    let resolved_at = get_u64(b, mut pos)?
+    Hold { id, debit, credit, amount, placed_at, expires_at, state, posted, resolved_at }
+}
+
+/// The record `b` represents. Fails with UnsupportedVersion if it was written by a format this
+/// code does not know, and with CorruptRecord for anything malformed. Never returns a guess.
+pub fn Record.decode(b: [u8]) -> Record fails { Error } {
+    let pos: u64 = 0
+    let ver = get_byte(b, mut pos)?
+    if ver != FORMAT_VERSION { fail .UnsupportedVersion }
+    let kind = get_byte(b, mut pos)?
+    let rec = match kind {
+        1 => {
+            let key = get_str(b, mut pos)?
+            let fp = get_str(b, mut pos)?
+            Record.AccountOpened { key, fp, account: get_account(b, mut pos)? }
+        }
+        2 => {
+            let key = get_str(b, mut pos)?
+            let fp = get_str(b, mut pos)?
+            Record.TxPosted { key, fp, tx: get_tx(b, mut pos)? }
+        }
+        3 => {
+            let key = get_str(b, mut pos)?
+            let fp = get_str(b, mut pos)?
+            Record.HoldPlaced { key, fp, hold: get_hold(b, mut pos)? }
+        }
+        4 => {
+            let key = get_str(b, mut pos)?
+            let fp = get_str(b, mut pos)?
+            let hold_id = get_u64(b, mut pos)?
+            let amount = get_i64(b, mut pos)?
+            Record.HoldPosted { key, fp, hold_id, amount, tx: get_tx(b, mut pos)? }
+        }
+        5 => {
+            let key = get_str(b, mut pos)?
+            let fp = get_str(b, mut pos)?
+            let hold_id = get_u64(b, mut pos)?
+            Record.HoldVoided { key, fp, hold_id, at: get_u64(b, mut pos)? }
+        }
+        6 => {
+            let hold_id = get_u64(b, mut pos)?
+            Record.HoldExpired { hold_id, at: get_u64(b, mut pos)? }
+        }
+        _ => fail .CorruptRecord
+    }
+    if pos != b.len() { fail .CorruptRecord }
+    rec
+}

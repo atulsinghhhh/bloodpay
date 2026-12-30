@@ -1,0 +1,321 @@
+namespace crashwriter
+
+// Usage (see tools/crashtest.sh):
+//   crashwriter write <db> <seed> <start_i> <count>     run commands start_i.. (count 0 = forever)
+//   crashwriter check <db> <seed> <ackfile>             recover and verify
+//
+// Command i is a pure function of (seed, i), never of ledger state, so after a crash the same
+// command can be regenerated and retried with the same idempotency key.
+// Output lines:  I <i>            about to run command i (printed BEFORE it runs)
+//                A <i> <kind> <id> <replayed>   command i returned a receipt (printed AFTER)
+//                R <i>            command i was refused by the ledger (no receipt)
+
+priv fn say(s: str) -> () needs { std.sys.Stdio, std.sys.Process } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("crashwriter: cannot write output")
+        std.sys.Process.exit(9)
+    } }
+}
+
+/// A number from the command line or the ack file. A malformed one stops the run (exit 6): a
+/// checker that guessed 0 could silently check the wrong command.
+priv fn num(s: str) -> u64 needs { std.sys.Stdio, std.sys.Process } {
+    try { std.text.parse_u64(s)? } catch {
+        std.Malformed { .. } => bad_number(s)
+        std.Overflow { .. } => bad_number(s)
+    }
+}
+
+priv fn no_ack_file(path: str) -> str needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("crashwriter: cannot read ack file ${path}")
+    std.sys.Process.exit(6)
+    ""
+}
+
+priv fn bad_number(s: str) -> u64 needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("crashwriter: not a number: '${s}'")
+    std.sys.Process.exit(6)
+    0
+}
+
+priv fn hk() -> [u8; 16] { [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4] }
+
+priv fn w(seed: u64, i: u64, k: u64) -> u64 { std.rand.splitmix_word(seed, i * 16 + k) }
+
+priv fn now_of(i: u64) -> u64 { 100 + i * 10 }
+
+@derive(Copy)
+priv struct Out { kind: u64, id: u64, replayed: bool, refused: bool }
+
+priv fn fin(kind: u64, r: Result<ledger.Receipt, ledger_store.StoreError>) -> Out fails { ledger_store.StoreError } {
+    match r {
+        .Ok(rc) => Out { kind, id: rc.id, replayed: rc.replayed, refused: false }
+        .Err(e) => match e {
+            ledger_store.StoreError.Refused { .. } => Out { kind, id: 0, replayed: false, refused: true }
+            _ => fail e
+        }
+    }
+}
+
+/// Command `i`. 1-4 open the accounts; after that a seeded mix, many of which the ledger refuses.
+priv fn apply(mut s: ledger_store.Store, seed: u64, i: u64) -> Out needs { std.sys.Fs } fails { ledger_store.StoreError } {
+    let key = "c${i}"
+    let now = now_of(i)
+    if i < 4 {
+        let side = if i == 0 { ledger.Side.Debit } else { ledger.Side.Credit }
+        let nn = i == 1 || i == 2
+        return fin(1, try { ledger_store.Store.open_account(mut s, key, "acct:${i}", money.Currency.INR, side, nn, now)? })?
+    }
+    let r = w(seed, i, 0) % 100
+    let a = 1 + w(seed, i, 1) % 4
+    let b = 1 + (a + w(seed, i, 2) % 3) % 4
+    let amt = (1 + w(seed, i, 3) % 500).to_i64()
+    if r < 40 {
+        return fin(2, try { ledger_store.Store.post(mut s, key, [ledger.Entry { account: a, amount: amt }, ledger.Entry { account: b, amount: 0 - amt }], "p${i}", now)? })?
+    }
+    if r < 50 {
+        return fin(3, try { ledger_store.Store.reverse(mut s, key, 1 + w(seed, i, 4) % (i / 2 + 1), now)? })?
+    }
+    if r < 65 {
+        return fin(4, try { ledger_store.Store.hold(mut s, key, a, b, amt, now + w(seed, i, 5) % 80, now)? })?
+    }
+    if r < 80 {
+        return fin(5, try { ledger_store.Store.post_hold(mut s, key, 1 + w(seed, i, 4) % (i / 8 + 1), 1 + (amt % 200), now)? })?
+    }
+    if r < 88 {
+        return fin(6, try { ledger_store.Store.void_hold(mut s, key, 1 + w(seed, i, 4) % (i / 8 + 1), now)? })?
+    }
+    if r < 94 {
+        // not keyed and not checked on replay; included so expiry records get written mid-run
+        let n = ledger_store.Store.expire_due(mut s, now)?
+        return Out { kind: 7, id: n, replayed: false, refused: false }
+    }
+    let c = 1 + (b % 4)
+    let c2 = if c == a { 1 + (c % 4) } else { c }
+    let c3 = if c2 == b { 1 + (c2 % 4) } else { c2 }
+    return fin(2, try { ledger_store.Store.post(mut s, key, [
+        ledger.Entry { account: a, amount: amt }
+        ledger.Entry { account: b, amount: 0 - 1 }
+        ledger.Entry { account: c3, amount: 1 - amt }
+    ], "m${i}", now)? })?
+}
+
+priv fn write_loop(mut s: ledger_store.Store, seed: u64, start: u64, count: u64) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ledger_store.StoreError } {
+    let i = start
+    while count == 0 || i < start + count {
+        say("I ${i}\n")
+        let o = apply(mut s, seed, i)?
+        if o.refused { say("R ${i}\n") } else { say("A ${i} ${o.kind} ${o.id} ${o.replayed}\n") }
+        i += 1
+    }
+    say("DONE ${i}\n")
+}
+
+/// The same command i as `apply`, but on a plain in-memory ledger (Phase 2 style: it keeps the whole
+/// journal). Used only to measure what dropping the journal from memory saves, on identical commands.
+priv fn apply_mem(mut l: ledger.Ledger, seed: u64, i: u64) -> bool {
+    let key = "c${i}"
+    let now = now_of(i)
+    if i < 4 {
+        let side = if i == 0 { ledger.Side.Debit } else { ledger.Side.Credit }
+        return try { ledger.Ledger.open_account(mut l, key, "acct:${i}", money.Currency.INR, side, i == 1 || i == 2, now)? } is .Ok(_)
+    }
+    let ok = false
+    let r = w(seed, i, 0) % 100
+    let a = 1 + w(seed, i, 1) % 4
+    let b = 1 + (a + w(seed, i, 2) % 3) % 4
+    let amt = (1 + w(seed, i, 3) % 500).to_i64()
+    if r < 40 {
+        ok = try { ledger.Ledger.post(mut l, key, [ledger.Entry { account: a, amount: amt }, ledger.Entry { account: b, amount: 0 - amt }], "p${i}", now)? } is .Ok(_)
+    } else if r < 50 {
+        ok = try { ledger.Ledger.reverse(mut l, key, 1 + w(seed, i, 4) % (i / 2 + 1), now)? } is .Ok(_)
+    } else if r < 65 {
+        ok = try { ledger.Ledger.hold(mut l, key, a, b, amt, now + w(seed, i, 5) % 80, now)? } is .Ok(_)
+    } else if r < 80 {
+        ok = try { ledger.Ledger.post_hold(mut l, key, 1 + w(seed, i, 4) % (i / 8 + 1), 1 + (amt % 200), now)? } is .Ok(_)
+    } else if r < 88 {
+        ok = try { ledger.Ledger.void_hold(mut l, key, 1 + w(seed, i, 4) % (i / 8 + 1), now)? } is .Ok(_)
+    } else if r < 94 {
+        ok = try { ledger.Ledger.expire_due(mut l, now)? } is .Ok(_)
+    } else {
+        let c = 1 + (b % 4)
+        let c2 = if c == a { 1 + (c % 4) } else { c }
+        let c3 = if c2 == b { 1 + (c2 % 4) } else { c2 }
+        ok = try { ledger.Ledger.post(mut l, key, [
+            ledger.Entry { account: a, amount: amt }
+            ledger.Entry { account: b, amount: 0 - 1 }
+            ledger.Entry { account: c3, amount: 1 - amt }
+        ], "m${i}", now)? } is .Ok(_)
+    }
+    ok
+}
+
+/// Build a big test file quickly (NOT crash safe; see Store.open_unsafe_fast). No per-command output.
+priv fn bulk_loop(mut s: ledger_store.Store, seed: u64, count: u64) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ledger_store.StoreError } {
+    let i: u64 = 0
+    while i < count {
+        apply(mut s, seed, i)?
+        i += 1
+        if i % 100000 == 0 { say("# bulk ${i} rows=${ledger_store.Store.rows_saved(s)}\n") }
+    }
+}
+
+/// Recovery has already happened (open). Time the audit and run queries into the past.
+priv fn measure(mut s: ledger_store.Store, seed: u64) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { ledger_store.StoreError } {
+    let l = ledger_store.Store.ledger(s)
+    say("# ledger: accounts=${ledger.Ledger.account_count(l)} txs=${ledger.Ledger.tx_count(l)} holds=${ledger.Ledger.hold_count(l)} journal_len=${ledger.Ledger.journal_len(l)} in_memory_journal=${ledger.Ledger.journal(l).len()}\n")
+    let t0 = std.sys.Clock.now()
+    let sum: i64 = 0
+    let last = ledger.Ledger.last_time(l)
+    for q in 0..1000 {
+        let id = 1 + w(seed, q, 1) % 4
+        let t = w(seed, q, 2) % (last + 1)
+        sum += (ledger.Ledger.balance_at(l, id, t) ?? money.Money.new(0, money.Currency.INR)).minor % 1000
+    }
+    let t1 = std.sys.Clock.now()
+    say("# 1000 balance_at queries at random past times: ${(t1 - t0) / 1000} us total (checksum ${sum})\n")
+    let n: u64 = 0
+    let after: u64 = 0
+    while true {
+        let page = ledger.Ledger.entries_for(l, 1, after, 100) ?? []
+        if page.len() == 0 { break }
+        after = page[page.len() - 1].tx
+        n += page.len()
+    }
+    say("# paged all ${n} entries of account 1, 100 per page\n")
+    let t2 = std.sys.Clock.now()
+    ledger_store.Store.audit(mut s)?
+    let t3 = std.sys.Clock.now()
+    say("# audit (state + whole journal re-read from disk and replayed) ok in ${(t3 - t2) / 1000000} ms\n")
+}
+
+@derive(Copy)
+priv struct Acked { i: u64, kind: u64, id: u64 }
+
+priv fn check_all(mut s: ledger_store.Store, seed: u64, ackfile: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { ledger_store.StoreError } {
+    let text = try { std.sys.Fs.read_text(ackfile)? } catch {
+        std.sys.IoError { .. } => no_ack_file(ackfile)
+        std.Malformed { .. } => no_ack_file(ackfile)
+    }
+    let acked: Vec<Acked> = []
+    let last_intent: Option<u64> = .None
+    let last_done: Option<u64> = .None
+    for line in std.text.lines(text) {
+        let f = std.text.split(line, " ")
+        if f.len() < 2 { continue }
+        let i = num(f[1])
+        if f[0] == "I" { last_intent = .Some(i) }
+        if f[0] == "R" { last_done = .Some(i) }
+        if f[0] == "A" && f.len() >= 4 {
+            last_done = .Some(i)
+            acked.push(Acked {
+                i
+                kind: num(f[2])
+                id: num(f[3])
+            })
+        }
+    }
+    // 1. every command that got a receipt before the kill is still there: retrying its key must
+    //    answer "replayed" with the same id and move nothing
+    let before = ledger.Ledger.journal_len(ledger_store.Store.ledger(s))
+    for a in acked {
+        if a.kind == 7 { continue }
+        let o = apply(mut s, seed, a.i)?
+        if o.refused || !o.replayed || o.id != a.id {
+            say("# MISSING acked command ${a.i} kind=${a.kind} id=${a.id}: retry gave refused=${o.refused} replayed=${o.replayed} id=${o.id}\n")
+            std.sys.Process.exit(1)
+        }
+    }
+    if ledger.Ledger.journal_len(ledger_store.Store.ledger(s)) != before {
+        say("# retrying acknowledged commands changed the journal\n")
+        std.sys.Process.exit(1)
+    }
+    // 2. the command that was in flight when the process died: saved or not, retrying it is safe
+    //    and moves money at most once
+    let inflight = match last_intent {
+        .None => false
+        .Some(li) => match last_done { .None => true, .Some(ld) => li != ld }
+    }
+    if inflight {
+        let li = last_intent ?? 0
+        let o1 = apply(mut s, seed, li)?
+        let j1 = ledger.Ledger.journal_len(ledger_store.Store.ledger(s))
+        let o2 = apply(mut s, seed, li)?
+        let keyed = o1.kind != 7
+        if ledger.Ledger.journal_len(ledger_store.Store.ledger(s)) != j1 || (keyed && !o1.refused && (!o2.replayed || o2.id != o1.id)) {
+            say("# in-flight command ${li} moved money twice\n")
+            std.sys.Process.exit(1)
+        }
+        say("# inflight ${li} saved=${o1.replayed} refused=${o1.refused}\n")
+        // tell the script how it resolved, so the next writer continues after it
+        if o1.refused { say("R ${li}\n") } else { say("A ${li} ${o1.kind} ${o1.id} ${o1.replayed}\n") }
+    }
+    // 3. every rule still holds (state + the journal read back from disk)
+    try { ledger_store.Store.audit(mut s)? } catch { e => {
+        say("# AUDIT FAILED ${e}\n")
+        std.sys.Process.exit(1)
+    } }
+    say("# OK acked=${acked.len()} rows=${ledger_store.Store.rows_saved(s)}\n")
+}
+
+priv fn session(move s: ledger_store.Store, a: [str], seed: u64) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if a[0] == "open" {
+        say("# opened rows=${ledger_store.Store.rows_saved(s)}\n")
+        ledger_store.Store.close(move s)
+        return
+    }
+    let r = if a[0] == "bulk" {
+        let count = num(a[3])
+        try { bulk_loop(mut s, seed, count)? }
+    } else if a[0] == "measure" {
+        try { measure(mut s, seed)? }
+    } else if a[0] == "write" {
+        let start = num(a[3])
+        let count = num(a[4])
+        try { write_loop(mut s, seed, start, count)? }
+    } else {
+        try { check_all(mut s, seed, a[3].clone())? }
+    }
+    ledger_store.Store.close(move s)
+    if r is .Err(e) {
+        say("# ERROR ${e}\n")
+        std.sys.Process.exit(5)
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 3 { std.sys.Process.exit(2) }
+        let seed = num(a[2])
+        if a[0] == "inmem" {
+            // inmem <ignored> <seed> <count> [audit]: Phase 2 style, journal kept in memory
+            let count = num(a[3])
+            let l = ledger.Ledger.new(hk())
+            let applied: u64 = 0
+            for i in 0..count { if apply_mem(mut l, seed, i) { applied += 1 } }
+            say("# inmem applied=${applied}\n")
+            say("# inmem journal_len=${ledger.Ledger.journal_len(l)} txs=${ledger.Ledger.tx_count(l)}\n")
+            if a.len() > 4 {
+                let v = try { ledger.Ledger.audit(l)? }
+                say("# inmem audit ${v is .Ok(_)}\n")
+            }
+            return
+        }
+        let t0 = std.sys.Clock.now()
+        let opened = if a[0] == "bulk" {
+            try { ledger_store.Store.open_unsafe_fast(a[1].clone(), hk())? }
+        } else {
+            try { ledger_store.Store.open(a[1].clone(), hk())? }
+        }
+        let t1 = std.sys.Clock.now()
+        if a[0] == "measure" { say("# open (recovery: integrity check + read + verify chain + replay) took ${(t1 - t0) / 1000000} ms\n") }
+        match opened {
+            .Err(e) => {
+                say("# OPEN_ERROR ${e}\n")
+                std.sys.Process.exit(if e == ledger_store.StoreError.Locked { 4 } else { 3 })
+            }
+            .Ok(s) => session(move s, a, seed)
+        }
+    }
+}

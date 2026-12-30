@@ -1,0 +1,266 @@
+namespace upi
+
+// UPI "pay" deep links: upi://pay?pa=kash@example&pn=Kash&am=499.00&cu=INR&tn=Order%201&tr=ORD1
+//
+// This module builds, parses and validates links. It never talks to a bank, and it must
+// never be given a UPI PIN or any secret: a payment link only says WHO to pay and HOW MUCH.
+// The field rules below are BloodPay's own conservative checks, not an NPCI certification.
+
+/// Why a link was refused.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotUpiPay
+    MalformedLink
+    DuplicateParam
+    BadEncoding
+    MissingPayee
+    InvalidVpa
+    InvalidName
+    InvalidAmount
+    InvalidCurrency
+    InvalidNote
+    InvalidReference
+    TooLongForQr
+}
+
+/// A validated payment request. `cu` is always INR, so it is not stored.
+@derive(Eq, Show)
+pub struct UpiLink {
+    /// Payee address, e.g. "kash@example".
+    pa: str
+    /// Payee name.
+    pn: str
+    /// Amount in INR; `.None` lets the payer type it.
+    am: Option<money.Money>
+    /// Note shown to the payer.
+    tn: Option<str>
+    /// Merchant transaction reference.
+    tr: Option<str>
+}
+
+// ── field validation ─────────────────────────────────────────────────────────
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// A virtual payment address: `handle@provider`. The handle is 2-50 of letters, digits,
+/// '.', '-', '_'. The provider is 2-30 of letters, digits and '.', starting with a letter.
+pub fn validate_vpa(s: str) -> () fails { Error } {
+    let n = s.len()
+    if n < 5 || n > 81 { fail .InvalidVpa }
+    // exactly one '@': find it by counting, so a missing or repeated one is the same failure
+    let at: u64 = 0
+    let ats: u64 = 0
+    for i in 0..n {
+        if s.byte(i) == '@' {
+            if ats == 0 { at = i }
+            ats += 1
+        }
+    }
+    if ats != 1 { fail .InvalidVpa }
+    let rest = at + 1
+    let handle_len = at
+    let prov_len = n - rest
+    if handle_len < 2 || handle_len > 50 { fail .InvalidVpa }
+    if prov_len < 2 || prov_len > 30 { fail .InvalidVpa }
+    for i in 0..handle_len {
+        let b = s.byte(i)
+        if !(is_alnum(b) || b == '.' || b == '-' || b == '_') { fail .InvalidVpa }
+    }
+    if !is_alpha(s.byte(rest)) { fail .InvalidVpa }
+    for i in rest..n {
+        let b = s.byte(i)
+        if !(is_alnum(b) || b == '.') { fail .InvalidVpa }
+    }
+}
+
+/// No control characters (including newlines) and a sane length in bytes.
+priv fn clean_text(s: str, min: u64, max: u64) -> bool {
+    let n = s.len()
+    if n < min || n > max { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn clean_ref(s: str) -> bool {
+    let n = s.len()
+    if n < 1 || n > 35 { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if !(is_alnum(b) || b == '.' || b == '-' || b == '_') { return false }
+    }
+    true
+}
+
+priv fn check_amount(m: money.Money) -> () fails { Error } {
+    if m.currency != money.Currency.INR { fail .InvalidCurrency }
+    if m.minor <= 0 { fail .InvalidAmount }
+}
+
+/// Build a link, validating every field.
+///   pa  payee address        (required, see `validate_vpa`)
+///   pn  payee name           (required, 1-99 bytes, no control characters)
+///   am  amount               (optional, INR, greater than zero)
+///   tn  note                 (optional, 1-80 bytes, no control characters)
+///   tr  transaction ref      (optional, 1-35 of letters, digits, '.', '-', '_')
+pub fn UpiLink.new(
+    move pa: str,
+    move pn: str,
+    am: Option<money.Money>,
+    move tn: Option<str>,
+    move tr: Option<str>,
+) -> UpiLink fails { Error } {
+    validate_vpa(pa)?
+    if !clean_text(pn, 1, 99) { fail .InvalidName }
+    if am is .Some(m) { check_amount(m)? }
+    if tn is .Some(t) { if !clean_text(t, 1, 80) { fail .InvalidNote } }
+    if tr is .Some(r) { if !clean_ref(r) { fail .InvalidReference } }
+    UpiLink { pa, pn, am, tn, tr }
+}
+
+// ── percent-encoding ─────────────────────────────────────────────────────────
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn unhex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    .None
+}
+
+/// Encode everything except letters, digits and `- . _ ~`. `keep_at` leaves '@' as is, which is
+/// how UPI apps write the payee address.
+priv fn push_encoded(mut out: std.bytes.Bytes, s: str, keep_at: bool) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_alnum(b) || b == '-' || b == '.' || b == '_' || b == '~' || (keep_at && b == '@') {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(b >> 4))
+            out.push_byte(hex_digit(b & 15))
+        }
+    }
+}
+
+priv fn decode(s: str) -> str fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= n { fail .BadEncoding }
+            let hi = unhex(s.byte(i + 1))
+            let lo = unhex(s.byte(i + 2))
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    out.push_byte((h << 4) | l)
+                } else {
+                    fail .BadEncoding
+                }
+            } else {
+                fail .BadEncoding
+            }
+            i += 3
+        } else if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    try { out.to_str()? } catch { _ => fail .BadEncoding }
+}
+
+// ── build / parse ────────────────────────────────────────────────────────────
+
+/// The link text. `cu=INR` is always included.
+pub fn UpiLink.to_uri(l: UpiLink) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("upi://pay?pa=")
+    push_encoded(mut out, l.pa, true)
+    out.push_str("&pn=")
+    push_encoded(mut out, l.pn, false)
+    if l.am is .Some(m) {
+        out.push_str("&am=")
+        out.push_str(money.Money.to_plain(m))
+    }
+    out.push_str("&cu=INR")
+    if l.tn is .Some(t) {
+        out.push_str("&tn=")
+        push_encoded(mut out, t, false)
+    }
+    if l.tr is .Some(r) {
+        out.push_str("&tr=")
+        push_encoded(mut out, r, false)
+    }
+    out.to_str() ?? ""
+}
+
+/// Parse and validate a `upi://pay?...` link. Strict about anything ambiguous:
+/// the scheme must be exactly `upi://pay?`, `pa` and `pn` are required, a known parameter
+/// that appears twice is refused (so two different payees cannot hide in one link), `cu`
+/// if present must be INR, and every value goes through the same checks as `UpiLink.new`.
+/// Parameters this module does not know (mc, mode, url, ...) are ignored.
+pub fn parse(uri: str) -> UpiLink fails { Error } {
+    let prefix = "upi://pay?"
+    if !uri.starts_with(prefix) { fail .NotUpiPay }
+    let query = uri[prefix.len()..uri.len()].clone()
+    if query.len() == 0 { fail .MissingPayee }
+
+    let pa: Option<str> = .None
+    let pn: Option<str> = .None
+    let am: Option<str> = .None
+    let cu: Option<str> = .None
+    let tn: Option<str> = .None
+    let tr: Option<str> = .None
+
+    for pair in query.split("&") {
+        if pair.len() == 0 { continue }
+        let eq = try { pair.find("=")? } catch { _ => fail .MalformedLink }
+        let key = pair[0..eq].clone()
+        let val = decode(pair[eq + 1..pair.len()].clone())?
+        if key == "pa" {
+            if pa is .Some(_) { fail .DuplicateParam }
+            pa = .Some(val)
+        } else if key == "pn" {
+            if pn is .Some(_) { fail .DuplicateParam }
+            pn = .Some(val)
+        } else if key == "am" {
+            if am is .Some(_) { fail .DuplicateParam }
+            am = .Some(val)
+        } else if key == "cu" {
+            if cu is .Some(_) { fail .DuplicateParam }
+            cu = .Some(val)
+        } else if key == "tn" {
+            if tn is .Some(_) { fail .DuplicateParam }
+            tn = .Some(val)
+        } else if key == "tr" {
+            if tr is .Some(_) { fail .DuplicateParam }
+            tr = .Some(val)
+        }
+    }
+
+    if cu is .Some(c) { if c != "INR" { fail .InvalidCurrency } }
+    let amount: Option<money.Money> = .None
+    if am is .Some(text) {
+        let m = try { money.parse_amount(text, money.Currency.INR)? } catch { _ => fail .InvalidAmount }
+        amount = .Some(m)
+    }
+    let .Some(pa_v) = pa else { fail .MissingPayee }
+    let .Some(pn_v) = pn else { fail .InvalidName }
+    UpiLink.new(move pa_v, move pn_v, amount, move tn, move tr)?
+}

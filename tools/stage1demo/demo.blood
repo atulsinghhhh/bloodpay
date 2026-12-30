@@ -1,0 +1,181 @@
+namespace stage1demo
+
+// One function, `run`, does the whole demo and returns a report; `main` prints it and the test
+// asserts it, so what you see is what is tested.
+
+pub struct Report {
+    payments: u64
+    webhooks: u64
+    postings_applied: u64
+    postings_replayed_after_restart: u64
+    reviews: u64
+    sales: i64
+    refunds: i64
+    chargebacks: i64
+    receivable: i64
+    provider_sales: i64
+    provider_refunds: i64
+    provider_chargebacks: i64
+    journal_rows: u64
+    audit_ok: bool
+}
+
+pub enum DemoError {
+    Store { e: ledger_store.StoreError }
+    Provider { e: providers.ProviderError }
+    Ledger { e: ledger.Error }
+}
+
+priv fn hk() -> [u8; 16] { [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6] }
+priv fn inr() -> money.Currency { money.Currency.INR }
+
+priv fn creq(reference: str, amount: i64) -> providers.CreateRequest {
+    providers.CreateRequest { reference: reference.clone(), amount, currency: inr(), method: providers.Method.Upi, auto_capture: true, description: "demo" }
+}
+
+/// Create payments on the simulated provider under a random mix, refund and dispute some of them,
+/// run its clock, and return what the provider holds.
+priv fn drive(world: str, seed: u64, n: u64) -> Vec<providers.Payment> needs { sim.Worlds } fails { providers.ProviderError } {
+    sim.set_mix(world, sim.Mix { decline: 10, insufficient: 5, timeout: 10, delayed: 20 })?
+    sim.set_delivery(world, .DuplicateShuffled)?
+    for i in 0..n {
+        provide { sim.Sim(world) } {
+            let _r = try { providers.Provider.create_payment("k${i}", creq("o${i}", 1000 + (i % 4).to_i64() * 250))? }
+            if providers.Provider.find_payment("o${i}")? is .Some(q) {
+                if q.state == .Captured && std.rand.splitmix_word(seed, i) % 2 == 0 {
+                    let _a = try { providers.Provider.refund("r${i}a", q.id, providers.RefundRequest { reference: "ra${i}", amount: 100 })? }
+                    let _b = try { providers.Provider.refund("r${i}b", q.id, providers.RefundRequest { reference: "rb${i}", amount: 150 })? }
+                }
+                if q.state == .Captured && std.rand.splitmix_word(seed, i + 1000) % 5 == 0 {
+                    let d = try { sim.open_dispute(world, q.id, 200)? }
+                    if d is .Ok(did) { sim.resolve_dispute(world, did, std.rand.splitmix_word(seed, i + 2000) % 2 == 0)? }
+                }
+            }
+        }
+        sim.advance(world, 2 * sim.SECOND)?
+    }
+    sim.advance(world, 60 * sim.SECOND)?
+    let truth: Vec<providers.Payment> = []
+    for i in 0..n {
+        provide { sim.Sim(world) } {
+            if providers.Provider.find_payment("o${i}")? is .Some(q) { truth.push(q.clone()) }
+        }
+    }
+    truth
+}
+
+priv fn open_books(mut s: ledger_store.Store, provider: str) -> () needs { std.sys.Fs } fails { DemoError } {
+    for a in payments.accounts_for(provider, inr()) {
+        // reopening after a restart finds them already there: same key, same input: a replay, not an error
+        try { ledger_store.Store.open_account(mut s, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)? } catch { e => fail DemoError.Store { e } }
+    }
+}
+
+/// Feed webhooks to a tracker and post what they imply into the store. Returns (new postings, replayed postings, reviews).
+priv fn feed(mut s: ledger_store.Store, mut t: payments.Tracker, hooks: Vec<sim.Webhook>, clock: u64) -> (u64, u64, u64) needs { std.sys.Fs, sim.Worlds } fails { DemoError } {
+    let c = clock
+    let fresh: u64 = 0
+    let replayed: u64 = 0
+    let reviews: u64 = 0
+    for h in hooks {
+        let e = try {
+            provide { sim.Sim("rz") } { providers.Provider.parse_webhook(std.bytes.of_str(h.body), h.signature)? }
+        } catch { p => fail DemoError.Provider { e: p } }
+        for x in payments.Tracker.receive(mut t, e) {
+            if x.review is .Some(_) { reviews += 1 }
+            if x.posting is .Some(ps) {
+                let es = try { payments.Posting.entries(ps, ledger_store.Store.ledger(s))? } catch { le => fail DemoError.Ledger { e: le } }
+                c += 1
+                let r = try { ledger_store.Store.post(mut s, ps.key, es.view_of(), ps.memo, c)? } catch { se => fail DemoError.Store { e: se } }
+                if r.replayed { replayed += 1 } else { fresh += 1 }
+            }
+        }
+    }
+    (fresh, replayed, reviews)
+}
+
+priv fn balance(s: ledger_store.Store, code: str) -> i64 {
+    let a = try { ledger.Ledger.account_by_code(ledger_store.Store.ledger(s), code)? }
+    match a {
+        .Ok(acct) => (ledger.Ledger.balance(ledger_store.Store.ledger(s), acct.id) ?? money.Money.new(-1, inr())).minor
+        .Err(_) => -1
+    }
+}
+
+/// Phase 1 of the demo runs on the first open of `path`, then the store is CLOSED (a restart), and
+/// phase 2 reopens it and receives every webhook again.
+pub fn run(path: str, seed: u64, n: u64) -> Report needs { std.sys.Fs } fails { DemoError } {
+    let hooks: Vec<sim.Webhook> = []
+    let truth: Vec<providers.Payment> = []
+    let total_hooks: u64 = 0
+    provide { sim.Worlds.Memory(seed) } {
+        let t = try { drive("rz", seed, n)? } catch { p => fail DemoError.Provider { e: p } }
+        truth = t
+        // the webhooks the provider would deliver (duplicated and shuffled)
+        hooks = try { sim.poll("rz")? } catch { p => fail DemoError.Provider { e: p } }
+        total_hooks = hooks.len()
+    }
+    let half = hooks.len() / 2
+    let first_half: Vec<sim.Webhook> = []
+    for i in 0..half { first_half.push(hooks[i].clone()) }
+
+    let applied: u64 = 0
+    let replayed2: u64 = 0
+    let reviews: u64 = 0
+
+    // phase 1: books opened, first half of the webhooks, then the process "dies"
+    provide { sim.Worlds.Memory(seed) } {
+        let s = try { ledger_store.Store.open(path, hk())? } catch { e => fail DemoError.Store { e } }
+        let r = try {
+            open_books(mut s, "rz")?
+            let t = payments.Tracker.new()
+            for p in truth { payments.Tracker.add(mut t, providers.Payment.new(p.id, p.provider, p.reference, p.currency, p.amount, p.method, p.auto_capture, p.created_at)) }
+            let f = feed(mut s, mut t, first_half, 1000)?
+            applied += f.0
+            reviews += f.2
+        }
+        ledger_store.Store.close(move s)
+        r?
+    }
+
+    // phase 2: a new process opens the same file, and the provider redelivers EVERYTHING
+    let report_rows: u64 = 0
+    let audit_ok = false
+    let sales: i64 = 0
+    let refunds: i64 = 0
+    let chargebacks: i64 = 0
+    let receivable: i64 = 0
+    provide { sim.Worlds.Memory(seed) } {
+        let s = try { ledger_store.Store.open(path, hk())? } catch { e => fail DemoError.Store { e } }
+        let r = try {
+            open_books(mut s, "rz")?
+            let t = payments.Tracker.new()
+            for p in truth { payments.Tracker.add(mut t, providers.Payment.new(p.id, p.provider, p.reference, p.currency, p.amount, p.method, p.auto_capture, p.created_at)) }
+            let f = feed(mut s, mut t, hooks, 1000000)?
+            applied += f.0
+            replayed2 += f.1
+            reviews += f.2
+            audit_ok = (try { ledger_store.Store.audit(mut s)? }) is .Ok(_)
+            sales = balance(s, payments.sales_code(inr()))
+            refunds = balance(s, payments.refunds_code(inr()))
+            chargebacks = balance(s, payments.chargebacks_code(inr()))
+            receivable = balance(s, payments.receivable_code("rz", inr()))
+            report_rows = ledger_store.Store.rows_saved(s)
+        }
+        ledger_store.Store.close(move s)
+        r?
+    }
+    let ps: i64 = 0
+    let pr: i64 = 0
+    let pc: i64 = 0
+    for p in truth {
+        ps += p.captured
+        pr += providers.Payment.refunded(p)
+        pc += providers.Payment.lost(p)
+    }
+    Report {
+        payments: truth.len(), webhooks: total_hooks, postings_applied: applied, postings_replayed_after_restart: replayed2, reviews
+        sales, refunds, chargebacks, receivable, provider_sales: ps, provider_refunds: pr, provider_chargebacks: pc
+        journal_rows: report_rows, audit_ok
+    }
+}

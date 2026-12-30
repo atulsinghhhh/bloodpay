@@ -1,0 +1,14 @@
+namespace tlscheck
+
+// Prints one line: ok=<true|false> bytes=<n>, or the failure. Never prints headers or bodies.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, http.Client.Live } {
+        let args = std.os.args()
+        let url = if args.len() > 0 { args[0].clone() } else { "https://example.com/" }
+        let r = try { http.Client.get(url)? } catch { e => {
+            std.sys.Stdio.eprintln("https call failed: $e")
+            return
+        } }
+        std.sys.Stdio.write_out("ok=${r.is_ok()} bytes=${r.bytes().len()}\n")?
+    }
+}

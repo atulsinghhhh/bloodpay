@@ -1,0 +1,13 @@
+# build outputs
+/qrdump
+/tlscheck
+/bloodpay
+/bin/
+*.o
+# secrets: never commit (SPEC section 7)
+.env
+.env.*
+*.pem
+*.key
+
+/docs

@@ -1,0 +1,7 @@
+/// Exact money: integer minor units plus an ISO 4217 currency. No floating point, no dependencies.
+Package {
+    name: "money"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

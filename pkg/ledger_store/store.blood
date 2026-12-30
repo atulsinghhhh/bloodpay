@@ -1,0 +1,492 @@
+namespace ledger_store
+
+// Durable storage for the ledger.
+//
+// One command = one storage transaction. The ledger applies a command in memory and lists the
+// records it produced (`Ledger.pending`); the store writes all of them in ONE
+// `transaction_immediate`, and only after the commit returns does the caller get the receipt.
+// If the commit does not succeed the store marks itself failed (memory is now ahead of disk) and
+// refuses everything until it is reopened, which rebuilds memory from disk.
+//
+// On disk (SQLite file, written through bsqlite):
+//   meta(k TEXT PRIMARY KEY, v)           magic and format version
+//   journal(seq INTEGER PRIMARY KEY,      1, 2, 3 ... no gaps
+//           cmd INTEGER, idx INTEGER, n INTEGER,   which command, position in it, size of it
+//           payload BLOB,                 Record.encode bytes (they carry their own version byte)
+//           chain BLOB)                   sha256(previous chain, seq, cmd, idx, n, payload)
+// Nothing in this package ever updates or deletes a journal row.
+
+/// Format of the file layout and of the chain (not the record encoding, which has its own).
+pub const FILE_FORMAT: u64 = 1
+
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    /// Another process holds this ledger.
+    Locked
+    /// A read or write did not succeed (disk full, I/O error, commit not confirmed).
+    Disk
+    /// An earlier write failed; reopen the store to rebuild memory from disk.
+    Failed
+    /// Not a BloodPay ledger file, or a file layout version this code does not know.
+    BadFormat
+    /// The database file itself is damaged (SQLite level).
+    DbCorrupt
+    /// The durability settings did not take effect, so the store refuses to run.
+    NoDurability
+    /// A saved row does not match its checksum chain (altered, reordered or removed rows).
+    ChecksumMismatch { seq: u64 }
+    /// A saved record is malformed.
+    CorruptRecord { seq: u64 }
+    /// A saved record uses a record format version this code does not know.
+    UnsupportedVersion { seq: u64 }
+    /// Row numbers or command groups are not consecutive and complete.
+    Gap { seq: u64 }
+    /// The record is well formed but does not fit the ledger built from the records before it.
+    Replay { seq: u64 }
+    /// The ledger refused the command (see ledger.Error); nothing was saved for it except any
+    /// hold expiries it caused.
+    Refused { error: ledger.Error }
+    /// The audit found a broken rule.
+    Audit { violation: ledger.Violation }
+}
+
+pub struct Store {
+    priv db: bsqlite.Database
+    priv l: ledger.Ledger
+    priv next_seq: u64
+    priv next_cmd: u64
+    priv chain: [u8; 32]
+    priv failed: bool
+}
+
+// ── helpers ──────────────────────────────────────────────────────────────────
+
+priv fn map_db(e: bsqlite.Error) -> StoreError {
+    match e {
+        .Busy => StoreError.Locked
+        .Corrupt => StoreError.DbCorrupt
+        .Truncated => StoreError.DbCorrupt
+        .InvalidHeader => StoreError.BadFormat
+        .Unsupported => StoreError.BadFormat
+        _ => StoreError.Disk
+    }
+}
+
+priv fn genesis() -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str("bloodpay-ledger-journal-v1"))
+}
+
+priv fn link(prev: [u8; 32], seq: u64, cmd: u64, idx: u64, n: u64, payload: [u8]) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(64 + payload.len())
+    b.push_bytes(prev)
+    b.push_u64_le(seq)
+    b.push_u64_le(cmd)
+    b.push_u64_le(idx)
+    b.push_u64_le(n)
+    b.push_bytes(payload)
+    std.crypto.sha256(b.view_of())
+}
+
+priv fn int_of(v: bsqlite.OwnedVal) -> u64 fails { StoreError } {
+    if bsqlite.OwnedVal.as_i64(v) is .Some(x) { return x.to_u64() }
+    fail .DbCorrupt
+}
+
+priv fn blob_of(v: bsqlite.OwnedVal) -> Vec<u8> fails { StoreError } {
+    match v {
+        .Blob(b) => b.clone()
+        _ => fail .DbCorrupt
+    }
+}
+
+priv fn one_int(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let rs = try { bsqlite.Database.query(mut db, sql)? } catch { e => fail map_db(e) }
+    if rs.rows.len() != 1 { fail .DbCorrupt }
+    if bsqlite.OwnedVal.as_i64(rs.rows[0].vals[0].clone()) is .Some(x) { return x }
+    fail .DbCorrupt
+}
+
+priv fn one_text(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let rs = try { bsqlite.Database.query(mut db, sql)? } catch { e => fail map_db(e) }
+    if rs.rows.len() != 1 { fail .DbCorrupt }
+    if bsqlite.OwnedVal.as_str(rs.rows[0].vals[0].clone()) is .Some(t) { return t.clone() }
+    fail .DbCorrupt
+}
+
+priv fn run(mut db: bsqlite.Database, sql: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    try { bsqlite.Database.exec(mut db, sql)? } catch { e => fail map_db(e) }
+    ()
+}
+
+/// WAL + synchronous=FULL + fullfsync + exclusive lock, then read each setting back: if any did
+/// not take effect the store refuses to run rather than pretend to be durable.
+priv fn configure(mut db: bsqlite.Database, fast: bool) -> () needs { std.sys.Fs } fails { StoreError } {
+    if one_text(mut db, "PRAGMA journal_mode=WAL")? != "wal" { fail .NoDurability }
+    if fast {
+        // bulk loading of test files only: NOT crash safe (see Store.open_unsafe_fast)
+        run(mut db, "PRAGMA synchronous=OFF")?
+        if one_text(mut db, "PRAGMA locking_mode=EXCLUSIVE")? != "exclusive" { fail .NoDurability }
+        return
+    }
+    run(mut db, "PRAGMA synchronous=FULL")?
+    run(mut db, "PRAGMA fullfsync=ON")?
+    if one_text(mut db, "PRAGMA locking_mode=EXCLUSIVE")? != "exclusive" { fail .NoDurability }
+    if one_int(mut db, "PRAGMA synchronous")? != 2 { fail .NoDurability }
+    if one_int(mut db, "PRAGMA fullfsync")? != 1 { fail .NoDurability }
+    if one_text(mut db, "PRAGMA journal_mode")? != "wal" { fail .NoDurability }
+}
+
+priv fn init_schema(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { StoreError } {
+    // BEGIN IMMEDIATE takes the write lock now (and, with exclusive locking, keeps it): a second
+    // process that gets here later is refused.
+    try {
+        bsqlite.Database.transaction_immediate(mut db, { mut d =>
+            bsqlite.Database.exec(mut d, "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v)")?
+            bsqlite.Database.exec(mut d, "CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY, cmd INTEGER NOT NULL, idx INTEGER NOT NULL, n INTEGER NOT NULL, payload BLOB NOT NULL, chain BLOB NOT NULL)")?
+            bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('magic', 'bloodpay-ledger')")?
+            bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('format', ${FILE_FORMAT})")?
+            ()
+        })?
+    } catch { e => fail map_db(e) }
+}
+
+priv fn check_meta(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { StoreError } {
+    if one_text(mut db, "SELECT v FROM meta WHERE k = 'magic'")? != "bloodpay-ledger" { fail .BadFormat }
+    if one_int(mut db, "SELECT v FROM meta WHERE k = 'format'")?.to_u64() != FILE_FORMAT { fail .BadFormat }
+}
+
+/// One row read back from disk.
+priv struct Row { seq: u64, cmd: u64, idx: u64, n: u64, payload: Vec<u8>, chain: Vec<u8> }
+
+/// Up to `limit` rows with seq greater than `after`, in order.
+priv fn read_rows(mut db: bsqlite.Database, after: u64, limit: u64) -> Vec<Row> needs { std.sys.Fs } fails { StoreError } {
+    let rs = try {
+        bsqlite.Database.query_params(mut db, "SELECT seq, cmd, idx, n, payload, chain FROM journal WHERE seq > ? ORDER BY seq LIMIT ?", [bsqlite.OwnedVal.Int(after.to_i64()), bsqlite.OwnedVal.Int(limit.to_i64())])?
+    } catch { e => fail map_db(e) }
+    let out: Vec<Row> = []
+    for r in rs.rows {
+        if r.vals.len() != 6 { fail .DbCorrupt }
+        out.push(Row {
+            seq: int_of(r.vals[0].clone())?
+            cmd: int_of(r.vals[1].clone())?
+            idx: int_of(r.vals[2].clone())?
+            n: int_of(r.vals[3].clone())?
+            payload: blob_of(r.vals[4].clone())?
+            chain: blob_of(r.vals[5].clone())?
+        })
+    }
+    out
+}
+
+/// Walks the journal once, in order, checking row numbers, command groups and the checksum chain,
+/// and calling `f` with each decoded record. Any problem stops it with a clear error: a bad row is
+/// never skipped.
+priv struct Walk { next_seq: u64, next_cmd: u64, chain: [u8; 32], in_cmd: u64, cmd_n: u64, cmd_idx: u64 }
+
+priv fn walk_start() -> Walk {
+    Walk { next_seq: 1, next_cmd: 1, chain: genesis(), in_cmd: 0, cmd_n: 0, cmd_idx: 0 }
+}
+
+/// Verify one row against the walk state and return its decoded record.
+priv fn walk_row(mut w: Walk, row: Row) -> ledger.Record fails { StoreError } {
+    if row.seq != w.next_seq { fail .Gap { seq: w.next_seq } }
+    // command grouping: a new group starts at idx 0 with the next cmd number; rows inside a group
+    // continue its idx and keep cmd and n
+    if w.cmd_idx == w.cmd_n {
+        if row.cmd != w.next_cmd || row.idx != 0 || row.n == 0 { fail .Gap { seq: row.seq } }
+        w.cmd_n = row.n
+        w.cmd_idx = 0
+        w.in_cmd = row.cmd
+        w.next_cmd += 1
+    } else {
+        if row.cmd != w.in_cmd || row.idx != w.cmd_idx || row.n != w.cmd_n { fail .Gap { seq: row.seq } }
+    }
+    w.cmd_idx += 1
+    let want = link(w.chain, row.seq, row.cmd, row.idx, row.n, row.payload.view_of())
+    if row.chain.len() != 32 { fail .ChecksumMismatch { seq: row.seq } }
+    let same = true
+    for i in 0..32 { if row.chain[i] != want[i] { same = false } }
+    if !same { fail .ChecksumMismatch { seq: row.seq } }
+    w.chain = want
+    w.next_seq += 1
+    try { ledger.Record.decode(row.payload.view_of())? } catch {
+        ledger.Error.UnsupportedVersion => fail .UnsupportedVersion { seq: row.seq }
+        _ => fail .CorruptRecord { seq: row.seq }
+    }
+}
+
+/// A journal that stops in the middle of a command group is incomplete.
+priv fn walk_end(w: Walk) -> () fails { StoreError } {
+    if w.cmd_idx != w.cmd_n { fail .Gap { seq: w.next_seq } }
+}
+
+const PAGE: u64 = 500
+
+// ── open / close ─────────────────────────────────────────────────────────────
+
+/// Open (or create) the ledger stored at `path`, take the exclusive lock, check the file, and
+/// rebuild the ledger by replaying every saved record. `hash_key` seeds the ledger's hash tables
+/// (random bytes in production; it does not affect any result).
+/// Fails with Locked if another process has it, and with a specific error, never a skip, if any
+/// saved row is damaged.
+pub fn Store.open(path: str, hash_key: [u8; 16]) -> Store needs { std.sys.Fs } fails { StoreError } {
+    Store.open_mode(path, hash_key, false)?
+}
+
+/// NOT CRASH SAFE. Opens with synchronous=OFF so tools can build very large test files quickly
+/// (a durable commit costs a disk flush, about 4 ms here). A crash can lose acknowledged
+/// commands. Never use it for a real ledger; the crash and power-loss tests only use `open`.
+pub fn Store.open_unsafe_fast(path: str, hash_key: [u8; 16]) -> Store needs { std.sys.Fs } fails { StoreError } {
+    Store.open_mode(path, hash_key, true)?
+}
+
+priv fn Store.open_mode(path: str, hash_key: [u8; 16], fast: bool) -> Store needs { std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail map_db(e) }
+    let ok = try { Store.start(mut db, hash_key, fast)? } catch { e => {
+        bsqlite.Database.close(move db)
+        fail e
+    } }
+    Store { db: move db, l: move ok.0, next_seq: ok.1, next_cmd: ok.2, chain: ok.3, failed: false }
+}
+
+priv fn Store.start(mut db: bsqlite.Database, hash_key: [u8; 16], fast: bool) -> (ledger.Ledger, u64, u64, [u8; 32]) needs { std.sys.Fs } fails { StoreError } {
+    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(0))
+    configure(mut db, fast)?
+    init_schema(mut db)?
+    check_meta(mut db)?
+    if one_text(mut db, "PRAGMA integrity_check")? != "ok" { fail .DbCorrupt }
+    let l = ledger.Ledger.new_streaming(hash_key)
+    let w = walk_start()
+    let after: u64 = 0
+    while true {
+        let rows = read_rows(mut db, after, PAGE)?
+        if rows.len() == 0 { break }
+        for row in rows {
+            let rec = walk_row(mut w, row)?
+            try { ledger.Ledger.restore(mut l, rec)? } catch { _ => fail .Replay { seq: row.seq } }
+            after = row.seq
+        }
+    }
+    walk_end(w)?
+    (l, w.next_seq, w.next_cmd, w.chain)
+}
+
+/// Close the store. Everything acknowledged is already on disk; this just releases the file.
+pub fn Store.close(move s: Store) needs { std.sys.Fs } {
+    bsqlite.Database.close(move s.db)
+}
+
+// ── committing ───────────────────────────────────────────────────────────────
+
+priv fn guard(s: Store) -> () fails { StoreError } {
+    if s.failed { fail .Failed }
+}
+
+/// Save every record the ledger has pending, as ONE command group in ONE transaction. Returns
+/// only after the commit succeeded. On any failure the store marks itself failed.
+priv fn settle(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
+    let recs = ledger.Ledger.pending(s.l)
+    if recs.len() == 0 { return }
+    let n = recs.len()
+    let seq = s.next_seq
+    let cmd = s.next_cmd
+    let chain = s.chain
+    let payloads: Vec<Vec<u8>> = []
+    let chains: Vec<[u8; 32]> = []
+    for i in 0..n {
+        let b = ledger.Record.encode(recs[i].clone())
+        let p = b.view_of().to_vec()
+        chain = link(chain, seq + i, cmd, i, n, p.view_of())
+        payloads.push(move p)
+        chains.push(chain)
+    }
+    let res = try {
+        bsqlite.Database.transaction_immediate(mut s.db, { mut d =>
+            for i in 0..n {
+                bsqlite.Database.exec_params(mut d, "INSERT INTO journal(seq, cmd, idx, n, payload, chain) VALUES (?, ?, ?, ?, ?, ?)", [
+                    bsqlite.OwnedVal.Int((seq + i).to_i64())
+                    bsqlite.OwnedVal.Int(cmd.to_i64())
+                    bsqlite.OwnedVal.Int(i.to_i64())
+                    bsqlite.OwnedVal.Int(n.to_i64())
+                    bsqlite.OwnedVal.blob(payloads[i].view_of())
+                    bsqlite.OwnedVal.blob(chains[i])
+                ])?
+            }
+            ()
+        })?
+    } catch { _ => {
+        s.failed = true
+        fail .Disk
+    } }
+    res
+    s.next_seq = seq + n
+    s.next_cmd = cmd + 1
+    s.chain = chain
+    ledger.Ledger.mark_saved(mut s.l)
+}
+
+/// Turn the ledger's answer into the store's: save what it produced first (a refused command can
+/// still have expired holds), then either hand back the receipt or the refusal.
+priv fn finish(mut s: Store, r: Result<ledger.Receipt, ledger.Error>) -> ledger.Receipt needs { std.sys.Fs } fails { StoreError } {
+    settle(mut s)?
+    match r {
+        .Ok(rc) => rc
+        .Err(e) => {
+            // a ledger-internal failure means memory may be inconsistent: stop
+            if e == ledger.Error.CorruptJournal { s.failed = true }
+            fail .Refused { error: e }
+        }
+    }
+}
+
+// ── commands ─────────────────────────────────────────────────────────────────
+// Same arguments as the ledger's own commands. Each returns only after its records are on disk.
+
+pub fn Store.open_account(
+    mut s: Store,
+    key: str,
+    code: str,
+    currency: money.Currency,
+    normal: ledger.Side,
+    no_negative: bool,
+    now: u64,
+) -> ledger.Receipt needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let r = try { ledger.Ledger.open_account(mut s.l, key, code, currency, normal, no_negative, now)? }
+    finish(mut s, r)?
+}
+
+pub fn Store.post(mut s: Store, key: str, entries: [ledger.Entry], memo: str, now: u64) -> ledger.Receipt needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let r = try { ledger.Ledger.post(mut s.l, key, entries, memo, now)? }
+    finish(mut s, r)?
+}
+
+pub fn Store.reverse(mut s: Store, key: str, tx_id: u64, now: u64) -> ledger.Receipt needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let r = try { ledger.Ledger.reverse(mut s.l, key, tx_id, now)? }
+    finish(mut s, r)?
+}
+
+pub fn Store.hold(
+    mut s: Store,
+    key: str,
+    debit: u64,
+    credit: u64,
+    amount: i64,
+    expires_at: u64,
+    now: u64,
+) -> ledger.Receipt needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let r = try { ledger.Ledger.hold(mut s.l, key, debit, credit, amount, expires_at, now)? }
+    finish(mut s, r)?
+}
+
+pub fn Store.post_hold(mut s: Store, key: str, hold_id: u64, amount: i64, now: u64) -> ledger.Receipt needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let r = try { ledger.Ledger.post_hold(mut s.l, key, hold_id, amount, now)? }
+    finish(mut s, r)?
+}
+
+pub fn Store.void_hold(mut s: Store, key: str, hold_id: u64, now: u64) -> ledger.Receipt needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let r = try { ledger.Ledger.void_hold(mut s.l, key, hold_id, now)? }
+    finish(mut s, r)?
+}
+
+/// Expire every due hold and save the expiries. Returns how many expired. (The server will call
+/// this on a timer; see docs/decisions.md D17.)
+pub fn Store.expire_due(mut s: Store, now: u64) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let r = try { ledger.Ledger.expire_due(mut s.l, now)? }
+    settle(mut s)?
+    match r {
+        .Ok(n) => n
+        .Err(e) => {
+            if e == ledger.Error.CorruptJournal { s.failed = true }
+            fail .Refused { error: e }
+        }
+    }
+}
+
+// ── reading ──────────────────────────────────────────────────────────────────
+
+/// Read-only view of the ledger for balances, holds, paging and so on. There is deliberately no
+/// way to get a mutable ledger out of the store: every change goes through the commands above.
+pub fn Store.ledger(s: Store) -> view ledger.Ledger from { s } { s.l }
+
+priv fn to32(v: [u8]) -> [u8; 32] {
+    let o = genesis()
+    for i in 0..32 { o[i] = v[i] }
+    o
+}
+
+/// The saved journal records with row number greater than `after_seq`, oldest first, at most
+/// `limit`: this is where history is read now that a streaming ledger no longer holds it. Each
+/// row is re-checked against the checksum chain (continuing from the row before it) and decoded;
+/// any problem is an error, never a skipped record. Page through it by passing the last row number
+/// you got (rows are numbered from 1, one per record).
+pub fn Store.history(mut s: Store, after_seq: u64, limit: u64) -> Vec<ledger.Record> needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let prev = genesis()
+    if after_seq > 0 {
+        let p = read_rows(mut s.db, after_seq - 1, 1)?
+        if p.len() != 1 || p[0].seq != after_seq { fail .Gap { seq: after_seq } }
+        if p[0].chain.len() != 32 { fail .ChecksumMismatch { seq: after_seq } }
+        prev = to32(p[0].chain.view_of())
+    }
+    let rows = read_rows(mut s.db, after_seq, limit)?
+    let out: Vec<ledger.Record> = []
+    let expect = after_seq + 1
+    for row in rows {
+        if row.seq != expect { fail .Gap { seq: expect } }
+        let want = link(prev, row.seq, row.cmd, row.idx, row.n, row.payload.view_of())
+        if row.chain.len() != 32 || to32(row.chain.view_of()) != want { fail .ChecksumMismatch { seq: row.seq } }
+        prev = want
+        expect += 1
+        out.push(try { ledger.Record.decode(row.payload.view_of())? } catch {
+            ledger.Error.UnsupportedVersion => fail .UnsupportedVersion { seq: row.seq }
+            _ => fail .CorruptRecord { seq: row.seq }
+        })
+    }
+    out
+}
+
+/// The durability settings actually in force, read back from the database, for reports and tests:
+/// "<journal_mode> sync=<0-3> fullfsync=<0|1> <locking_mode>". The default is "wal sync=2 fullfsync=1 exclusive".
+pub fn Store.settings(mut s: Store) -> str needs { std.sys.Fs } fails { StoreError } {
+    let jm = one_text(mut s.db, "PRAGMA journal_mode")?
+    let sy = one_int(mut s.db, "PRAGMA synchronous")?
+    let ff = one_int(mut s.db, "PRAGMA fullfsync")?
+    let lm = one_text(mut s.db, "PRAGMA locking_mode")?
+    "${jm} sync=${sy} fullfsync=${ff} ${lm}"
+}
+
+/// True if an earlier write failed. Reopen to recover.
+pub fn Store.is_failed(s: Store) -> bool { s.failed }
+
+/// Number of journal rows on disk (equals the ledger's `journal_len`).
+pub fn Store.rows_saved(s: Store) -> u64 { s.next_seq - 1 }
+
+/// Full audit: the ledger's own state checks, then the whole journal read back from DISK, in
+/// order, re-verifying row numbers and the checksum chain, replayed into a fresh ledger that must
+/// equal the live one. This is the check that survives dropping the journal from memory.
+pub fn Store.audit(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    try { ledger.Ledger.audit_state(s.l)? } catch { v => fail .Audit { violation: v } }
+    let ja = ledger.JournalAudit.new()
+    let w = walk_start()
+    let after: u64 = 0
+    while true {
+        let rows = read_rows(mut s.db, after, PAGE)?
+        if rows.len() == 0 { break }
+        for row in rows {
+            let rec = walk_row(mut w, row)?
+            try { ledger.JournalAudit.feed(mut ja, s.l, rec)? } catch { v => fail .Audit { violation: v } }
+            after = row.seq
+        }
+    }
+    walk_end(w)?
+    if w.next_seq != s.next_seq { fail .Gap { seq: w.next_seq } }
+    try { ledger.Ledger.audit_finish(s.l, ja)? } catch { v => fail .Audit { violation: v } }
+}

@@ -1,0 +1,208 @@
+namespace qr
+
+priv fn repeat_byte(b: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0..n {
+        out.push(b)
+    }
+    out
+}
+
+priv fn assert_finder_patterns(m: QrMatrix) {
+    // Top-left 7x7 finder corners, center, and white separator
+    assert m.at(0, 0) && m.at(6, 0) && m.at(0, 6) && m.at(6, 6) && m.at(3, 3)
+    assert !m.at(1, 1) && !m.at(5, 5)
+    assert !m.at(7, 0) && !m.at(0, 7) && !m.at(7, 7)
+
+    // Top-right 7x7 finder
+    assert m.at(m.size - 7, 0) && m.at(m.size - 1, 0) && m.at(m.size - 4, 3)
+    assert !m.at(m.size - 8, 0) && !m.at(m.size - 8, 7)
+
+    // Bottom-left 7x7 finder
+    assert m.at(0, m.size - 7) && m.at(0, m.size - 1) && m.at(3, m.size - 4)
+    assert !m.at(0, m.size - 8) && !m.at(7, m.size - 8)
+
+    // Mandatory dark module at (8, size - 8)
+    assert m.at(8, m.size - 8)
+
+    // Timing patterns on row 6 and column 6 between separators
+    for i in 8..(m.size - 8) {
+        let expected = (i % 2) == 0
+        assert m.at(i, 6) == expected
+        assert m.at(6, i) == expected
+    }
+}
+
+test "ISO/IEC 18004 BCH format bits for EC Level L masks 0..7" {
+    assert format_bits_l(0) == 0x77c4
+    assert format_bits_l(1) == 0x72f3
+    assert format_bits_l(2) == 0x7daa
+    assert format_bits_l(3) == 0x789d
+    assert format_bits_l(4) == 0x662f
+    assert format_bits_l(5) == 0x6318
+    assert format_bits_l(6) == 0x6c41
+    assert format_bits_l(7) == 0x6976
+}
+
+test "ISO/IEC 18004 BCH version information bits for versions 7..9" {
+    assert version_bits(7) == 0x07c94
+    assert version_bits(8) == 0x085bc
+    assert version_bits(9) == 0x09a99
+}
+
+test "Reed-Solomon GF(256) remainder matches ISO/IEC 18004 test vector" {
+    let sample_data: Vec<u8> = [32, 91, 11, 120, 209, 114, 220, 77, 67, 64, 236, 17, 236, 17, 236, 17]
+    let rs = rs_remainder(sample_data.view_of(), 10)
+    assert rs == [196, 35, 39, 119, 235, 215, 231, 226, 93, 23]
+    assert rs_remainder(sample_data.view_of(), 0).is_empty()
+}
+
+test "encode_str and QrMatrix.encode produce valid Version 1 matrix for short payload" {
+    let .Some(m1) = encode_str("HELLO WORLD") else {
+        assert false
+        return
+    }
+    let .Some(m2) = QrMatrix.encode("HELLO WORLD") else {
+        assert false
+        return
+    }
+    assert m1 == m2
+    assert m1.version == 1
+    assert m1.size == 21
+    assert m1.modules.len() == 21 * 21
+    assert_finder_patterns(m1)
+    // Out-of-bounds reads return false safely
+    assert !m1.at(21, 0)
+    assert !m1.at(0, 21)
+    assert !m1.at(999, 999)
+}
+
+test "encode handles empty payload and raw binary bytes" {
+    let empty: Vec<u8> = []
+    let .Some(m_empty) = encode(empty.view_of()) else {
+        assert false
+        return
+    }
+    assert m_empty.version == 1
+    assert m_empty.size == 21
+    assert_finder_patterns(m_empty)
+
+    let bin: Vec<u8> = [0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff]
+    let .Some(m_bin) = encode(bin.view_of()) else {
+        assert false
+        return
+    }
+    assert m_bin.version == 1
+    assert m_bin.size == 21
+    assert_finder_patterns(m_bin)
+}
+
+test "version selection covers versions 1..9 boundaries and rejects > 230 bytes" {
+    let caps: Vec<u64> = [17, 32, 53, 78, 106, 134, 154, 192, 230]
+    for idx in 0..caps.len() {
+        let expected_ver = (idx + 1).to_u8()
+        let expected_size = 17 + (idx + 1) * 4
+        let payload = repeat_byte('A', caps[idx])
+        let .Some(m) = encode(payload.view_of()) else {
+            assert false
+            return
+        }
+        assert m.version == expected_ver
+        assert m.size == expected_size
+        assert m.modules.len() == expected_size * expected_size
+        assert_finder_patterns(m)
+    }
+
+    let too_long = repeat_byte('A', MAX_BYTES + 1)
+    assert encode(too_long.view_of()).is_none()
+}
+
+test "Version 6 URL payload and Version 7..9 version info blocks are placed correctly" {
+    let url = "https://example.org/session/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123"
+    let .Some(m6) = encode_str(url) else {
+        assert false
+        return
+    }
+    assert m6.version == 6
+    assert m6.size == 41
+    assert_finder_patterns(m6)
+    // Version 6 alignment pattern centered at (34, 34)
+    assert m6.at(34, 34)
+    assert !m6.at(33, 34)
+    assert m6.at(32, 32) && m6.at(36, 36)
+
+    // Version 7 embeds 18-bit version info (0x07c94) in top-right and bottom-left 6x3 blocks
+    let v7_data = repeat_byte('7', 150)
+    let .Some(m7) = encode(v7_data.view_of()) else {
+        assert false
+        return
+    }
+    assert m7.version == 7
+    assert m7.size == 45
+    assert_finder_patterns(m7)
+    let v7_bits = version_bits(7)
+    for i in 0..18 {
+        let expected = ((v7_bits >> i) & 1) != 0
+        let a = m7.size - 11 + (i % 3)
+        let b = i / 3
+        assert m7.at(a, b) == expected
+        assert m7.at(b, a) == expected
+    }
+}
+
+test "render_terminal and QrMatrix.to_terminal produce scannable UTF-8 half-block art" {
+    let .Some(m) = encode_str("https://example.org/") else {
+        assert false
+        return
+    }
+    let art1 = render_terminal(m)
+    let art2 = m.to_terminal()
+    assert art1 == art2
+    assert art1.contains("█")
+    assert art1.contains("▀")
+    assert art1.contains("▄")
+    assert art1.contains(" ")
+
+    // Version 2 (25x25) + 2-module border on each side = 29 rows -> ceil(29 / 2) = 15 terminal lines
+    let lines = art1.lines()
+    assert lines.len() == 15
+    // Top quiet-zone row pair (rows 0 and 1 are both pure white -> full block '█')
+    assert !lines[0].contains(" ")
+    assert !lines[0].contains("▀")
+    assert !lines[0].contains("▄")
+    assert lines[0].contains("█")
+}
+
+test "both copies of the 15-bit format string match a valid EC-L mask" {
+    let .Some(m) = encode_str("https://example.org/qr") else {
+        assert false
+        return
+    }
+    let copy1: u64 = 0
+    for i in 0..6 {
+        if m.at(8, i) { copy1 = copy1 | (1 << i) }
+    }
+    if m.at(8, 7) { copy1 = copy1 | (1 << 6) }
+    if m.at(8, 8) { copy1 = copy1 | (1 << 7) }
+    if m.at(7, 8) { copy1 = copy1 | (1 << 8) }
+    for i in 9..15 {
+        if m.at(14 - i, 8) { copy1 = copy1 | (1 << i) }
+    }
+
+    let copy2: u64 = 0
+    for i in 0..8 {
+        if m.at(m.size - 1 - i, 8) { copy2 = copy2 | (1 << i) }
+    }
+    for i in 8..15 {
+        if m.at(8, m.size - 15 + i) { copy2 = copy2 | (1 << i) }
+    }
+
+    assert copy1 == copy2
+    let matched = false
+    for mask in 0..8 {
+        if copy1 == format_bits_l(mask.to_u8()) {
+            matched = true
+        }
+    }
+    assert matched
+}

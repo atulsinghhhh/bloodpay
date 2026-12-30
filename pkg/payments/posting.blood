@@ -1,0 +1,106 @@
+namespace payments
+
+/// One balanced ledger posting, as data: debit `debit`, credit `credit`, `amount` (always positive).
+@derive(Eq, Show)
+pub struct Posting {
+    key: str
+    debit: str
+    credit: str
+    amount: i64
+    currency: money.Currency
+    memo: str
+}
+
+/// The ledger entries for this posting: debit positive, credit negative (so they sum to zero).
+pub fn Posting.entries(p: Posting, l: ledger.Ledger) -> Vec<ledger.Entry> fails { ledger.Error } {
+    let d = ledger.Ledger.account_by_code(l, p.debit)?
+    let c = ledger.Ledger.account_by_code(l, p.credit)?
+    [ledger.Entry { account: d.id, amount: p.amount }, ledger.Entry { account: c.id, amount: 0 - p.amount }].to_vec()
+}
+
+/// Apply it to an in-memory ledger. The key makes a second application a no-op that returns
+/// `replayed: true`. (To use a durable store, build the entries with `entries` and call `Store.post`.)
+pub fn Posting.apply(p: Posting, mut l: ledger.Ledger, now: u64) -> ledger.Receipt fails { ledger.Error } {
+    let es = Posting.entries(p, l)?
+    ledger.Ledger.post(mut l, p.key, es.view_of(), p.memo, now)?
+}
+
+/// What handling one event produced.
+@derive(Eq, Show)
+pub struct Handled {
+    event_id: str
+    outcome: providers.Outcome
+    posting: Option<Posting>
+    /// Set when a human must look at this: a late success, or a conflict. Never empty text.
+    review: Option<str>
+}
+
+priv fn capture_posting(p: providers.Payment) -> Posting {
+    Posting {
+        key: capture_key(p.provider, p.id)
+        debit: receivable_code(p.provider, p.currency)
+        credit: sales_code(p.currency)
+        amount: p.captured
+        currency: p.currency
+        memo: "captured ${p.id} (${p.reference})"
+    }
+}
+
+priv fn refund_posting(p: providers.Payment, refund_id: str, amount: i64) -> Posting {
+    Posting {
+        key: refund_key(p.provider, p.id, refund_id)
+        debit: refunds_code(p.currency)
+        credit: receivable_code(p.provider, p.currency)
+        amount
+        currency: p.currency
+        memo: "refund ${refund_id} of ${p.id}"
+    }
+}
+
+priv fn dispute_lost_posting(p: providers.Payment, dispute_id: str, amount: i64) -> Posting {
+    Posting {
+        key: dispute_lost_key(p.provider, p.id, dispute_id)
+        debit: chargebacks_code(p.currency)
+        credit: receivable_code(p.provider, p.currency)
+        amount
+        currency: p.currency
+        memo: "dispute ${dispute_id} lost on ${p.id}"
+    }
+}
+
+/// Apply one provider event to the payment and say what, if anything, must post.
+/// Only an event that CHANGED the payment can post; a duplicate, a stale event, one that waits for
+/// an earlier event, and a conflict post nothing. A conflict and a late success come back with a
+/// `review` note so they cannot be lost.
+pub fn handle(mut p: providers.Payment, ev: providers.Event) -> Handled {
+    let o = providers.Payment.apply(mut p, ev)
+    let posting: Option<Posting> = .None
+    let review: Option<str> = .None
+    if o == providers.Outcome.Applied || o == providers.Outcome.LateSuccess {
+        match ev.kind {
+            .PaymentCaptured => { posting = .Some(capture_posting(p)) }
+            .RefundSucceeded => { posting = .Some(refund_posting(p, ev.refund_id, ev.amount)) }
+            .DisputeLost => { posting = .Some(dispute_lost_posting(p, ev.dispute_id, ev.amount)) }
+            _ => ()
+        }
+    }
+    if o == providers.Outcome.LateSuccess {
+        review = .Some("LATE SUCCESS: payment ${p.id} (${p.reference}) was marked failed and the provider later confirmed it (event ${ev.id}); check the customer was not charged twice or asked to pay again")
+    }
+    if o is .Conflict { why } {
+        review = .Some("CONFLICT ${why}: provider event ${ev.id} (${providers.EventKind.name(ev.kind)}) contradicts payment ${p.id} in state ${providers.PaymentState.name(p.state)}; nothing was applied")
+    }
+    Handled { event_id: ev.id.clone(), outcome: o, posting, review }
+}
+
+/// EVERY posting the payment's current state implies: its capture, each succeeded refund, each lost
+/// dispute. Posting them all is always safe (the keys make repeats no-ops), so this is the recovery
+/// path after a crash between "event applied" and "posting saved", and the oracle the tests check
+/// the ledger against.
+pub fn postings_for_state(p: providers.Payment) -> Vec<Posting> {
+    let out: Vec<Posting> = []
+    if p.captured > 0 { out.push(capture_posting(p)) }
+    for r in p.refunds { out.push(refund_posting(p, r.id, r.amount)) }
+    for d in p.disputes { if d.state == .Lost { out.push(dispute_lost_posting(p, d.id, d.amount)) } }
+    out
+}

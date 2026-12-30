@@ -1,0 +1,133 @@
+namespace money
+
+// Rounding and splitting. All of it is integer arithmetic. Products go through a
+// 128-bit intermediate (std.u64.mul_wide), so `amount * num / den` never overflows
+// halfway; it only fails if the final answer does not fit in an i64.
+
+/// How to round when a result falls between two minor units.
+///   TowardZero    drop the fraction (7.9 -> 7, -7.9 -> -7)
+///   AwayFromZero  any fraction rounds the magnitude up (7.1 -> 8, -7.1 -> -8)
+///   Floor         toward negative infinity
+///   Ceiling       toward positive infinity
+///   HalfUp        nearest; exact ties go away from zero (2.5 -> 3, -2.5 -> -3)
+///   HalfDown      nearest; exact ties go toward zero (2.5 -> 2, -2.5 -> -2)
+///   HalfEven      nearest; exact ties go to the even neighbour (banker's rounding)
+@derive(Copy, Eq, Show)
+pub enum Rounding { TowardZero, AwayFromZero, Floor, Ceiling, HalfUp, HalfDown, HalfEven }
+
+/// Divide the 128-bit product `w` by `d`, returning (quotient, remainder).
+priv fn wide_div(w: std.u64.Wide, d: u64) -> (u64, u64) fails { Error } {
+    try { std.u64.div_rem_wide(w, d)? } catch {
+        std.Overflow { .. } => fail .Overflow
+        std.DivByZero { .. } => fail .DivisionByZero
+    }
+}
+
+/// Round the exact value of `(a * b) / d` to a whole number using `mode`.
+/// Fails with DivisionByZero if d == 0 and Overflow if the result does not fit in an i64.
+pub fn mul_div(a: i64, b: i64, d: i64, mode: Rounding) -> i64 fails { Error } {
+    if d == 0 { fail .DivisionByZero }
+    let neg = ((a < 0) != (b < 0)) != (d < 0)
+    // A zero numerator is exactly zero whatever the signs say.
+    if a == 0 || b == 0 { return 0 }
+    let dm = std.i64.unsigned_abs(d)
+    let w = std.u64.mul_wide(std.i64.unsigned_abs(a), std.i64.unsigned_abs(b))
+    let (q, r) = wide_div(w, dm)?
+    let up = if r == 0 {
+        false
+    } else {
+        // `r` and `dm - r` are the distances to the lower and upper whole numbers.
+        let to_upper = dm - r
+        match mode {
+            .TowardZero => false
+            .AwayFromZero => true
+            .Floor => neg
+            .Ceiling => !neg
+            .HalfUp => r >= to_upper
+            .HalfDown => r > to_upper
+            .HalfEven => r > to_upper || (r == to_upper && (q % 2) == 1)
+        }
+    }
+    let mag = if up { add_u64(q, 1)? } else { q }
+    if mag > std.i64.MAX.to_u64() { fail .Overflow }
+    if neg { 0 - mag.to_i64() } else { mag.to_i64() }
+}
+
+/// m * num / den, rounded with `mode`. Use for tax rates, fees and proration.
+pub fn Money.mul_ratio(m: Money, num: i64, den: i64, mode: Rounding) -> Money fails { Error } {
+    Money { minor: mul_div(m.minor, num, den, mode)?, currency: m.currency }
+}
+
+/// m * bps / 10_000 (basis points: 1 bps = 0.01%). 18% GST is 1800 bps.
+pub fn Money.mul_bps(m: Money, bps: i64, mode: Rounding) -> Money fails { Error } {
+    Money.mul_ratio(m, bps, 10000, mode)?
+}
+
+/// Split `m` in proportion to `ratios` with no minor unit lost or invented.
+///
+/// Each share is the exact proportional amount rounded down; the leftover units
+/// (always fewer than the number of ratios) go one each to the shares with the
+/// largest fractional remainder, earliest index winning ties. Consequences:
+///   * the shares add up to exactly `m`;
+///   * every share is within one minor unit of its exact value;
+///   * the same input always gives the same output;
+///   * a ratio of 0 always gets 0.
+/// Negative totals are split by magnitude and then negated, so splitting -x is the
+/// mirror image of splitting x.
+pub fn Money.allocate(m: Money, ratios: [u64]) -> Vec<Money> fails { Error } {
+    if ratios.len() == 0 { fail .InvalidRatio }
+    let sum: u64 = 0
+    for r in ratios { sum = add_u64(sum, r)? }
+    if sum == 0 { fail .InvalidRatio }
+
+    let mag = std.i64.unsigned_abs(m.minor)
+    let shares: Vec<u64> = Vec.with_capacity(ratios.len())
+    let rems: Vec<u64> = Vec.with_capacity(ratios.len())
+    let given: u64 = 0
+    for r in ratios {
+        // r <= sum, so the quotient is <= mag and cannot overflow.
+        let (q, rem) = wide_div(std.u64.mul_wide(mag, r), sum)?
+        shares.push(q)
+        rems.push(rem)
+        given += q
+    }
+
+    let left = mag - given
+    let bumped: Vec<bool> = Vec.with_capacity(ratios.len())
+    for _r in ratios { bumped.push(false) }
+    let handed: u64 = 0
+    while handed < left {
+        let best: u64 = 0
+        let best_rem: u64 = 0
+        for i in 0..ratios.len() {
+            if !bumped[i] && rems[i] > best_rem {
+                best = i
+                best_rem = rems[i]
+            }
+        }
+        // best_rem > 0 whenever units are left, because each remainder is < sum
+        // and (sum of remainders) / sum == left.
+        if best_rem == 0 { fail .InvalidRatio }
+        shares[best] += 1
+        bumped[best] = true
+        handed += 1
+    }
+
+    let out: Vec<Money> = Vec.with_capacity(ratios.len())
+    for s in shares {
+        // s <= mag <= 2^63, and mag == 2^63 only for i64::MIN, handled by mul_div's rule:
+        // refuse rather than wrap.
+        if s > std.i64.MAX.to_u64() { fail .Overflow }
+        let v = s.to_i64()
+        out.push(Money { minor: if m.minor < 0 { 0 - v } else { v }, currency: m.currency })
+    }
+    out
+}
+
+/// Split into `parts` nearly equal shares (the first `minor % parts` shares get one extra unit).
+pub fn Money.split_even(m: Money, parts: u64) -> Vec<Money> fails { Error } {
+    if parts == 0 { fail .InvalidRatio }
+    let ones: Vec<u64> = Vec.with_capacity(parts)
+    for _i in 0..parts { ones.push(1) }
+    Money.allocate(m, ones.view_of())?
+}

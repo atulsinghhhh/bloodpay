@@ -1,0 +1,204 @@
+namespace ledger_store
+
+// Power-loss tests on the simulated disk (std.sim): the disk is cut at EVERY file-system
+// operation of a commit, with sector reordering, torn writes and loss of everything not yet
+// synced. After each cut the store is reopened. It must open cleanly (no error), the ledger must be
+// exactly the state before the command or exactly the state after it (never half), the audit must
+// pass, and if the command's receipt had already been returned and recorded, only "after" is allowed.
+//
+// What this does NOT prove: that the real macOS disk honours fsync; only that our code asks for
+// the right flushes in the right order and recovers from every cut the simulator can make.
+
+priv fn pw_err() -> std.sys.IoError { std.sys.io(std.sys.IoKind.Invalid, "/ledger.db") }
+
+/// Baseline: three accounts, a deposit, and one hold that is due by time 50.
+priv fn pw_base(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
+    Store.open_account(mut s, "o1", "cash", money.Currency.INR, .Debit, false, 1)?
+    Store.open_account(mut s, "o2", "wallet", money.Currency.INR, .Credit, true, 1)?
+    Store.post(mut s, "d1", [e(1, 900), e(2, -900)], "deposit", 2)?
+    Store.hold(mut s, "h1", 2, 1, 100, 50, 3)?
+    ()
+}
+
+/// The command under test. At time 100 the hold is due, so this ONE command writes TWO records
+/// (HoldExpired, then TxPosted) that must land together or not at all.
+priv fn pw_cmd(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
+    Store.post(mut s, "d2", [e(1, 25), e(2, -25)], "deposit", 100)?
+    ()
+}
+
+priv struct PwRef { before: str, after: str, rows_before: u64, rows_after: u64, ok: bool }
+
+priv fn pw_ref() -> PwRef {
+    let got: Option<PwRef> = provide { std.sys.MemFs } {
+        let opened = try { Store.open("/ref.db", hk())? }
+        match opened {
+            .Err(_) => Option.None
+            .Ok(s) => {
+                let r = try {
+                    pw_base(mut s)?
+                    let b = digest(s)
+                    let rb = Store.rows_saved(s)
+                    pw_cmd(mut s)?
+                    Option.Some { value: PwRef { before: b, after: digest(s), rows_before: rb, rows_after: Store.rows_saved(s), ok: true } }
+                }
+                Store.close(move s)
+                match r { .Ok(x) => x, .Err(_) => Option.None }
+            }
+        }
+    }
+    got ?? PwRef { before: "", after: "", rows_before: 0, rows_after: 0, ok: false }
+}
+
+priv fn pw_mark(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "1")?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+priv layer StoreCommitTarget(): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    let want: PwRef = pw_ref()
+    fn setup() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, subsector_tear: true })
+        std.sys.write_text("/acked", "0")?
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => fail pw_err()
+            .Ok(s) => {
+                let r = try { pw_base(mut s)? }
+                Store.close(move s)
+                if r is .Err(_) { fail pw_err() }
+            }
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => fail pw_err()
+            .Ok(s) => {
+                let r = try { pw_cmd(mut s)? }
+                // the receipt has been returned: record that durably BEFORE closing
+                let m = try { if r is .Ok(_) { pw_mark("/acked")? } }
+                Store.close(move s)
+                if r is .Err(_) { fail pw_err() }
+                if m is .Err(_) { fail pw_err() }
+            }
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !want.ok { return false }
+        let acked = (std.sys.Fs.read_text("/acked") ?? "0") == "1"
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => false
+            .Ok(s) => {
+                let d = digest(s)
+                let audit = try { Store.audit(mut s)? }
+                let rows = Store.rows_saved(s)
+                Store.close(move s)
+                if audit is .Err(_) { return false }
+                let is_before = d == want.before && rows == want.rows_before
+                let is_after = d == want.after && rows == want.rows_after
+                if acked { is_after } else { is_before || is_after }
+            }
+        }
+    }
+}
+
+test "power loss: a two-record command is all-or-nothing at every cut point, and an acknowledged one is never lost" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, StoreCommitTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.passed()
+    // it really cut at many places and checked each several times
+    assert sweep.edges() >= 10
+    assert sweep.checks() > sweep.edges()
+}
+
+// ── a failing disk write ─────────────────────────────────────────────────────
+
+/// 0 = command ok, 1 = it failed with Disk (no receipt)
+@derive(Copy)
+priv struct FailRun { outcome: u64, failed_flag: bool, next_is_failed: bool, ok: bool }
+
+/// Fault injected on the j-th write of the command: the command must either succeed or fail with
+/// Disk and NO receipt; after a failure the store refuses everything (Failed); reopening gives
+/// exactly the state before or after the command; retrying the same key then moves money once.
+priv fn fail_case(j: u64) -> FailRun needs { std.sys.Fs, std.sim.Disk } {
+    let bad = FailRun { outcome: 9, failed_flag: false, next_is_failed: false, ok: false }
+    let want = pw_ref()
+    if !want.ok { return bad }
+    let opened = try { Store.open("/f.db", hk())? }
+    let s = match opened {
+        .Err(_) => return bad
+        .Ok(s) => s
+    }
+    let pre = try { pw_base(mut s)? }
+    if pre is .Err(_) {
+        Store.close(move s)
+        return bad
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: j, space: 0u64 })
+    let r = try { Store.post(mut s, "d2", [e(1, 25), e(2, -25)], "deposit", 100)? }
+    let outcome: u64 = 0
+    let flag = Store.is_failed(s)
+    let next_failed = false
+    match r {
+        .Ok(_) => { outcome = 0 }
+        .Err(err) => {
+            outcome = if err == StoreError.Disk { 1 } else { 8 }
+            // a failed store refuses everything, including reads of the unsafe state through commands
+            let again = try { Store.post(mut s, "other", [e(1, 1), e(2, -1)], "x", 101)? }
+            next_failed = again is .Err(StoreError.Failed)
+        }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    Store.close(move s)
+    // restart: state is exactly before or exactly after
+    let reopened = try { Store.open("/f.db", hk())? }
+    match reopened {
+        .Err(_) => bad
+        .Ok(s2) => {
+            let d = digest(s2)
+            let rows = Store.rows_saved(s2)
+            let is_before = d == want.before && rows == want.rows_before
+            let is_after = d == want.after && rows == want.rows_after
+            let audit = try { Store.audit(mut s2)? }
+            // retry the same key: the money has moved exactly once afterwards
+            let t1 = try { Store.post(mut s2, "d2", [e(1, 25), e(2, -25)], "deposit", 100)? }
+            let t2 = try { Store.post(mut s2, "d2", [e(1, 25), e(2, -25)], "deposit", 100)? }
+            let once = digest(s2) == want.after && Store.rows_saved(s2) == want.rows_after
+            let replayed = match t2 { .Ok(x) => x.replayed, .Err(_) => false }
+            Store.close(move s2)
+            // a success means the state must be "after"; a failure may be either, never half
+            let state_ok = if outcome == 0 { is_after } else { is_before || is_after }
+            FailRun {
+                outcome
+                failed_flag: flag
+                next_is_failed: next_failed
+                ok: state_ok && audit is .Ok(_) && t1 is .Ok(_) && once && replayed
+            }
+        }
+    }
+}
+
+test "disk write failure: no receipt, store stops, restart is before-or-after, a retry moves money once" {
+    let failures: u64 = 0
+    let successes: u64 = 0
+    for j in 1..=40 {
+        let r = provide { std.sim.SimDisk, std.sys.SimFs } { fail_case(j) }
+        assert r.ok
+        if r.outcome == 1 {
+            failures += 1
+            assert r.failed_flag
+            assert r.next_is_failed
+        }
+        if r.outcome == 0 { successes += 1 }
+        assert r.outcome != 8 && r.outcome != 9
+    }
+    // the injection really bit at some points, and was past the commit at others
+    assert failures > 0
+    assert successes > 0
+}

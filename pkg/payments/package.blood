@@ -1,0 +1,17 @@
+/// Pure accounting rules: what provider events mean for the ledger. Turns an event into a posting
+/// (plain data: accounts by code, an amount, an idempotency key); the caller applies it with
+/// `Ledger.post` or `Store.post`. No storage, network, files or clock.
+Package {
+    name: "payments"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "providers", source: .Path { path: "../providers" }, caps: [] }
+        Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
+        Dep { name: "money", source: .Path { path: "../money" }, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "sim", source: .Path { path: "../sim" }, caps: [] }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

@@ -1,0 +1,306 @@
+namespace providers
+
+// Plain data shared by every provider. Amounts are i64 minor units with an explicit currency
+// (SPEC rule 1: no floating point for money).
+
+/// How the customer paid. Anything a real provider sends that we do not know maps to `Other`, so an
+/// unknown method never breaks parsing.
+@derive(Copy, Eq, Show)
+pub enum Method { Card, Upi, Netbanking, Wallet, Other }
+
+pub fn Method.name(m: Method) -> str {
+    match m {
+        .Card => "card"
+        .Upi => "upi"
+        .Netbanking => "netbanking"
+        .Wallet => "wallet"
+        .Other => "other"
+    }
+}
+
+/// Never fails: an unknown name is `Other`.
+pub fn Method.parse(s: str) -> Method {
+    if s == "card" { return .Card }
+    if s == "upi" { return .Upi }
+    if s == "netbanking" { return .Netbanking }
+    if s == "wallet" { return .Wallet }
+    .Other
+}
+
+/// Where a payment is in its life (SPEC section 5). Only `PaymentState.can_go` may say a change is
+/// allowed; only `Payment.apply` changes a state.
+@derive(Copy, Eq, Show)
+pub enum PaymentState { Created, Pending, Authorized, Captured, Failed, Cancelled, PartiallyRefunded, Refunded }
+
+pub fn PaymentState.name(s: PaymentState) -> str {
+    match s {
+        .Created => "created"
+        .Pending => "pending"
+        .Authorized => "authorized"
+        .Captured => "captured"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+        .PartiallyRefunded => "partially_refunded"
+        .Refunded => "refunded"
+    }
+}
+
+/// The transition table. Anything not listed is refused.
+///   created            -> pending, authorized, captured (auto-capture), failed, cancelled
+///   pending            -> authorized, captured, failed, cancelled
+///   authorized         -> captured, cancelled, failed
+///   captured           -> partially_refunded, refunded
+///   partially_refunded -> partially_refunded (another partial), refunded
+///   failed             -> authorized, captured     ONLY on provider confirmation, flagged as a late success
+///   cancelled, refunded: final
+/// Money already captured can never become failed or cancelled.
+pub fn PaymentState.can_go(from: PaymentState, to: PaymentState) -> bool {
+    match from {
+        .Created => to == .Pending || to == .Authorized || to == .Captured || to == .Failed || to == .Cancelled
+        .Pending => to == .Authorized || to == .Captured || to == .Failed || to == .Cancelled
+        .Authorized => to == .Captured || to == .Cancelled || to == .Failed
+        .Captured => to == .PartiallyRefunded || to == .Refunded
+        .PartiallyRefunded => to == .PartiallyRefunded || to == .Refunded
+        .Failed => to == .Authorized || to == .Captured
+        .Cancelled => false
+        .Refunded => false
+    }
+}
+
+/// States that never change again.
+pub fn PaymentState.is_final(s: PaymentState) -> bool { s == .Cancelled || s == .Refunded }
+
+/// True once money has been captured (captured, partially_refunded, refunded).
+pub fn PaymentState.has_money(s: PaymentState) -> bool {
+    s == .Captured || s == .PartiallyRefunded || s == .Refunded
+}
+
+/// A refund that succeeded. Only succeeded refunds count toward `refunded`.
+@derive(Eq, Show)
+pub struct RefundRec { id: str, reference: str, amount: i64, at: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum DisputeState { Open, Won, Lost }
+
+/// Minimal dispute record (the full flow is a later phase): an amount at stake and how it ended.
+@derive(Eq, Show)
+pub struct Dispute { id: str, amount: i64, state: DisputeState, opened_at: u64, resolved_at: u64 }
+
+/// One payment, as a provider reports it or as we track it from events.
+/// `refunded`, `lost` and `open_disputed` are computed from the lists so they cannot disagree.
+@derive(Eq, Show)
+pub struct Payment {
+    /// The provider's id for it.
+    id: str
+    provider: str
+    /// OUR reference, set at creation; it is how we find a payment after an unknown timeout.
+    reference: str
+    currency: money.Currency
+    /// What was asked for.
+    amount: i64
+    method: Method
+    auto_capture: bool
+    state: PaymentState
+    /// Amount authorized as reported (0 = none reported yet; capture may arrive first).
+    authorized: i64
+    /// Amount captured (0 until captured). Never more than `authorized`.
+    captured: i64
+    refunds: Vec<RefundRec>
+    disputes: Vec<Dispute>
+    created_at: u64
+    updated_at: u64
+    /// True if this payment was marked failed and the provider LATER confirmed it. Always flagged.
+    late_success: bool
+    /// Provider's failure code while failed ("" otherwise).
+    failure: str
+}
+
+pub fn Payment.refunded(p: Payment) -> i64 {
+    let n: i64 = 0
+    for r in p.refunds { n += r.amount }
+    n
+}
+
+pub fn Payment.lost(p: Payment) -> i64 {
+    let n: i64 = 0
+    for d in p.disputes { if d.state == .Lost { n += d.amount } }
+    n
+}
+
+pub fn Payment.open_disputed(p: Payment) -> i64 {
+    let n: i64 = 0
+    for d in p.disputes { if d.state == .Open { n += d.amount } }
+    n
+}
+
+/// What may still be refunded: captured minus refunded, lost to disputes, and held by open disputes.
+/// Refunds and disputes together can never exceed what was captured.
+pub fn Payment.refundable(p: Payment) -> i64 {
+    let left = p.captured - Payment.refunded(p) - Payment.lost(p) - Payment.open_disputed(p)
+    if left < 0 { 0 } else { left }
+}
+
+/// A new payment record in state `created`.
+pub fn Payment.new(id: str, provider: str, reference: str, currency: money.Currency, amount: i64, method: Method, auto_capture: bool, at: u64) -> Payment {
+    Payment {
+        id: id.clone()
+        provider: provider.clone()
+        reference: reference.clone()
+        currency, amount, method, auto_capture
+        state: .Created
+        authorized: 0
+        captured: 0
+        refunds: []
+        disputes: []
+        created_at: at
+        updated_at: at
+        late_success: false
+        failure: ""
+    }
+}
+
+// ── requests and results ─────────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct CreateRequest {
+    /// Our own reference (order id etc.). `find_payment` looks payments up by it.
+    reference: str
+    amount: i64
+    currency: money.Currency
+    method: Method
+    /// true: capture immediately; false: authorize only, capture later.
+    auto_capture: bool
+    description: str
+}
+
+@derive(Eq, Show)
+pub struct RefundRequest { reference: str, amount: i64 }
+
+@derive(Copy, Eq, Show)
+pub enum RefundState { Pending, Succeeded, Failed }
+
+@derive(Eq, Show)
+pub struct Refund { id: str, payment_id: str, reference: str, amount: i64, state: RefundState, created_at: u64 }
+
+@derive(Eq, Show)
+pub struct CheckoutRequest {
+    reference: str
+    amount: i64
+    currency: money.Currency
+    description: str
+    /// Seconds the link stays valid.
+    expires_in: u64
+}
+
+/// A hosted payment page / payment link.
+@derive(Eq, Show)
+pub struct Checkout { id: str, url: str, reference: str, amount: i64, currency: money.Currency, expires_at: u64 }
+
+// ── events ───────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum EventKind {
+    PaymentPending
+    PaymentAuthorized
+    PaymentCaptured
+    PaymentFailed
+    PaymentCancelled
+    RefundSucceeded
+    RefundFailed
+    DisputeOpened
+    DisputeWon
+    DisputeLost
+}
+
+pub fn EventKind.name(k: EventKind) -> str {
+    match k {
+        .PaymentPending => "payment.pending"
+        .PaymentAuthorized => "payment.authorized"
+        .PaymentCaptured => "payment.captured"
+        .PaymentFailed => "payment.failed"
+        .PaymentCancelled => "payment.cancelled"
+        .RefundSucceeded => "refund.succeeded"
+        .RefundFailed => "refund.failed"
+        .DisputeOpened => "dispute.opened"
+        .DisputeWon => "dispute.won"
+        .DisputeLost => "dispute.lost"
+    }
+}
+
+/// Never fails: an unknown name is `None`.
+pub fn EventKind.parse(s: str) -> Option<EventKind> {
+    if s == "payment.pending" { return .Some(.PaymentPending) }
+    if s == "payment.authorized" { return .Some(.PaymentAuthorized) }
+    if s == "payment.captured" { return .Some(.PaymentCaptured) }
+    if s == "payment.failed" { return .Some(.PaymentFailed) }
+    if s == "payment.cancelled" { return .Some(.PaymentCancelled) }
+    if s == "refund.succeeded" { return .Some(.RefundSucceeded) }
+    if s == "refund.failed" { return .Some(.RefundFailed) }
+    if s == "dispute.opened" { return .Some(.DisputeOpened) }
+    if s == "dispute.won" { return .Some(.DisputeWon) }
+    if s == "dispute.lost" { return .Some(.DisputeLost) }
+    .None
+}
+
+/// A provider event in the shared shape. `id` is the PROVIDER's event id (for de-duplication);
+/// `refund_id` / `dispute_id` are set for the kinds that carry them. `amount` is the amount the
+/// event is about (captured, authorized, refunded, disputed).
+@derive(Eq, Show)
+pub struct Event {
+    id: str
+    provider: str
+    kind: EventKind
+    payment_id: str
+    refund_id: str
+    dispute_id: str
+    amount: i64
+    currency: money.Currency
+    occurred_at: u64
+    /// Provider failure code, for payment.failed.
+    code: str
+}
+
+// ── errors ───────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    Declined
+    InsufficientFunds
+    InvalidRequest
+    /// The operation is not allowed in the payment's current state.
+    InvalidState
+    AuthFailed
+    RateLimited
+    NotFound
+    Unavailable
+    /// The same idempotency key was used with different input.
+    DuplicateKeyDifferentInput
+    /// No answer arrived. The provider may or may not have acted: see `Certainty`.
+    Timeout
+    /// A webhook body or signature could not be trusted.
+    BadWebhook
+}
+
+/// Did the call create or change anything? This is what a later failover rule needs.
+@derive(Copy, Eq, Show)
+pub enum Certainty {
+    /// Certain: nothing was created or changed. Safe to retry with the same key, or to try another provider.
+    NothingCreated
+    /// A record exists (for example a declined payment). Look it up with `find_payment`; do not fail over blindly.
+    ObjectCreated
+    /// We cannot tell (timeout). Look it up by our reference before doing anything else.
+    Unknown
+}
+
+@derive(Eq, Show)
+pub struct ProviderError {
+    kind: ErrorKind
+    certainty: Certainty
+    /// The provider's own code, for logs (never secrets).
+    code: str
+    message: str
+}
+
+pub fn ProviderError.new(kind: ErrorKind, certainty: Certainty, code: str, message: str) -> ProviderError {
+    ProviderError { kind, certainty, code: code.clone(), message: message.clone() }
+}

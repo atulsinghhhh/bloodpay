@@ -1,0 +1,50 @@
+namespace upi
+
+// QR output for a UPI link. The matrix comes from the vendored `qr` package
+// (versions 1-9, error correction L, up to 230 bytes), which is enough for any
+// link this module builds with a normal-length note.
+
+/// The QR matrix for the link text. Fails with TooLongForQr when the link is over 230 bytes.
+pub fn UpiLink.qr_matrix(l: UpiLink) -> qr.QrMatrix fails { Error } {
+    let text = UpiLink.to_uri(l)
+    if qr.encode_str(text) is .Some(m) { return m }
+    fail .TooLongForQr
+}
+
+/// Terminal text using half-block characters, with a quiet zone, for dark terminals.
+pub fn UpiLink.to_terminal(l: UpiLink) -> str fails { Error } {
+    qr.render_terminal(UpiLink.qr_matrix(l)?)
+}
+
+/// A standalone SVG: black modules on a white background with the 4-module quiet zone
+/// the QR standard asks for. Each row's dark runs become one path segment, so the file is small.
+pub fn matrix_to_svg(m: qr.QrMatrix) -> str {
+    let quiet: u64 = 4
+    let full = m.size + quiet * 2
+    let out = std.bytes.Bytes.with_capacity(m.size * m.size)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $full $full\" ")
+    out.push_str("shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"UPI payment QR code\">")
+    out.push_str("<rect width=\"$full\" height=\"$full\" fill=\"#fff\"/><path fill=\"#000\" d=\"")
+    for y in 0..m.size {
+        let x: u64 = 0
+        while x < m.size {
+            if m.at(x, y) {
+                let start = x
+                while x < m.size && m.at(x, y) { x += 1 }
+                let run = x - start
+                let px = start + quiet
+                let py = y + quiet
+                out.push_str("M$px ${py}h${run}v1h-${run}z")
+            } else {
+                x += 1
+            }
+        }
+    }
+    out.push_str("\"/></svg>")
+    out.to_str() ?? ""
+}
+
+/// SVG of the link's QR code.
+pub fn UpiLink.to_svg(l: UpiLink) -> str fails { Error } {
+    matrix_to_svg(UpiLink.qr_matrix(l)?)
+}

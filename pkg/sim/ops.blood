@@ -1,0 +1,277 @@
+namespace sim
+
+// The simulated provider's operations. Each follows what a real provider does: validate, look at
+// the idempotency key FIRST (a replay answers with the original and does nothing more), then act.
+
+priv fn replay_mismatch(key: str) -> providers.ProviderError {
+    err(.DuplicateKeyDifferentInput, .NothingCreated, "idempotency_key_reuse", "the key ${key} was used with different input")
+}
+
+priv fn not_found(what: str) -> providers.ProviderError {
+    err(.NotFound, .NothingCreated, "not_found", "no such ${what}")
+}
+
+/// Which scenario the next payment gets: a scripted one first, then a magic amount, then the random
+/// mix, then plain success.
+priv fn World.pick_scenario(mut w: World, key: str, amount: i64) -> Scenario {
+    if w.script.len() > 0 {
+        let s = w.script[0]
+        let rest: Vec<Scenario> = []
+        for i in 1..w.script.len() { rest.push(w.script[i]) }
+        w.script = move rest
+        return s
+    }
+    if amount == MAGIC_DECLINE { return .Decline }
+    if amount == MAGIC_INSUFFICIENT { return .InsufficientFunds }
+    if amount == MAGIC_TIMEOUT_NOT_PROCESSED {
+        for k in w.timed_out { if k == key { return .Success } }
+        w.timed_out.push(key.clone())
+        return .TimeoutNotProcessed
+    }
+    if amount == MAGIC_TIMEOUT_PROCESSED { return .TimeoutProcessed }
+    if amount == MAGIC_DELAYED { return .DelayedSuccess { after: 5 * SECOND } }
+    let m = w.mix
+    if m.decline + m.insufficient + m.timeout + m.delayed > 0 {
+        let r = World.rand(mut w) % 100
+        if r < m.decline { return .Decline }
+        if r < m.decline + m.insufficient { return .InsufficientFunds }
+        if r < m.decline + m.insufficient + m.timeout {
+            return if World.rand(mut w) % 2 == 0 { Scenario.TimeoutNotProcessed } else { Scenario.TimeoutProcessed }
+        }
+        if r < m.decline + m.insufficient + m.timeout + m.delayed { return .DelayedSuccess { after: 3 * SECOND } }
+    }
+    .Success
+}
+
+priv fn World.remember(mut w: World, key: str, fp: str, kind: u64, id: str) {
+    w.keys.push(KeyRec { key: key.clone(), fp: fp.clone(), kind, id: id.clone(), err: 0 })
+}
+
+pub fn World.create_payment(mut w: World, key: str, req: providers.CreateRequest) -> providers.Payment fails { providers.ProviderError } {
+    w.log.push("create ${key} ${req.reference} ${req.amount}")
+    if !valid_text(key, 1, 128) { fail err(.InvalidRequest, .NothingCreated, "bad_key", "idempotency key must be 1-128 plain characters") }
+    if !valid_text(req.reference, 1, 64) { fail err(.InvalidRequest, .NothingCreated, "bad_reference", "reference must be 1-64 plain characters") }
+    if req.amount <= 0 || req.amount > 100000000000 { fail err(.InvalidRequest, .NothingCreated, "bad_amount", "amount must be positive") }
+    if req.description.len() > 128 { fail err(.InvalidRequest, .NothingCreated, "bad_description", "description too long") }
+    let fp = "create:${req.reference}:${req.amount}:${money.Currency.code(req.currency)}:${providers.Method.name(req.method)}:${req.auto_capture}:${req.description}"
+    if key_index(w, key) is .Some(k) {
+        if w.keys[k].fp != fp { fail replay_mismatch(key) }
+        if w.keys[k].err == 1 { fail err(.Declined, .ObjectCreated, "card_declined", "the payment was declined") }
+        if w.keys[k].err == 2 { fail err(.InsufficientFunds, .ObjectCreated, "insufficient_funds", "insufficient funds") }
+        let pi = pay_index(w, w.keys[k].id) ?? 0
+        return w.payments[pi].clone()
+    }
+    let sc = World.pick_scenario(mut w, key, req.amount)
+    if sc == Scenario.TimeoutNotProcessed {
+        w.log.push("  -> timeout, nothing created")
+        fail err(.Timeout, .Unknown, "timeout", "no response")
+    }
+    let pid = World.next_id(mut w, "pay")
+    w.payments.push(providers.Payment.new(pid, w.name, req.reference, req.currency, req.amount, req.method, req.auto_capture, w.now))
+    World.remember(mut w, key, fp, 1, pid)
+    let amt = req.amount
+    let declined: u64 = 0
+    match sc {
+        .Success => World.settle_ok(mut w, pid, amt, req.auto_capture)
+        .TimeoutProcessed => World.settle_ok(mut w, pid, amt, req.auto_capture)
+        .Decline => {
+            World.emit(mut w, pid, .PaymentFailed, 0, "", "", "card_declined")
+            declined = 1
+        }
+        .InsufficientFunds => {
+            World.emit(mut w, pid, .PaymentFailed, 0, "", "", "insufficient_funds")
+            declined = 2
+        }
+        .DelayedSuccess { after } => {
+            World.emit(mut w, pid, .PaymentPending, 0, "", "", "")
+            World.schedule(mut w, after, Action.Authorize { pid: pid.clone() })
+        }
+        .LateSuccess { fail_after, success_after } => {
+            World.emit(mut w, pid, .PaymentPending, 0, "", "", "")
+            World.schedule(mut w, fail_after, Action.Fail { pid: pid.clone() })
+            World.schedule(mut w, success_after, Action.Confirm { pid: pid.clone() })
+        }
+        .TimeoutNotProcessed => ()
+    }
+    if declined != 0 {
+        let k = key_index(w, key) ?? 0
+        w.keys[k].err = declined
+        w.log.push("  -> declined ${pid}")
+        if declined == 1 { fail err(.Declined, .ObjectCreated, "card_declined", "the payment was declined") }
+        fail err(.InsufficientFunds, .ObjectCreated, "insufficient_funds", "insufficient funds")
+    }
+    if sc == Scenario.TimeoutProcessed {
+        w.log.push("  -> processed ${pid} but the response was lost")
+        fail err(.Timeout, .Unknown, "timeout", "no response")
+    }
+    let pi = pay_index(w, pid) ?? 0
+    w.log.push("  -> ${pid} ${providers.PaymentState.name(w.payments[pi].state)}")
+    w.payments[pi].clone()
+}
+
+priv fn World.settle_ok(mut w: World, pid: str, amt: i64, auto: bool) {
+    World.emit(mut w, pid, .PaymentAuthorized, amt, "", "", "")
+    if auto { World.emit(mut w, pid, .PaymentCaptured, amt, "", "", "") }
+}
+
+pub fn World.get_payment(w: World, payment_id: str) -> providers.Payment fails { providers.ProviderError } {
+    if pay_index(w, payment_id) is .Some(i) { return w.payments[i].clone() }
+    fail not_found("payment")
+}
+
+pub fn World.find_payment(w: World, reference: str) -> Option<providers.Payment> {
+    for p in w.payments { if p.reference == reference { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn World.capture(mut w: World, key: str, payment_id: str, amount: i64) -> providers.Payment fails { providers.ProviderError } {
+    w.log.push("capture ${key} ${payment_id} ${amount}")
+    if !valid_text(key, 1, 128) { fail err(.InvalidRequest, .NothingCreated, "bad_key", "idempotency key must be 1-128 plain characters") }
+    let i = pay_index(w, payment_id) ?? 999999999
+    if i == 999999999 { fail not_found("payment") }
+    let fp = "capture:${payment_id}:${amount}"
+    if key_index(w, key) is .Some(k) {
+        if w.keys[k].fp != fp { fail replay_mismatch(key) }
+        return w.payments[i].clone()
+    }
+    if w.payments[i].state != .Authorized {
+        fail err(.InvalidState, .NothingCreated, "not_authorized", "only an authorized payment can be captured")
+    }
+    if amount <= 0 || amount > w.payments[i].authorized {
+        fail err(.InvalidRequest, .NothingCreated, "capture_exceeds_authorized", "capture must be between 1 and the authorized amount")
+    }
+    World.remember(mut w, key, fp, 4, payment_id)
+    World.emit(mut w, payment_id, .PaymentCaptured, amount, "", "", "")
+    w.payments[i].clone()
+}
+
+pub fn World.refund(mut w: World, key: str, payment_id: str, req: providers.RefundRequest) -> providers.Refund fails { providers.ProviderError } {
+    w.log.push("refund ${key} ${payment_id} ${req.amount}")
+    if !valid_text(key, 1, 128) { fail err(.InvalidRequest, .NothingCreated, "bad_key", "idempotency key must be 1-128 plain characters") }
+    let i = pay_index(w, payment_id) ?? 999999999
+    if i == 999999999 { fail not_found("payment") }
+    let fp = "refund:${payment_id}:${req.reference}:${req.amount}"
+    if key_index(w, key) is .Some(k) {
+        if w.keys[k].fp != fp { fail replay_mismatch(key) }
+        for r in w.refunds { if r.id == w.keys[k].id { return r.clone() } }
+        fail not_found("refund")
+    }
+    if !valid_text(req.reference, 1, 64) { fail err(.InvalidRequest, .NothingCreated, "bad_reference", "reference must be 1-64 plain characters") }
+    if req.amount <= 0 { fail err(.InvalidRequest, .NothingCreated, "bad_amount", "refund must be positive") }
+    if !providers.PaymentState.has_money(w.payments[i].state) {
+        fail err(.InvalidState, .NothingCreated, "not_captured", "only a captured payment can be refunded")
+    }
+    let room = providers.Payment.refundable(w.payments[i]) - World.pending_refund_total(w, payment_id)
+    if req.amount > room {
+        fail err(.InvalidRequest, .NothingCreated, "refund_exceeds_captured", "refunds and disputes cannot exceed the captured amount")
+    }
+    let sc = if w.refund_script.len() > 0 { World.pop_refund_script(mut w) } else { RefundScenario.Immediate }
+    let rid = World.next_id(mut w, "rf")
+    World.remember(mut w, key, fp, 2, rid)
+    let r = providers.Refund { id: rid.clone(), payment_id: payment_id.clone(), reference: req.reference.clone(), amount: req.amount, state: .Pending, created_at: w.now }
+    match sc {
+        .Immediate => {
+            r.state = .Succeeded
+            w.refunds.push(r.clone())
+            World.emit(mut w, payment_id, .RefundSucceeded, req.amount, rid, "", "")
+        }
+        .Delayed { after } => {
+            w.refunds.push(r.clone())
+            World.schedule(mut w, after, Action.RefundOk { pid: payment_id.clone(), rid: rid.clone() })
+        }
+        .Fails { after } => {
+            w.refunds.push(r.clone())
+            World.schedule(mut w, after, Action.RefundFail { pid: payment_id.clone(), rid: rid.clone() })
+        }
+    }
+    w.log.push("  -> ${rid} ${r.state}")
+    r
+}
+
+priv fn World.pop_refund_script(mut w: World) -> RefundScenario {
+    let s = w.refund_script[0]
+    let rest: Vec<RefundScenario> = []
+    for i in 1..w.refund_script.len() { rest.push(w.refund_script[i]) }
+    w.refund_script = move rest
+    s
+}
+
+/// The current state of a refund (a delayed one moves from Pending when the clock reaches it).
+pub fn World.get_refund(w: World, refund_id: str) -> providers.Refund fails { providers.ProviderError } {
+    for r in w.refunds { if r.id == refund_id { return r.clone() } }
+    fail not_found("refund")
+}
+
+pub fn World.create_checkout(mut w: World, key: str, req: providers.CheckoutRequest) -> providers.Checkout fails { providers.ProviderError } {
+    w.log.push("checkout ${key} ${req.reference} ${req.amount}")
+    if !valid_text(key, 1, 128) { fail err(.InvalidRequest, .NothingCreated, "bad_key", "idempotency key must be 1-128 plain characters") }
+    if !valid_text(req.reference, 1, 64) { fail err(.InvalidRequest, .NothingCreated, "bad_reference", "reference must be 1-64 plain characters") }
+    if req.amount <= 0 { fail err(.InvalidRequest, .NothingCreated, "bad_amount", "amount must be positive") }
+    if req.expires_in == 0 || req.expires_in > 31536000 { fail err(.InvalidRequest, .NothingCreated, "bad_expiry", "expiry must be 1 second to 1 year") }
+    let fp = "checkout:${req.reference}:${req.amount}:${money.Currency.code(req.currency)}:${req.description}:${req.expires_in}"
+    if key_index(w, key) is .Some(k) {
+        if w.keys[k].fp != fp { fail replay_mismatch(key) }
+        for c in w.checkouts { if c.id == w.keys[k].id { return c.clone() } }
+        fail not_found("checkout")
+    }
+    let id = World.next_id(mut w, "co")
+    World.remember(mut w, key, fp, 3, id)
+    let c = providers.Checkout {
+        id: id.clone(), url: "https://sim.invalid/checkout/${id}", reference: req.reference.clone()
+        amount: req.amount, currency: req.currency, expires_at: w.now + req.expires_in * SECOND
+    }
+    w.checkouts.push(c.clone())
+    c
+}
+
+// ── things a test makes happen to the provider (not part of the Provider interface) ──────────
+
+/// Open a dispute for `amount` on a captured payment. Returns the dispute id.
+pub fn World.open_dispute(mut w: World, payment_id: str, amount: i64) -> str fails { providers.ProviderError } {
+    w.log.push("open_dispute ${payment_id} ${amount}")
+    let i = pay_index(w, payment_id) ?? 999999999
+    if i == 999999999 { fail not_found("payment") }
+    if !providers.PaymentState.has_money(w.payments[i].state) {
+        fail err(.InvalidState, .NothingCreated, "not_captured", "only a captured payment can be disputed")
+    }
+    if amount <= 0 || amount > providers.Payment.refundable(w.payments[i]) - World.pending_refund_total(w, payment_id) {
+        fail err(.InvalidRequest, .NothingCreated, "dispute_exceeds_captured", "refunds and disputes cannot exceed the captured amount")
+    }
+    let did = World.next_id(mut w, "dp")
+    World.emit(mut w, payment_id, .DisputeOpened, amount, "", did, "")
+    did
+}
+
+pub fn World.resolve_dispute(mut w: World, dispute_id: str, won: bool) -> () fails { providers.ProviderError } {
+    w.log.push("resolve_dispute ${dispute_id} ${won}")
+    let found_pid = ""
+    let found_amount: i64 = 0
+    let found_open = false
+    let found = false
+    for p in w.payments {
+        for d in p.disputes {
+            if d.id == dispute_id {
+                found = true
+                found_pid = p.id.clone()
+                found_amount = d.amount
+                found_open = d.state == .Open
+            }
+        }
+    }
+    if !found { fail not_found("dispute") }
+    if !found_open { fail err(.InvalidState, .NothingCreated, "dispute_closed", "dispute already resolved") }
+    let kind = if won { providers.EventKind.DisputeWon } else { providers.EventKind.DisputeLost }
+    World.emit(mut w, found_pid, kind, found_amount, "", dispute_id, "")
+}
+
+/// Void an uncaptured payment (authorization expired, customer abandoned).
+pub fn World.cancel_payment(mut w: World, payment_id: str) -> () fails { providers.ProviderError } {
+    w.log.push("cancel ${payment_id}")
+    let i = pay_index(w, payment_id) ?? 999999999
+    if i == 999999999 { fail not_found("payment") }
+    let st = w.payments[i].state
+    if st != .Created && st != .Pending && st != .Authorized {
+        fail err(.InvalidState, .NothingCreated, "not_cancellable", "only an uncaptured payment can be cancelled")
+    }
+    World.emit(mut w, payment_id, .PaymentCancelled, 0, "", "", "")
+}

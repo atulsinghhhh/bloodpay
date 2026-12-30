@@ -1,0 +1,45 @@
+namespace qrdump
+
+// One line per code: <text>\t<size>\t<row-major 0/1 modules>.
+// Covers every QR version the vendored encoder supports (1-9), right at each size boundary,
+// plus real UPI links.
+
+priv fn emit(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(m) = qr.encode_str(text) else { return }
+    let out = std.bytes.Bytes.with_capacity(m.size * m.size + text.len() + 16)
+    out.push_str(text)
+    out.push_byte('\t')
+    out.push_str("${m.size}")
+    out.push_byte('\t')
+    for y in 0..m.size {
+        for x in 0..m.size {
+            out.push_byte(if m.at(x, y) { '1' } else { '0' })
+        }
+    }
+    out.push_byte('\n')
+    std.sys.Stdio.write_out(out.to_str() ?? "")?
+}
+
+priv fn filler(n: u64, salt: u64) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(alphabet.byte((i * 7 + salt * 13 + i / 5) % alphabet.len())) }
+    out.to_str() ?? ""
+}
+
+pub fn main() fails { std.sys.IoError, upi.Error } {
+    provide { std.sys.Host } {
+        let lens: [u64] = [1, 17, 18, 32, 33, 53, 54, 78, 79, 106, 107, 134, 135, 154, 155, 192, 193, 230]
+        let salt: u64 = 0
+        for n in lens {
+            emit(filler(n, salt))?
+            salt += 1
+        }
+        let l1 = upi.UpiLink.new("kash@example", "Kash", .Some(money.Money.new(49900, money.Currency.INR)), .None, .None)?
+        emit(upi.UpiLink.to_uri(l1))?
+        let l2 = upi.UpiLink.new("shop@okbank", "Kash & Sons Café", .Some(money.Money.new(123456789, money.Currency.INR)), .Some("Order #1042 / invoice 2026-12"), .Some("ORD-1042"))?
+        emit(upi.UpiLink.to_uri(l2))?
+        let l3 = upi.UpiLink.new("a.b_c-d@ybl", "X", .None, .None, .None)?
+        emit(upi.UpiLink.to_uri(l3))?
+    }
+}

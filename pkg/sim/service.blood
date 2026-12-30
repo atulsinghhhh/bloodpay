@@ -1,0 +1,257 @@
+namespace sim
+
+// How the simulator is used as a provider. The state lives in a `Worlds` store (one `World` per
+// name, so several simulated providers can exist side by side); `Sim(name)` is the `Provider` layer
+// for one of them. A test or program does:
+//
+//   provide { sim.Worlds.Memory(seed) } {
+//       provide { sim.Sim("razorpay-sim") } { ... Provider.create_payment(...) ... }
+//       provide { sim.Sim("stripe-sim") } { ... }
+//   }
+//
+// The state persists between the inner `provide` blocks, so a router can call one provider, then
+// another, then the first again.
+
+/// One request to a world: the Provider interface plus the controls only a test needs.
+@derive(Eq, Show)
+pub enum Cmd {
+    Create { key: str, req: providers.CreateRequest }
+    Get { id: str }
+    Find { reference: str }
+    Capture { key: str, id: str, amount: i64 }
+    Refund { key: str, id: str, req: providers.RefundRequest }
+    Checkout { key: str, req: providers.CheckoutRequest }
+    GetRefund { id: str }
+    Parse { body: Vec<u8>, signature: str }
+    Script { s: Scenario }
+    ScriptRefund { s: RefundScenario }
+    SetMix { m: Mix }
+    SetDelivery { d: Delivery }
+    SetWebhookDelay { ns: u64 }
+    Advance { ns: u64 }
+    Poll
+    OpenDispute { id: str, amount: i64 }
+    ResolveDispute { id: str, won: bool }
+    CancelPayment { id: str }
+    Now
+    Transcript
+    BadEvents
+}
+
+@derive(Eq, Show)
+pub enum Reply {
+    Payment { p: providers.Payment }
+    MaybePayment { p: Option<providers.Payment> }
+    Refund { r: providers.Refund }
+    Checkout { c: providers.Checkout }
+    Event { e: providers.Event }
+    Webhooks { hooks: Vec<Webhook> }
+    Text { t: str }
+    Number { n: u64 }
+    Done
+}
+
+priv fn name_hash(s: str) -> u64 {
+    let h: u64 = 7
+    for i in 0..s.len() {
+        h = (h * 131 + s.byte(i).to_u64()) % 4294967291
+    }
+    h
+}
+
+priv struct Registry { seed: u64, worlds: Vec<World> }
+
+priv fn dispatch(mut w: World, cmd: Cmd) -> Reply fails { providers.ProviderError } {
+    match cmd {
+        .Create { key, req } => Reply.Payment { p: World.create_payment(mut w, key, req)? }
+        .Get { id } => Reply.Payment { p: World.get_payment(w, id)? }
+        .Find { reference } => Reply.MaybePayment { p: World.find_payment(w, reference) }
+        .Capture { key, id, amount } => Reply.Payment { p: World.capture(mut w, key, id, amount)? }
+        .Refund { key, id, req } => Reply.Refund { r: World.refund(mut w, key, id, req)? }
+        .Checkout { key, req } => Reply.Checkout { c: World.create_checkout(mut w, key, req)? }
+        .GetRefund { id } => Reply.Refund { r: World.get_refund(w, id)? }
+        .Parse { body, signature } => Reply.Event { e: parse_webhook(body.view_of(), signature)? }
+        .Script { s } => { World.script(mut w, s); Reply.Done }
+        .ScriptRefund { s } => { World.script_refund(mut w, s); Reply.Done }
+        .SetMix { m } => { World.set_mix(mut w, m); Reply.Done }
+        .SetDelivery { d } => { World.set_delivery(mut w, d); Reply.Done }
+        .SetWebhookDelay { ns } => { World.set_webhook_delay(mut w, ns); Reply.Done }
+        .Advance { ns } => { World.advance(mut w, ns); Reply.Done }
+        .Poll => Reply.Webhooks { hooks: World.poll(mut w) }
+        .OpenDispute { id, amount } => Reply.Text { t: World.open_dispute(mut w, id, amount)? }
+        .ResolveDispute { id, won } => {
+            World.resolve_dispute(mut w, id, won)?
+            Reply.Done
+        }
+        .CancelPayment { id } => {
+            World.cancel_payment(mut w, id)?
+            Reply.Done
+        }
+        .Now => Reply.Number { n: World.now(w) }
+        .Transcript => Reply.Text { t: World.transcript(w) }
+        .BadEvents => Reply.Number { n: World.bad_events(w) }
+    }
+}
+
+priv fn Registry.exec(mut r: Registry, world: str, cmd: Cmd) -> Reply fails { providers.ProviderError } {
+    let at: Option<u64> = .None
+    for i in 0..r.worlds.len() { if r.worlds[i].name == world { at = .Some(i) } }
+    if at is .None {
+        r.worlds.push(World.new(world, std.rand.splitmix_word(r.seed, name_hash(world))))
+        at = .Some(r.worlds.len() - 1)
+    }
+    dispatch(mut r.worlds[at ?? 0], cmd)?
+}
+
+priv fn new_registry(seed: u64) -> std.sync.Shared<std.sync.Mutex<Registry>> {
+    std.sync.Shared.new_mutex(Registry { seed, worlds: [] })
+}
+
+/// The store of simulated provider accounts.
+pub shareable service Worlds {
+    fn exec(world: str, cmd: Cmd) -> Reply fails { providers.ProviderError }
+}
+
+/// `seed` makes every world's randomness repeatable; each world also mixes in its name.
+pub layer Worlds.Memory(seed: u64): Worlds {
+    let reg: std.sync.Shared<std.sync.Mutex<Registry>> = new_registry(seed)
+    fn exec(world: str, cmd: Cmd) -> Reply fails { providers.ProviderError } {
+        reg.with_mutex { r => Registry.exec(mut r, world, cmd)? }
+    }
+}
+
+// ── the Provider layer ───────────────────────────────────────────────────────
+
+priv fn wrong_reply() -> providers.ProviderError {
+    providers.ProviderError.new(.Unavailable, .Unknown, "sim_bug", "unexpected reply from the simulator")
+}
+
+priv fn as_payment(r: Reply) -> providers.Payment fails { providers.ProviderError } {
+    match r {
+        .Payment { p } => p.clone()
+        _ => fail wrong_reply()
+    }
+}
+
+pub layer Sim(name: str): providers.Provider needs { Worlds } {
+    fn name() -> str { name.clone() }
+    fn create_payment(key: str, req: providers.CreateRequest) -> providers.Payment fails { providers.ProviderError } {
+        as_payment(Worlds.exec(name, Cmd.Create { key: key.clone(), req: req.clone() })?)?
+    }
+    fn get_payment(payment_id: str) -> providers.Payment fails { providers.ProviderError } {
+        as_payment(Worlds.exec(name, Cmd.Get { id: payment_id.clone() })?)?
+    }
+    fn find_payment(reference: str) -> Option<providers.Payment> fails { providers.ProviderError } {
+        match Worlds.exec(name, Cmd.Find { reference: reference.clone() })? {
+            .MaybePayment { p } => p.clone()
+            _ => fail wrong_reply()
+        }
+    }
+    fn capture(key: str, payment_id: str, amount: i64) -> providers.Payment fails { providers.ProviderError } {
+        as_payment(Worlds.exec(name, Cmd.Capture { key: key.clone(), id: payment_id.clone(), amount })?)?
+    }
+    fn refund(key: str, payment_id: str, req: providers.RefundRequest) -> providers.Refund fails { providers.ProviderError } {
+        match Worlds.exec(name, Cmd.Refund { key: key.clone(), id: payment_id.clone(), req: req.clone() })? {
+            .Refund { r } => r.clone()
+            _ => fail wrong_reply()
+        }
+    }
+    fn create_checkout(key: str, req: providers.CheckoutRequest) -> providers.Checkout fails { providers.ProviderError } {
+        match Worlds.exec(name, Cmd.Checkout { key: key.clone(), req: req.clone() })? {
+            .Checkout { c } => c.clone()
+            _ => fail wrong_reply()
+        }
+    }
+    fn parse_webhook(body: [u8], signature: str) -> providers.Event fails { providers.ProviderError } {
+        match Worlds.exec(name, Cmd.Parse { body: body.to_vec(), signature: signature.clone() })? {
+            .Event { e } => e.clone()
+            _ => fail wrong_reply()
+        }
+    }
+}
+
+// ── controls for tests (not part of the Provider interface) ──────────────────
+
+pub fn advance(world: str, ns: u64) needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec(world, Cmd.Advance { ns })?
+    ()
+}
+
+pub fn script(world: str, s: Scenario) needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec(world, Cmd.Script { s })?
+    ()
+}
+
+pub fn script_refund(world: str, s: RefundScenario) needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec(world, Cmd.ScriptRefund { s })?
+    ()
+}
+
+pub fn set_mix(world: str, m: Mix) needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec(world, Cmd.SetMix { m })?
+    ()
+}
+
+pub fn set_delivery(world: str, d: Delivery) needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec(world, Cmd.SetDelivery { d })?
+    ()
+}
+
+pub fn set_webhook_delay(world: str, ns: u64) needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec(world, Cmd.SetWebhookDelay { ns })?
+    ()
+}
+
+/// The webhooks that are due now (in the world's delivery order), removed from its queue.
+pub fn poll(world: str) -> Vec<Webhook> needs { Worlds } fails { providers.ProviderError } {
+    match Worlds.exec(world, Cmd.Poll)? {
+        .Webhooks { hooks } => hooks.clone()
+        _ => fail wrong_reply()
+    }
+}
+
+pub fn open_dispute(world: str, payment_id: str, amount: i64) -> str needs { Worlds } fails { providers.ProviderError } {
+    match Worlds.exec(world, Cmd.OpenDispute { id: payment_id.clone(), amount })? {
+        .Text { t } => t.clone()
+        _ => fail wrong_reply()
+    }
+}
+
+pub fn resolve_dispute(world: str, dispute_id: str, won: bool) needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec(world, Cmd.ResolveDispute { id: dispute_id.clone(), won })?
+    ()
+}
+
+pub fn cancel_payment(world: str, payment_id: str) needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec(world, Cmd.CancelPayment { id: payment_id.clone() })?
+    ()
+}
+
+pub fn get_refund(world: str, refund_id: str) -> providers.Refund needs { Worlds } fails { providers.ProviderError } {
+    match Worlds.exec(world, Cmd.GetRefund { id: refund_id.clone() })? {
+        .Refund { r } => r.clone()
+        _ => fail wrong_reply()
+    }
+}
+
+pub fn now(world: str) -> u64 needs { Worlds } fails { providers.ProviderError } {
+    match Worlds.exec(world, Cmd.Now)? {
+        .Number { n } => n
+        _ => fail wrong_reply()
+    }
+}
+
+pub fn transcript(world: str) -> str needs { Worlds } fails { providers.ProviderError } {
+    match Worlds.exec(world, Cmd.Transcript)? {
+        .Text { t } => t.clone()
+        _ => fail wrong_reply()
+    }
+}
+
+/// How many events the simulator emitted that the state machine did not apply cleanly. Must be 0.
+pub fn bad_events(world: str) -> u64 needs { Worlds } fails { providers.ProviderError } {
+    match Worlds.exec(world, Cmd.BadEvents)? {
+        .Number { n } => n
+        _ => fail wrong_reply()
+    }
+}

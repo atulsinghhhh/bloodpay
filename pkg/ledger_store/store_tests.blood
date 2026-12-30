@@ -1,0 +1,498 @@
+namespace ledger_store
+
+// Store tests on real files in a temporary directory.
+
+priv fn hk() -> [u8; 16] { [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9] }
+
+priv fn e(account: u64, amount: i64) -> ledger.Entry { ledger.Entry { account, amount } }
+
+/// Every kind of command, through the store.
+priv fn workload(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
+    Store.open_account(mut s, "o1", "cash", money.Currency.INR, .Debit, false, 1)?
+    Store.open_account(mut s, "o2", "wallet", money.Currency.INR, .Credit, true, 1)?
+    Store.open_account(mut s, "o3", "revenue", money.Currency.INR, .Credit, false, 1)?
+    Store.post(mut s, "d1", [e(1, 900), e(2, -900)], "deposit", 2)?
+    let h = Store.hold(mut s, "h1", 2, 1, 300, 50, 3)?
+    Store.post_hold(mut s, "p1", h.id, 100, 4)?
+    let h2 = Store.hold(mut s, "h2", 2, 1, 10, 6, 5)?
+    Store.void_hold(mut s, "v2", h2.id, 5)?
+    Store.hold(mut s, "h3", 2, 1, 10, 7, 6)?
+    // a refused command that still expires h3 on the way: its expiry must be saved too
+    let refused = try { Store.post(mut s, "bad", [e(1, 5), e(2, -4)], "x", 9)? }
+    assert refused is .Err(StoreError.Refused { error: ledger.Error.Unbalanced })
+    let t = Store.post(mut s, "d2", [e(1, 5), e(2, -5)], "deposit", 10)?
+    Store.reverse(mut s, "r1", t.id, 11)?
+    Store.hold(mut s, "h4", 2, 1, 10, 12, 11)?
+    // time passes h4's expiry: this command's group is TWO records [HoldExpired, TxPosted]
+    Store.post(mut s, "d3", [e(1, 7), e(2, -7)], "deposit", 13)?
+    ()
+}
+
+priv fn bal(s: Store, id: u64) -> i64 {
+    (ledger.Ledger.balance(Store.ledger(s), id) ?? money.Money.new(-1, money.Currency.INR)).minor
+}
+
+/// 0 pending, 1 posted, 2 voided, 3 expired, 9 unknown hold
+priv fn hold_state(s: Store, id: u64) -> u64 {
+    let h = try { ledger.Ledger.get_hold(Store.ledger(s), id)? }
+    match h {
+        .Ok(x) => match x.state { .Pending => 0, .Posted => 1, .Voided => 2, .Expired => 3 }
+        .Err(_) => 9
+    }
+}
+
+priv fn digest(s: Store) -> str { ledger.Ledger.digest(Store.ledger(s)) }
+
+priv fn phase1(mut s: Store) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    workload(mut s)?
+    assert Store.rows_saved(s) == ledger.Ledger.journal_len(Store.ledger(s))
+    Store.audit(mut s)?
+    Store.rows_saved(s)
+}
+
+priv fn phase2(mut s2: Store, before: str, rows: u64) -> () needs { std.sys.Fs } fails { StoreError } {
+    assert digest(s2) == before
+    assert Store.rows_saved(s2) == rows
+    Store.audit(mut s2)?
+    // balances, holds, reversals survive
+    assert bal(s2, 2) == 807
+    assert hold_state(s2, 4) == 3
+    assert hold_state(s2, 1) == 1
+    assert hold_state(s2, 3) == 3
+    assert (ledger.Ledger.reversed_by(Store.ledger(s2), 3) ?? .None) == .Some(4)
+    // an idempotency key from before the restart is still known: no second movement
+    let again = Store.post(mut s2, "d1", [e(1, 900), e(2, -900)], "deposit", 20)?
+    assert again.replayed
+    assert Store.rows_saved(s2) == rows
+    // same key, different input: still a conflict
+    let c = try { Store.post(mut s2, "d1", [e(1, 901), e(2, -901)], "deposit", 20)? }
+    assert c is .Err(StoreError.Refused { error: ledger.Error.IdempotencyConflict })
+}
+
+priv fn t_save_restart(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let s = Store.open(path, hk())?
+    let r1 = try { phase1(mut s)? }
+    let before = digest(s)
+    Store.close(move s)
+    let rows = r1?
+
+    let s2 = Store.open(path, hk())?
+    let r2 = try { phase2(mut s2, before, rows)? }
+    Store.close(move s2)
+    r2?
+}
+
+test "store: save, close, reopen gives the same ledger (balances, holds, reversals, keys)" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_save_restart("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── corruption: every kind of damage stops recovery with a specific error ────
+
+/// Open the file directly (no store), apply `change`, close.
+priv fn raw_exec(path: str, sql: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail map_db(e) }
+    let r = try { bsqlite.Database.exec(mut db, sql)? }
+    bsqlite.Database.close(move db)
+    if r is .Err(e) { fail map_db(e) }
+}
+
+/// Rewrite row `k`'s payload (mode 0: flip a byte, no re-chaining; 1: set the version byte to 2;
+/// 2: cut the last byte; 3: append a copy of row k as a brand-new valid command at the end) and,
+/// for modes 1-3, recompute the checksum chain from there so ONLY the content is wrong.
+priv fn rewrite(path: str, k: u64, mode: u64) -> () needs { std.sys.Fs } fails { StoreError } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail map_db(e) }
+    let r = try { rewrite_in(mut db, k, mode)? }
+    bsqlite.Database.close(move db)
+    r?
+}
+
+priv fn rewrite_in(mut db: bsqlite.Database, k: u64, mode: u64) -> () needs { std.sys.Fs } fails { StoreError } {
+    let rows = read_rows(mut db, 0, 100000)?
+    let prev = genesis()
+    let last_seq: u64 = 0
+    let last_cmd: u64 = 0
+    for row in rows {
+        let payload = row.payload.clone()
+        if row.seq == k && mode == 2 { payload = payload.slice(0, payload.len() - 1) }
+        if row.seq == k && mode == 0 {
+            payload[0] = payload[0] ^ 1
+            run_params(mut db, row.seq, payload.view_of(), row.chain.view_of())?
+        }
+        if mode >= 1 && mode <= 2 && row.seq >= k {
+            if row.seq == k {
+                if mode == 1 { payload[0] = 2 }
+            }
+            let c = link(prev, row.seq, row.cmd, row.idx, row.n, payload.view_of())
+            run_params(mut db, row.seq, payload.view_of(), c)?
+            prev = c
+        } else {
+            prev = to32(row.chain)
+        }
+        last_seq = row.seq
+        last_cmd = row.cmd
+    }
+    if mode == 3 {
+        let src = rows[k - 1].payload.clone()
+        let seq = last_seq + 1
+        let cmd = last_cmd + 1
+        let c = link(prev, seq, cmd, 0, 1, src.view_of())
+        try {
+            bsqlite.Database.exec_params(mut db, "INSERT INTO journal(seq, cmd, idx, n, payload, chain) VALUES (?, ?, 0, 1, ?, ?)", [
+                bsqlite.OwnedVal.Int(seq.to_i64()), bsqlite.OwnedVal.Int(cmd.to_i64()), bsqlite.OwnedVal.blob(src.view_of()), bsqlite.OwnedVal.blob(c)
+            ])?
+        } catch { e => fail map_db(e) }
+    }
+    ()
+}
+
+priv fn run_params(mut db: bsqlite.Database, seq: u64, payload: [u8], chain: [u8]) -> () needs { std.sys.Fs } fails { StoreError } {
+    try {
+        bsqlite.Database.exec_params(mut db, "UPDATE journal SET payload = ?, chain = ? WHERE seq = ?", [
+            bsqlite.OwnedVal.blob(payload), bsqlite.OwnedVal.blob(chain), bsqlite.OwnedVal.Int(seq.to_i64())
+        ])?
+    } catch { e => fail map_db(e) }
+    ()
+}
+
+/// A fresh store file with the standard workload, closed. Returns the number of rows.
+priv fn make_file(path: str) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    let s = Store.open(path, hk())?
+    let r = try { phase1(mut s)? }
+    Store.close(move s)
+    r?
+}
+
+/// Reopen `path` expecting the open itself to fail with exactly `want`.
+priv fn expect_open_error(path: str, want: StoreError) -> () needs { std.sys.Fs } {
+    let r = try { Store.open(path, hk())? }
+    match r {
+        .Ok(s) => {
+            Store.close(move s)
+            assert false
+        }
+        .Err(e) => assert e == want
+    }
+}
+
+priv fn t_flip(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let n = make_file(path)?
+    assert n >= 10
+    rewrite(path, 5, 0)?
+    expect_open_error(path, StoreError.ChecksumMismatch { seq: 5 })
+}
+
+priv fn t_delete_middle(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    make_file(path)?
+    raw_exec(path, "DELETE FROM journal WHERE seq = 4")?
+    expect_open_error(path, StoreError.Gap { seq: 4 })
+}
+
+priv fn t_delete_last_of_group(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let n = make_file(path)?
+    // the final command is a two-record group; losing its last row leaves a half command
+    raw_exec(path, "DELETE FROM journal WHERE seq = ${n}")?
+    expect_open_error(path, StoreError.Gap { seq: n })
+}
+
+priv fn t_delete_whole_last_command(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let n = make_file(path)?
+    // removing a COMPLETE last command is not detectable by the chain alone (a shorter journal is
+    // a valid journal); it opens, as the ledger as of one command earlier. This test pins that
+    // behaviour so nobody assumes otherwise: acknowledged commands are protected by durable commit,
+    // not by this check.
+    raw_exec(path, "DELETE FROM journal WHERE seq >= ${n - 1}")?
+    let s = Store.open(path, hk())?
+    let ok = Store.rows_saved(s) == n - 2
+    let a = try { Store.audit(mut s)? }
+    Store.close(move s)
+    assert ok
+    assert a is .Ok(_)
+}
+
+priv fn t_unknown_version(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    make_file(path)?
+    rewrite(path, 6, 1)?
+    expect_open_error(path, StoreError.UnsupportedVersion { seq: 6 })
+}
+
+priv fn t_malformed_record(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    make_file(path)?
+    rewrite(path, 6, 2)?
+    expect_open_error(path, StoreError.CorruptRecord { seq: 6 })
+}
+
+priv fn t_record_does_not_fit(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let n = make_file(path)?
+    rewrite(path, 4, 3)?
+    expect_open_error(path, StoreError.Replay { seq: n + 1 })
+}
+
+priv fn t_wrong_format(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    make_file(path)?
+    raw_exec(path, "UPDATE meta SET v = 2 WHERE k = 'format'")?
+    expect_open_error(path, StoreError.BadFormat)
+    raw_exec(path, "UPDATE meta SET v = 1 WHERE k = 'format'")?
+    raw_exec(path, "UPDATE meta SET v = 'other' WHERE k = 'magic'")?
+    expect_open_error(path, StoreError.BadFormat)
+}
+
+priv fn t_not_a_database(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    try { std.sys.write_text(path, "this is not a database, just text padded out to look like something. ")? } catch { _ => fail .Disk }
+    let r = try { Store.open(path, hk())? }
+    match r {
+        .Ok(s) => {
+            Store.close(move s)
+            assert false
+        }
+        .Err(_) => ()
+    }
+}
+
+test "corruption: a flipped byte is caught by the checksum chain, with the row number" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_flip("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "corruption: a deleted row (gap) stops recovery" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_delete_middle("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "corruption: half a command (last row of a group missing) stops recovery" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_delete_last_of_group("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "corruption: removing whole trailing commands is a valid shorter journal (documented limit)" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_delete_whole_last_command("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "corruption: an unknown record version (with a valid checksum) stops recovery, not skipped" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_unknown_version("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "corruption: a malformed record (with a valid checksum) stops recovery" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_malformed_record("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "corruption: a well-formed record that does not fit the ledger stops recovery" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_record_does_not_fit("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "corruption: wrong file format or magic is refused" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_wrong_format("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "corruption: a file that is not a database is refused" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_not_a_database("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_settings(path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let s = Store.open(path, hk())?
+    let st = try { Store.settings(mut s)? }
+    Store.close(move s)
+    st?
+}
+
+test "store: the settings in force are WAL, synchronous=FULL, fullfsync, exclusive lock" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_settings("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        match r {
+            .Ok(x) => assert x == "wal sync=2 fullfsync=1 exclusive"
+            .Err(_) => assert false
+        }
+    }
+}
+
+// ── 3a equivalence: dropping the in-memory journal changes nothing a caller can see ──────────
+
+priv fn eq_w(seed: u64, i: u64, k: u64) -> u64 { std.rand.splitmix_word(seed, i * 16 + k) }
+
+/// One seeded command applied to BOTH the store and a plain in-memory ledger; the answers must
+/// match exactly (same receipt or the same refusal).
+priv fn eq_step(mut s: Store, mut m: ledger.Ledger, seed: u64, i: u64) -> () needs { std.sys.Fs } fails { StoreError } {
+    let key = "k${i}"
+    let now = 100 + i * 3
+    let r = eq_w(seed, i, 0) % 100
+    let a = 1 + eq_w(seed, i, 1) % 5
+    let b = 1 + (a + eq_w(seed, i, 2) % 4) % 5
+    let amt = (1 + eq_w(seed, i, 3) % 400).to_i64()
+    let pick = 1 + eq_w(seed, i, 4) % (i / 3 + 1)
+    let rs: Result<ledger.Receipt, StoreError> = .Err(StoreError.Failed)
+    let rm: Result<ledger.Receipt, ledger.Error> = .Err(ledger.Error.InvalidKey)
+    if i < 5 {
+        let side = if i == 0 { ledger.Side.Debit } else { ledger.Side.Credit }
+        rs = try { Store.open_account(mut s, key, "a${i}", money.Currency.INR, side, i == 1, now)? }
+        rm = try { ledger.Ledger.open_account(mut m, key, "a${i}", money.Currency.INR, side, i == 1, now)? }
+    } else if r < 40 {
+        let es = [e(a, amt), e(b, 0 - amt)]
+        rs = try { Store.post(mut s, key, es, "p", now)? }
+        rm = try { ledger.Ledger.post(mut m, key, es, "p", now)? }
+    } else if r < 55 {
+        rs = try { Store.reverse(mut s, key, pick, now)? }
+        rm = try { ledger.Ledger.reverse(mut m, key, pick, now)? }
+    } else if r < 70 {
+        let ex = now + eq_w(seed, i, 5) % 60
+        rs = try { Store.hold(mut s, key, a, b, amt, ex, now)? }
+        rm = try { ledger.Ledger.hold(mut m, key, a, b, amt, ex, now)? }
+    } else if r < 85 {
+        let hp = 1 + eq_w(seed, i, 4) % (i / 8 + 1)
+        rs = try { Store.post_hold(mut s, key, hp, 1 + amt % 150, now)? }
+        rm = try { ledger.Ledger.post_hold(mut m, key, hp, 1 + amt % 150, now)? }
+    } else {
+        let hp = 1 + eq_w(seed, i, 4) % (i / 8 + 1)
+        rs = try { Store.void_hold(mut s, key, hp, now)? }
+        rm = try { ledger.Ledger.void_hold(mut m, key, hp, now)? }
+    }
+    match rs {
+        .Ok(x) => {
+            assert rm is .Ok(_)
+            if rm is .Ok(y) { assert x == y }
+        }
+        .Err(e1) => match e1 {
+            StoreError.Refused { error } => {
+                assert rm is .Err(_)
+                if rm is .Err(e2) { assert error == e2 }
+            }
+            _ => fail e1
+        }
+    }
+}
+
+/// Everything a caller can ask about the past must agree between the two ledgers.
+priv fn eq_compare(sl: ledger.Ledger, m: ledger.Ledger, seed: u64) {
+    assert ledger.Ledger.digest(sl) == ledger.Ledger.digest(m)
+    assert ledger.Ledger.journal_len(sl) == ledger.Ledger.journal_len(m)
+    let last = ledger.Ledger.last_time(m)
+    for q in 0..400 {
+        let id = 1 + eq_w(seed, q, 11) % 5
+        let t = eq_w(seed, q, 12) % (last + 5)
+        let x = ledger.Ledger.balance_at(sl, id, t) ?? money.Money.new(-1, money.Currency.USD)
+        let y = ledger.Ledger.balance_at(m, id, t) ?? money.Money.new(-2, money.Currency.USD)
+        assert x == y
+    }
+    for id in 1..=5 {
+        let after: u64 = 0
+        let pages: u64 = 0
+        while true {
+            let px = ledger.Ledger.entries_for(sl, id, after, 7) ?? []
+            let py = ledger.Ledger.entries_for(m, id, after, 7) ?? []
+            assert px == py
+            if px.len() == 0 { break }
+            after = px[px.len() - 1].tx
+            pages += 1
+        }
+        assert pages > 0
+    }
+}
+
+priv fn eq_run(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let seed: u64 = 424242
+    let m = ledger.Ledger.new(hk())
+    let s = Store.open(path, hk())?
+    let r = try {
+        for i in 0..1200 { eq_step(mut s, mut m, seed, i)? }
+        // the memory journal is really gone: it holds nothing, yet the ledger knows its full length
+        assert ledger.Ledger.journal(Store.ledger(s)).len() == 0
+        assert ledger.Ledger.journal_len(Store.ledger(s)) == Store.rows_saved(s)
+        assert ledger.Ledger.journal_len(m) == Store.rows_saved(s)
+        eq_compare(Store.ledger(s), m, seed)
+        // reversing OLD transactions behaves the same
+        for q in 0..60 {
+            let tx = 1 + eq_w(seed, q, 13) % ledger.Ledger.tx_count(m)
+            let k = "late${q}"
+            let a1 = try { Store.reverse(mut s, k, tx, 100000 + q)? }
+            let a2 = try { ledger.Ledger.reverse(mut m, k, tx, 100000 + q)? }
+            match a1 {
+                .Ok(x) => { assert a2 is .Ok(_) }
+                .Err(e1) => match e1 {
+                    StoreError.Refused { error } => { assert a2 is .Err(_) }
+                    _ => fail e1
+                }
+            }
+        }
+        eq_compare(Store.ledger(s), m, seed)
+        Store.audit(mut s)?
+        // history read back from disk, in pages, is exactly the journal the plain ledger kept
+        let mj = ledger.Ledger.journal(m)
+        let got: u64 = 0
+        while true {
+            let page = Store.history(mut s, got, 64)?
+            if page.len() == 0 { break }
+            for rec in page {
+                assert rec == mj[got]
+                got += 1
+            }
+        }
+        assert got == mj.len()
+        assert got == Store.rows_saved(s)
+    }
+    Store.close(move s)
+    r?
+    // and again after a restart: recovery gives the same answers
+    let s2 = Store.open(path, hk())?
+    let r2 = try {
+        eq_compare(Store.ledger(s2), m, seed)
+        Store.audit(mut s2)?
+    }
+    Store.close(move s2)
+    r2?
+}
+
+test "3a: balances at any past time, paging, old reversals and audit match a plain in-memory ledger, before and after restart" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { eq_run("${std.test.TempDir.path(d)}/eq.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

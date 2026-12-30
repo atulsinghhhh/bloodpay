@@ -1,0 +1,10 @@
+/// Provider-neutral payment model: states and the only allowed transitions, shared errors,
+/// normalized events, and the `Provider` service every provider (the simulator now, Razorpay and
+/// Stripe later) implements. Depends on `money` only: no network, files or clock.
+Package {
+    name: "providers"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "money", source: .Path { path: "../money" }, caps: [] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

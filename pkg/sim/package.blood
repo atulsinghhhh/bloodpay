@@ -1,0 +1,13 @@
+/// A fake payment provider for tests and demos: seeded, with a controllable clock, and able to
+/// misbehave on purpose (declines, timeouts, late success, duplicate and out-of-order webhooks,
+/// partial refunds, disputes). No network, files or real clock.
+Package {
+    name: "sim"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "providers", source: .Path { path: "../providers" }, caps: [] }
+        Dep { name: "money", source: .Path { path: "../money" }, caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

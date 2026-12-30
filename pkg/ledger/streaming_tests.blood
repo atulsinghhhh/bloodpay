@@ -1,0 +1,108 @@
+namespace ledger
+
+// Streaming mode (used by ledger_store): only unsaved records stay in memory.
+
+priv fn skey() -> [u8; 16] { [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7] }
+
+priv fn busy(mut l: Ledger) -> () fails { Error } {
+    Ledger.open_account(mut l, "o1", "cash", money.Currency.INR, .Debit, false, 1)?
+    Ledger.open_account(mut l, "o2", "wallet", money.Currency.INR, .Credit, true, 1)?
+    Ledger.post(mut l, "d1", [e(1, 900), e(2, -900)], "dep", 2)?
+    let h = Ledger.hold(mut l, "h1", 2, 1, 300, 50, 3)?
+    Ledger.post_hold(mut l, "p1", h.id, 100, 4)?
+    Ledger.hold(mut l, "h2", 2, 1, 10, 6, 5)?
+    Ledger.expire_due(mut l, 9)?
+    let t = Ledger.post(mut l, "d2", [e(1, 5), e(2, -5)], "dep", 10)?
+    Ledger.reverse(mut l, "r1", t.id, 11)?
+    ()
+}
+
+test "streaming: pending holds only unsaved records; mark_saved drops them from memory" {
+    let l = Ledger.new_streaming(skey())
+    Ledger.open_account(mut l, "o1", "cash", money.Currency.INR, .Debit, false, 1)?
+    assert Ledger.pending(l).len() == 1
+    assert Ledger.journal_len(l) == 1
+    Ledger.mark_saved(mut l)
+    assert Ledger.pending(l).len() == 0
+    assert Ledger.journal(l).len() == 0
+    assert Ledger.journal_len(l) == 1
+    Ledger.open_account(mut l, "o2", "wallet", money.Currency.INR, .Credit, true, 2)?
+    assert Ledger.pending(l).len() == 1
+    assert Ledger.journal_len(l) == 2
+}
+
+test "streaming: a normal ledger keeps everything; pending still tracks the unsaved tail" {
+    let l = Ledger.new(skey())
+    busy(mut l)?
+    let total = Ledger.journal_len(l)
+    assert Ledger.pending(l).len() == total
+    Ledger.mark_saved(mut l)
+    assert Ledger.pending(l).len() == 0
+    assert Ledger.journal(l).len() == total
+    Ledger.audit(l)?
+}
+
+test "streaming: same commands give the same state as a normal ledger" {
+    let a = Ledger.new(skey())
+    let b = Ledger.new_streaming(skey())
+    busy(mut a)?
+    busy(mut b)?
+    assert Ledger.digest(a) == Ledger.digest(b)
+    assert Ledger.journal_len(a) == Ledger.journal_len(b)
+}
+
+test "streaming: restoring saved records rebuilds the state and leaves nothing pending" {
+    let a = Ledger.new(skey())
+    busy(mut a)?
+    let b = Ledger.new_streaming(skey())
+    for r in Ledger.journal(a) { Ledger.restore(mut b, Record.decode(Record.encode(r).view_of())?)? }
+    assert Ledger.digest(a) == Ledger.digest(b)
+    assert Ledger.pending(b).len() == 0
+    assert Ledger.journal_len(b) == Ledger.journal_len(a)
+    // and it keeps working: the original idempotency key still answers
+    let again = Ledger.post(mut b, "d1", [e(1, 900), e(2, -900)], "dep", 20)?
+    assert again.replayed
+}
+
+test "streaming: audit() refuses a streaming ledger instead of passing without the journal" {
+    let l = Ledger.new_streaming(skey())
+    busy(mut l)?
+    assert (try { Ledger.audit(l)? }) is .Err(Violation.JournalNotKept)
+}
+
+test "streaming: audit_state plus a streamed journal agrees with audit()" {
+    let a = Ledger.new(skey())
+    busy(mut a)?
+    let b = Ledger.new_streaming(skey())
+    busy(mut b)?
+    Ledger.audit(a)?
+    Ledger.audit_state(b)?
+    let ja = JournalAudit.new()
+    for r in Ledger.journal(a) { JournalAudit.feed(mut ja, b, r)? }
+    Ledger.audit_finish(b, ja)?
+}
+
+test "streaming: a missing, extra or altered journal record is caught (negative controls)" {
+    let a = Ledger.new(skey())
+    busy(mut a)?
+    let js = Ledger.journal(a).to_vec()
+    // missing last record
+    let ja = JournalAudit.new()
+    for i in 0..js.len() - 1 { JournalAudit.feed(mut ja, a, js[i].clone())? }
+    assert (try { Ledger.audit_finish(a, ja)? }) is .Err(_)
+    // missing first record
+    let jb = JournalAudit.new()
+    let failed = false
+    for i in 1..js.len() {
+        if (try { JournalAudit.feed(mut jb, a, js[i].clone())? }) is .Err(_) { failed = true }
+    }
+    assert failed || (try { Ledger.audit_finish(a, jb)? }) is .Err(_)
+    // a record fed twice
+    let jc = JournalAudit.new()
+    let failed2 = false
+    for i in 0..js.len() {
+        if (try { JournalAudit.feed(mut jc, a, js[i].clone())? }) is .Err(_) { failed2 = true }
+    }
+    if (try { JournalAudit.feed(mut jc, a, js[3].clone())? }) is .Err(_) { failed2 = true }
+    assert failed2
+}

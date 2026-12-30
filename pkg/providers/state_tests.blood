@@ -1,0 +1,96 @@
+namespace providers
+
+// The transition table, checked against a SECOND, independently written copy of it for all 64
+// pairs, plus the rules stated as properties.
+
+priv fn all_states() -> Vec<PaymentState> {
+    [PaymentState.Created, .Pending, .Authorized, .Captured, .Failed, .Cancelled, .PartiallyRefunded, .Refunded].to_vec()
+}
+
+/// The expected table, written as data: for each `from`, the list of allowed `to`.
+priv fn expected(from: PaymentState) -> Vec<PaymentState> {
+    match from {
+        .Created => [PaymentState.Pending, .Authorized, .Captured, .Failed, .Cancelled].to_vec()
+        .Pending => [PaymentState.Authorized, .Captured, .Failed, .Cancelled].to_vec()
+        .Authorized => [PaymentState.Captured, .Cancelled, .Failed].to_vec()
+        .Captured => [PaymentState.PartiallyRefunded, .Refunded].to_vec()
+        .PartiallyRefunded => [PaymentState.PartiallyRefunded, .Refunded].to_vec()
+        .Failed => [PaymentState.Authorized, .Captured].to_vec()
+        .Cancelled => Vec.new<PaymentState>()
+        .Refunded => Vec.new<PaymentState>()
+    }
+}
+
+priv fn contains(xs: Vec<PaymentState>, x: PaymentState) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+test "state machine: all 64 (from, to) pairs match the table" {
+    let allowed: u64 = 0
+    for from in all_states() {
+        for to in all_states() {
+            let want = contains(expected(from), to)
+            assert PaymentState.can_go(from, to) == want
+            if want { allowed += 1 }
+        }
+    }
+    // created 5 + pending 4 + authorized 3 + captured 2 + partially_refunded 2 + failed 2
+    assert allowed == 18
+}
+
+test "state machine: refunded and cancelled are final" {
+    for to in all_states() {
+        assert !PaymentState.can_go(.Refunded, to)
+        assert !PaymentState.can_go(.Cancelled, to)
+    }
+    assert PaymentState.is_final(.Refunded) && PaymentState.is_final(.Cancelled)
+    assert !PaymentState.is_final(.Failed)
+}
+
+test "state machine: money already captured can never become failed or cancelled" {
+    for s in [PaymentState.Captured, .PartiallyRefunded, .Refunded] {
+        assert !PaymentState.can_go(s, .Failed)
+        assert !PaymentState.can_go(s, .Cancelled)
+        assert !PaymentState.can_go(s, .Created)
+        assert !PaymentState.can_go(s, .Pending)
+        assert !PaymentState.can_go(s, .Authorized)
+    }
+}
+
+test "state machine: several partial refunds in a row are allowed; failed leaves only by late success" {
+    assert PaymentState.can_go(.PartiallyRefunded, .PartiallyRefunded)
+    assert PaymentState.can_go(.Captured, .PartiallyRefunded)
+    assert PaymentState.can_go(.PartiallyRefunded, .Refunded)
+    // failed can go only to authorized or captured (late success), nowhere else
+    for to in all_states() {
+        let ok = to == .Authorized || to == .Captured
+        assert PaymentState.can_go(.Failed, to) == ok
+    }
+}
+
+test "state machine: nothing goes back to created, and no state goes to itself except partially_refunded" {
+    for s in all_states() {
+        assert !PaymentState.can_go(s, .Created)
+        if s != .PartiallyRefunded { assert !PaymentState.can_go(s, s) }
+    }
+}
+
+test "methods: an unknown method is Other and never breaks parsing" {
+    assert Method.parse("card") == .Card
+    assert Method.parse("upi") == .Upi
+    assert Method.parse("netbanking") == .Netbanking
+    assert Method.parse("wallet") == .Wallet
+    assert Method.parse("paylater") == .Other
+    assert Method.parse("") == .Other
+    for m in [Method.Card, .Upi, .Netbanking, .Wallet, .Other] {
+        assert Method.parse(Method.name(m)) == m
+    }
+}
+
+test "event kinds round-trip and unknown names are refused" {
+    for k in [EventKind.PaymentPending, .PaymentAuthorized, .PaymentCaptured, .PaymentFailed, .PaymentCancelled, .RefundSucceeded, .RefundFailed, .DisputeOpened, .DisputeWon, .DisputeLost] {
+        assert EventKind.parse(EventKind.name(k)) == .Some(k)
+    }
+    assert EventKind.parse("payment.exploded") is .None
+}

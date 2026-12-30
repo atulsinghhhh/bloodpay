@@ -1,0 +1,180 @@
+namespace upi
+
+priv fn rupees(minor: i64) -> Option<money.Money> {
+    .Some(money.Money.new(minor, money.Currency.INR))
+}
+
+priv fn link(pa: str, pn: str, am: Option<money.Money>) -> UpiLink fails { Error } {
+    UpiLink.new(pa.clone(), pn.clone(), am, .None, .None)?
+}
+
+// ── building ─────────────────────────────────────────────────────────────────
+
+test "build: the documented CLI example" {
+    // bloodpay upi --vpa kash@example --name Kash --amount 499
+    let l = link("kash@example", "Kash", rupees(49900))?
+    assert UpiLink.to_uri(l) == "upi://pay?pa=kash@example&pn=Kash&am=499.00&cu=INR"
+}
+
+test "build: amount is optional, note and reference are encoded" {
+    let l = UpiLink.new("shop@okbank", "Kash & Sons", .None, .Some("Order #1 / 50% off"), .Some("ORD-2026.1"))?
+    assert UpiLink.to_uri(l) == "upi://pay?pa=shop@okbank&pn=Kash%20%26%20Sons&cu=INR&tn=Order%20%231%20%2F%2050%25%20off&tr=ORD-2026.1"
+}
+
+test "build: non-ASCII names are UTF-8 percent-encoded" {
+    let l = link("kash@example", "Café", rupees(100))?
+    assert UpiLink.to_uri(l) == "upi://pay?pa=kash@example&pn=Caf%C3%A9&am=1.00&cu=INR"
+    assert parse(UpiLink.to_uri(l))? == l
+}
+
+test "build: refuses bad fields" {
+    let ok = money.Money.new(100, money.Currency.INR)
+    assert (try { link("nohandle", "Kash", .None)? }) is .Err(.InvalidVpa)
+    assert (try { link("a@example", "Kash", .None)? }) is .Err(.InvalidVpa)
+    assert (try { link("kash@", "Kash", .None)? }) is .Err(.InvalidVpa)
+    assert (try { link("two@@example", "Kash", .None)? }) is .Err(.InvalidVpa)
+    assert (try { link("a@b@example", "Kash", .None)? }) is .Err(.InvalidVpa)
+    assert (try { link("ka sh@example", "Kash", .None)? }) is .Err(.InvalidVpa)
+    assert (try { link("kash@1example", "Kash", .None)? }) is .Err(.InvalidVpa)
+    assert (try { link("kash@exa&mple", "Kash", .None)? }) is .Err(.InvalidVpa)
+    assert (try { link("kash@example", "", .None)? }) is .Err(.InvalidName)
+    assert (try { link("kash@example", "Ka\nsh", .None)? }) is .Err(.InvalidName)
+    assert (try { link("kash@example", "Kash", .Some(money.Money.new(0, money.Currency.INR)))? }) is .Err(.InvalidAmount)
+    assert (try { link("kash@example", "Kash", .Some(money.Money.new(-5, money.Currency.INR)))? }) is .Err(.InvalidAmount)
+    assert (try { link("kash@example", "Kash", .Some(money.Money.new(100, money.Currency.USD)))? }) is .Err(.InvalidCurrency)
+    assert (try { UpiLink.new("kash@example", "Kash", .Some(ok), .Some(""), .None)? }) is .Err(.InvalidNote)
+    assert (try { UpiLink.new("kash@example", "Kash", .Some(ok), .None, .Some("a b"))? }) is .Err(.InvalidReference)
+}
+
+// ── parsing ──────────────────────────────────────────────────────────────────
+
+test "parse: links as other apps write them" {
+    let l = parse("upi://pay?pa=merchant@okaxis&pn=Some%20Shop&am=10.5&cu=INR&tn=hello+world&mc=5411&tr=T123")?
+    assert l.pa == "merchant@okaxis"
+    assert l.pn == "Some Shop"
+    assert l.am == rupees(1050)
+    assert l.tn == .Some("hello world")
+    assert l.tr == .Some("T123")
+}
+
+test "parse: amount and currency are optional; cu defaults to INR" {
+    let l = parse("upi://pay?pa=kash@example&pn=Kash")?
+    assert l.am == .None
+    assert UpiLink.to_uri(l) == "upi://pay?pa=kash@example&pn=Kash&cu=INR"
+}
+
+test "parse: percent-encoded @ in the address is accepted" {
+    let l = parse("upi://pay?pa=kash%40example&pn=Kash")?
+    assert l.pa == "kash@example"
+}
+
+test "parse: refuses what is not a pay link" {
+    assert (try { parse("https://pay?pa=kash@example&pn=Kash")? }) is .Err(.NotUpiPay)
+    assert (try { parse("upi://collect?pa=kash@example&pn=Kash")? }) is .Err(.NotUpiPay)
+    assert (try { parse("UPI://pay?pa=kash@example&pn=Kash")? }) is .Err(.NotUpiPay)
+    assert (try { parse(" upi://pay?pa=kash@example&pn=Kash")? }) is .Err(.NotUpiPay)
+    assert (try { parse("")? }) is .Err(.NotUpiPay)
+    assert (try { parse("upi://pay?")? }) is .Err(.MissingPayee)
+}
+
+test "parse: a repeated known parameter is refused, so two payees cannot hide in one link" {
+    assert (try { parse("upi://pay?pa=good@example&pn=Kash&pa=evil@example")? }) is .Err(.DuplicateParam)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&am=1&am=1000")? }) is .Err(.DuplicateParam)
+    assert (try { parse("upi://pay?pa=kash@example&pn=A&pn=B")? }) is .Err(.DuplicateParam)
+}
+
+test "parse: required fields, currency, amounts" {
+    assert (try { parse("upi://pay?pn=Kash")? }) is .Err(.MissingPayee)
+    assert (try { parse("upi://pay?pa=kash@example")? }) is .Err(.InvalidName)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&cu=USD")? }) is .Err(.InvalidCurrency)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&am=0")? }) is .Err(.InvalidAmount)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&am=-5")? }) is .Err(.InvalidAmount)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&am=1.234")? }) is .Err(.InvalidAmount)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&am=abc")? }) is .Err(.InvalidAmount)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&am=")? }) is .Err(.InvalidAmount)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&am=1e3")? }) is .Err(.InvalidAmount)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&am=99999999999999999999")? }) is .Err(.InvalidAmount)
+}
+
+test "parse: bad encoding and malformed pairs" {
+    assert (try { parse("upi://pay?pa=kash@example&pn=%zz")? }) is .Err(.BadEncoding)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Ka%4")? }) is .Err(.BadEncoding)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Ka%")? }) is .Err(.BadEncoding)
+    // invalid UTF-8 after decoding
+    assert (try { parse("upi://pay?pa=kash@example&pn=%FF%FE")? }) is .Err(.BadEncoding)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&oops")? }) is .Err(.MalformedLink)
+    // control characters smuggled in with %0A are caught by field validation
+    assert (try { parse("upi://pay?pa=kash@example&pn=Ka%0Ash")? }) is .Err(.InvalidName)
+    assert (try { parse("upi://pay?pa=kash@example&pn=Kash&tn=a%00b")? }) is .Err(.InvalidNote)
+}
+
+// ── property tests ───────────────────────────────────────────────────────────
+
+priv fn printable(mut t: std.Tape, max: u64) -> str {
+    let n = t.uint_span(1, max)
+    let out = std.bytes.Bytes.with_capacity(n)
+    for _i in 0..n { out.push_byte((t.uint_span(32, 126)).to_u8()) }
+    out.to_str() ?? "x"
+}
+
+test "property: every valid link survives build then parse unchanged" {
+    verify.property(seed: 21, trials: 400) { mut t =>
+        let name = printable(mut t, 40)
+        let handle_n = t.uint_span(2, 20)
+        let handle = std.bytes.Bytes.with_capacity(handle_n)
+        for _i in 0..handle_n {
+            // letters only here; the VPA charset has its own table-driven tests
+            handle.push_byte((t.uint_span(0, 25) + 97).to_u8())
+        }
+        let pa = "${handle.to_str() ?? "ab"}@example"
+        let am: Option<money.Money> = if t.pick(3) == 0 {
+            .None
+        } else {
+            .Some(money.Money.new(t.uint_span(1, 100000000000).to_i64(), money.Currency.INR))
+        }
+        let tn: Option<str> = if t.pick(2) == 0 { .None } else { .Some(printable(mut t, 60)) }
+        let l = UpiLink.new(pa.clone(), name.clone(), am, tn, .Some("REF-1"))?
+        let uri = UpiLink.to_uri(l)
+        parse(uri)? == l
+    }
+}
+
+test "property: parse never panics on arbitrary text" {
+    verify.property(seed: 22, trials: 400) { mut t =>
+        let n = t.uint_span(0, 80)
+        let out = std.bytes.Bytes.with_capacity(n)
+        let alphabet = "upi://pay?=&%@.+ABCabc09-_"
+        for _i in 0..n {
+            out.push_byte(alphabet.byte(t.pick(alphabet.len())))
+        }
+        let s = out.to_str() ?? ""
+        // any outcome is fine as long as it returns; a parsed link must re-parse to itself
+        let r = try { parse(s)? }
+        if r is .Ok(l) { parse(UpiLink.to_uri(l))? == l } else { true }
+    }
+}
+
+// ── QR output ────────────────────────────────────────────────────────────────
+
+test "qr: the CLI example fits a small QR and renders to SVG and terminal text" {
+    let l = link("kash@example", "Kash", rupees(49900))?
+    let m = UpiLink.qr_matrix(l)?
+    // "upi://pay?pa=kash@example&pn=Kash&am=499.00&cu=INR" is 50 bytes: version 3 (29x29)
+    assert m.version == 3 && m.size == 29
+    let svg = UpiLink.to_svg(l)?
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 37 37\"")
+    assert svg.ends_with("</svg>")
+    assert svg.contains("fill=\"#fff\"") && svg.contains("<path fill=\"#000\" d=\"M")
+    let term = UpiLink.to_terminal(l)?
+    assert term.contains("█") && term.contains("\n")
+}
+
+test "qr: a link over 230 bytes is refused, not truncated" {
+    let note = std.bytes.Bytes.with_capacity(80)
+    for _i in 0..80 { note.push_byte('Z') }
+    // 80 'Z' notes plus the rest still fit; use a long name and note to exceed 230 bytes
+    let long_name = std.bytes.Bytes.with_capacity(99)
+    for _i in 0..99 { long_name.push_byte('%') }
+    let l = UpiLink.new("kash@example", (long_name.to_str() ?? "x"), .None, .Some(note.to_str() ?? "x"), .None)?
+    assert (try { UpiLink.qr_matrix(l)? }) is .Err(.TooLongForQr)
+}

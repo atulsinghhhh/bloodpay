@@ -1,0 +1,24 @@
+namespace stage1demo
+
+priv fn t_run(path: str) -> Report needs { std.sys.Fs } fails { DemoError } { run(path, 2026, 60)? }
+
+test "Stage 1 exit demo on a real store file, with a restart and total redelivery: books equal the provider" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("s1demo")?
+        let r = try { t_run("${std.test.TempDir.path(d)}/demo.db")? }
+        std.test.TempDir.close_quiet(move d)
+        match r {
+            .Err(_) => assert false
+            .Ok(x) => {
+                assert x.payments > 40 && x.webhooks > 100
+                assert x.sales == x.provider_sales && x.refunds == x.provider_refunds && x.chargebacks == x.provider_chargebacks
+                assert x.sales > 20000 && x.refunds > 0 && x.chargebacks > 0
+                assert x.receivable == x.sales - x.refunds - x.chargebacks
+                assert x.audit_ok
+                // after the restart the first half was already on disk: those postings came back as replays, not as new money
+                assert x.postings_replayed_after_restart > 0
+                assert x.postings_applied > 0
+            }
+        }
+    }
+}

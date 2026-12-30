@@ -1,0 +1,14 @@
+/// Dev tool for the Phase 3 crash tests: writes seeded commands through ledger_store (and is
+/// killed with `kill -9` by tools/crashtest.sh), then checks the file after restart.
+/// Not part of the product.
+Package {
+    name: "crashwriter"
+    version: "0.1.0"
+    entry: "crashwriter.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
+    deps: [
+        Dep { name: "ledger_store", source: .Path { path: "../../pkg/ledger_store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "ledger", source: .Path { path: "../../pkg/ledger" }, caps: [] }
+        Dep { name: "money", source: .Path { path: "../../pkg/money" }, caps: [] }
+    ]
+}

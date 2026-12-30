@@ -1,0 +1,260 @@
+namespace providers
+
+// The ONE function that changes a payment: `Payment.apply`. Providers send events late, twice and
+// out of order, so applying an event has six honest answers instead of two:
+//
+//   Applied      the payment changed
+//   LateSuccess  a payment marked FAILED was later confirmed by the provider (common with UPI). It is
+//                applied (failed -> authorized/captured, only on provider confirmation), the payment is
+//                flagged `late_success`, and the caller MUST put it in front of a human. Never dropped.
+//   Duplicate    we already know this; nothing changed
+//   Stale        an older fact arrived after a newer one; nothing changed
+//   NeedsEarlier it depends on an event we have not seen yet (a refund before its capture); keep it and
+//                try again after more events arrive
+//   Noted        informational (a failed refund): nothing to change or post
+//   Conflict     the provider contradicts what we know or what the rules allow (money captured but now
+//                "failed", a refund over the captured amount, a cancelled payment confirmed...). NOTHING
+//                is applied and the caller MUST surface it for review. Never silently dropped.
+
+@derive(Copy, Eq, Show)
+pub enum ConflictKind {
+    WrongPayment
+    CurrencyMismatch
+    AmountMismatch
+    /// captured more than was authorized
+    OverAuthorized
+    /// refunds plus disputes would exceed the captured amount
+    OverRefundable
+    /// a payment we cancelled was confirmed
+    CancelledThenSuccess
+    /// money was captured but the provider says failed or cancelled later
+    MoneyCannotFail
+    RefundMismatch
+    DisputeMismatch
+    /// refund or dispute on a payment that never took money
+    NotPaid
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Applied
+    LateSuccess
+    Duplicate
+    Stale
+    NeedsEarlier
+    Noted
+    Conflict { why: ConflictKind }
+}
+
+/// True when the caller has something to act on beyond posting: a human must look at it.
+pub fn Outcome.needs_review(o: Outcome) -> bool {
+    match o {
+        .LateSuccess => true
+        .Conflict { .. } => true
+        _ => false
+    }
+}
+
+/// Move to `to` if the table allows it.
+priv fn go(mut p: Payment, to: PaymentState, at: u64) -> bool {
+    if !PaymentState.can_go(p.state, to) { return false }
+    p.state = to
+    if at > p.updated_at { p.updated_at = at }
+    true
+}
+
+priv fn touch(mut p: Payment, at: u64) {
+    if at > p.updated_at { p.updated_at = at }
+}
+
+priv fn find_refund(p: Payment, id: str) -> Option<u64> {
+    for i in 0..p.refunds.len() { if p.refunds[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn find_dispute(p: Payment, id: str) -> Option<u64> {
+    for i in 0..p.disputes.len() { if p.disputes[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Apply one provider event. See the comment at the top for the meaning of each outcome.
+pub fn Payment.apply(mut p: Payment, ev: Event) -> Outcome {
+    if ev.payment_id != p.id || ev.provider != p.provider { return .Conflict { why: .WrongPayment } }
+    if ev.currency != p.currency { return .Conflict { why: .CurrencyMismatch } }
+    match ev.kind {
+        .PaymentPending => {
+            if p.state == .Created {
+                go(mut p, .Pending, ev.occurred_at)
+                return .Applied
+            }
+            if p.state == .Pending { return .Duplicate }
+            .Stale
+        }
+        .PaymentAuthorized => apply_authorized(mut p, ev)
+        .PaymentCaptured => apply_captured(mut p, ev)
+        .PaymentFailed => {
+            match p.state {
+                .Created => to_failed(mut p, ev)
+                .Pending => to_failed(mut p, ev)
+                .Authorized => to_failed(mut p, ev)
+                .Failed => .Duplicate
+                .Cancelled => .Stale
+                _ => if ev.occurred_at <= p.updated_at { .Stale } else { .Conflict { why: .MoneyCannotFail } }
+            }
+        }
+        .PaymentCancelled => {
+            match p.state {
+                .Created => to_cancelled(mut p, ev)
+                .Pending => to_cancelled(mut p, ev)
+                .Authorized => to_cancelled(mut p, ev)
+                .Cancelled => .Duplicate
+                .Failed => .Stale
+                _ => if ev.occurred_at <= p.updated_at { .Stale } else { .Conflict { why: .MoneyCannotFail } }
+            }
+        }
+        .RefundSucceeded => apply_refund(mut p, ev)
+        .RefundFailed => {
+            if find_refund(p, ev.refund_id) is .Some(_) { return .Conflict { why: .RefundMismatch } }
+            .Noted
+        }
+        .DisputeOpened => apply_dispute_opened(mut p, ev)
+        .DisputeWon => apply_dispute_resolved(mut p, ev, true)
+        .DisputeLost => apply_dispute_resolved(mut p, ev, false)
+    }
+}
+
+priv fn to_failed(mut p: Payment, ev: Event) -> Outcome {
+    go(mut p, .Failed, ev.occurred_at)
+    p.failure = ev.code.clone()
+    .Applied
+}
+
+priv fn to_cancelled(mut p: Payment, ev: Event) -> Outcome {
+    go(mut p, .Cancelled, ev.occurred_at)
+    .Applied
+}
+
+priv fn apply_authorized(mut p: Payment, ev: Event) -> Outcome {
+    let a = ev.amount
+    if a <= 0 || a > p.amount { return .Conflict { why: .AmountMismatch } }
+    match p.state {
+        .Created => take_authorized(mut p, ev)
+        .Pending => take_authorized(mut p, ev)
+        .Authorized => if p.authorized == a { .Duplicate } else { .Conflict { why: .AmountMismatch } }
+        .Failed => {
+            go(mut p, .Authorized, ev.occurred_at)
+            p.authorized = a
+            p.late_success = true
+            p.failure = ""
+            .LateSuccess
+        }
+        .Cancelled => .Conflict { why: .CancelledThenSuccess }
+        _ => {
+            // Money states: the authorization is older than the capture. Its amount is still a fact
+            // we may not have yet, so record it (never drop it); it cannot be less than what was captured.
+            if p.authorized == a { return .Duplicate }
+            if p.authorized != 0 { return .Conflict { why: .AmountMismatch } }
+            if a < p.captured { return .Conflict { why: .OverAuthorized } }
+            p.authorized = a
+            touch(mut p, ev.occurred_at)
+            .Applied
+        }
+    }
+}
+
+priv fn take_authorized(mut p: Payment, ev: Event) -> Outcome {
+    go(mut p, .Authorized, ev.occurred_at)
+    p.authorized = ev.amount
+    .Applied
+}
+
+priv fn apply_captured(mut p: Payment, ev: Event) -> Outcome {
+    let a = ev.amount
+    if a <= 0 || a > p.amount { return .Conflict { why: .AmountMismatch } }
+    match p.state {
+        .Created => take_captured(mut p, ev)
+        .Pending => take_captured(mut p, ev)
+        .Authorized => {
+            if a > p.authorized { return .Conflict { why: .OverAuthorized } }
+            take_captured(mut p, ev)
+        }
+        .Captured => if a == p.captured { .Duplicate } else { .Conflict { why: .AmountMismatch } }
+        .PartiallyRefunded => if a == p.captured { .Duplicate } else { .Conflict { why: .AmountMismatch } }
+        .Refunded => if a == p.captured { .Duplicate } else { .Conflict { why: .AmountMismatch } }
+        .Failed => {
+            go(mut p, .Captured, ev.occurred_at)
+            p.authorized = a
+            p.captured = a
+            p.late_success = true
+            p.failure = ""
+            .LateSuccess
+        }
+        .Cancelled => .Conflict { why: .CancelledThenSuccess }
+    }
+}
+
+priv fn take_captured(mut p: Payment, ev: Event) -> Outcome {
+    go(mut p, .Captured, ev.occurred_at)
+    // `authorized` stays as reported (0 = not reported yet); an authorization that arrives later is recorded then
+    p.captured = ev.amount
+    .Applied
+}
+
+priv fn apply_refund(mut p: Payment, ev: Event) -> Outcome {
+    let a = ev.amount
+    if a <= 0 { return .Conflict { why: .AmountMismatch } }
+    if find_refund(p, ev.refund_id) is .Some(i) {
+        // the same refund reported again, by any event: never counted twice
+        return if p.refunds[i].amount == a { .Duplicate } else { .Conflict { why: .RefundMismatch } }
+    }
+    match p.state {
+        .Created => return .NeedsEarlier
+        .Pending => return .NeedsEarlier
+        .Authorized => return .NeedsEarlier
+        .Failed => return .NeedsEarlier
+        .Cancelled => return .Conflict { why: .NotPaid }
+        _ => ()
+    }
+    if a > Payment.refundable(p) { return .Conflict { why: .OverRefundable } }
+    p.refunds.push(RefundRec { id: ev.refund_id.clone(), reference: "", amount: a, at: ev.occurred_at })
+    if Payment.refunded(p) == p.captured {
+        go(mut p, .Refunded, ev.occurred_at)
+    } else {
+        go(mut p, .PartiallyRefunded, ev.occurred_at)
+    }
+    .Applied
+}
+
+priv fn apply_dispute_opened(mut p: Payment, ev: Event) -> Outcome {
+    let a = ev.amount
+    if a <= 0 { return .Conflict { why: .AmountMismatch } }
+    if find_dispute(p, ev.dispute_id) is .Some(i) {
+        return if p.disputes[i].amount == a { .Duplicate } else { .Conflict { why: .DisputeMismatch } }
+    }
+    match p.state {
+        .Created => return .NeedsEarlier
+        .Pending => return .NeedsEarlier
+        .Authorized => return .NeedsEarlier
+        .Failed => return .NeedsEarlier
+        .Cancelled => return .Conflict { why: .NotPaid }
+        _ => ()
+    }
+    if a > Payment.refundable(p) { return .Conflict { why: .OverRefundable } }
+    p.disputes.push(Dispute { id: ev.dispute_id.clone(), amount: a, state: .Open, opened_at: ev.occurred_at, resolved_at: 0 })
+    touch(mut p, ev.occurred_at)
+    .Applied
+}
+
+priv fn apply_dispute_resolved(mut p: Payment, ev: Event, won: bool) -> Outcome {
+    let found = find_dispute(p, ev.dispute_id)
+    if found is .None { return .NeedsEarlier }
+    let i = found ?? 0
+    if ev.amount != 0 && ev.amount != p.disputes[i].amount { return .Conflict { why: .DisputeMismatch } }
+    let want = if won { DisputeState.Won } else { DisputeState.Lost }
+    if p.disputes[i].state == want { return .Duplicate }
+    if p.disputes[i].state != .Open { return .Conflict { why: .DisputeMismatch } }
+    p.disputes[i].state = want
+    p.disputes[i].resolved_at = ev.occurred_at
+    touch(mut p, ev.occurred_at)
+    .Applied
+}

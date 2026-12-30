@@ -1,0 +1,161 @@
+namespace ledger
+
+// Commands. Each one: (1) looks up the idempotency key, (2) checks time and expires due holds,
+// (3) validates everything, and only then (4) builds one Record and applies it. Validation
+// finishes before anything is applied, so a refused command leaves the ledger untouched.
+
+priv fn plain_text_ok(s: str, min: u64, max: u64) -> bool {
+    let n = s.len()
+    if n < min || n > max { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// Steps 1 and 2. Returns `.Some(receipt)` when this key was already used with the same input.
+priv fn begin(mut l: Ledger, key: str, fp: str, now: u64) -> Option<Receipt> fails { Error } {
+    if !plain_text_ok(key, 1, 128) { fail .InvalidKey }
+    if std.SecureMap.get_view_str(l.keys, key) is .Some(k) {
+        // Same key: same input returns the original answer; different input is an error.
+        if k.fp == fp { return .Some(Receipt { id: k.id, replayed: true }) }
+        fail .IdempotencyConflict
+    }
+    if now < l.now { fail .TimeWentBackwards }
+    // Expired holds must give their money back before anything below looks at a balance.
+    Ledger.expire_due(mut l, now)?
+    .None
+}
+
+priv fn fp_entries(mut out: std.bytes.Bytes, entries: [Entry]) {
+    for e in entries {
+        out.push_str("${e.account}:${e.amount},")
+    }
+}
+
+/// Open an account. `code` is unique, 1-64 printable bytes.
+pub fn Ledger.open_account(
+    mut l: Ledger,
+    key: str,
+    code: str,
+    currency: money.Currency,
+    normal: Side,
+    no_negative: bool,
+    now: u64,
+) -> Receipt fails { Error } {
+    let fp = "open:${code.len()}:${code}:${money.Currency.code(currency)}:${normal}:${no_negative}"
+    if begin(mut l, key, fp, now)? is .Some(r) { return r }
+    if !plain_text_ok(code, 1, 64) { fail .InvalidCode }
+    if std.SecureMap.contains_str(l.codes, code) { fail .AccountExists }
+    let account = Account {
+        id: l.accounts.len() + 1
+        code: code.clone()
+        currency
+        normal
+        no_negative
+        opened_at: now
+    }
+    let id = account.id
+    apply_record(mut l, Record.AccountOpened { key: key.clone(), fp, account })?
+    Receipt { id, replayed: false }
+}
+
+/// Shape and balance rules for a set of entries: 2 to 100 of them, none zero, no account twice,
+/// every account known, no balance overflow, and the sum in each currency is exactly zero.
+priv fn validate_entries(l: Ledger, entries: [Entry]) -> () fails { Error } {
+    let n = entries.len()
+    if n < 2 { fail .TooFewEntries }
+    if n > MAX_ENTRIES { fail .TooManyEntries }
+    let curs: Vec<money.Currency> = []
+    let sums: Vec<i64> = []
+    for i in 0..n {
+        let e = entries[i]
+        if e.amount == 0 { fail .ZeroEntry }
+        // i64::MIN cannot be negated, so it can never be reversed: refuse it up front
+        if e.amount == std.i64.MIN { fail .Overflow }
+        let ai = acct_index(l, e.account)?
+        for j in 0..i {
+            if entries[j].account == e.account { fail .DuplicateAccount }
+        }
+        add_i64(l.raw[ai], e.amount)?
+        let cur = l.accounts[ai].currency
+        let found = false
+        for k in 0..curs.len() {
+            if curs[k] == cur {
+                sums[k] = add_i64(sums[k], e.amount)?
+                found = true
+            }
+        }
+        if !found {
+            curs.push(cur)
+            sums.push(e.amount)
+        }
+    }
+    for s in sums {
+        if s != 0 { fail .Unbalanced }
+    }
+}
+
+/// "No negative balance": for accounts that ask for it, the available balance after the entries
+/// (balance minus money reserved by pending holds) must stay at or above zero. `released` is a
+/// hold that is being posted right now: its own reservation does not count against it.
+priv fn check_funds(l: Ledger, entries: [Entry], released: Option<u64>) -> () fails { Error } {
+    for e in entries {
+        let ai = acct_index(l, e.account)?
+        if !l.accounts[ai].no_negative { continue }
+        let after = normal_of(l.accounts[ai].normal, add_i64(l.raw[ai], e.amount)?)?
+        let held = l.reserved[ai]
+        if released is .Some(hid) {
+            let h = l.holds[hid - 1].clone()
+            let (rd, rc) = hold_reserves(l, h.clone())
+            if h.debit == e.account { held = sub_i64(held, rd)? }
+            if h.credit == e.account { held = sub_i64(held, rc)? }
+        }
+        if sub_i64(after, held)? < 0 { fail .InsufficientFunds }
+    }
+}
+
+/// Post a transaction. `entries` must balance to zero in each currency.
+pub fn Ledger.post(mut l: Ledger, key: str, entries: [Entry], memo: str, now: u64) -> Receipt fails { Error } {
+    let fpb = std.bytes.Bytes.with_capacity(32 + entries.len() * 12)
+    fpb.push_str("post:${memo.len()}:${memo}|")
+    fp_entries(mut fpb, entries)
+    let fp = fpb.to_str() ?? ""
+    if begin(mut l, key, fp, now)? is .Some(r) { return r }
+    if !plain_text_ok(memo, 0, 256) { fail .InvalidMemo }
+    validate_entries(l, entries)?
+    check_funds(l, entries, .None)?
+    let id = l.txs.len() + 1
+    let tx = Transaction { id, entries: entries.to_vec(), memo: memo.clone(), at: now, reverses: .None, hold: .None }
+    apply_record(mut l, Record.TxPosted { key: key.clone(), fp, tx })?
+    Receipt { id, replayed: false }
+}
+
+/// Reverse a transaction by posting a new one with every entry negated, linked to the original.
+/// A transaction can be reversed once; a reversal cannot itself be reversed. The reversal still
+/// has to respect "no negative balance" and fails with InsufficientFunds if it would break it.
+pub fn Ledger.reverse(mut l: Ledger, key: str, tx_id: u64, now: u64) -> Receipt fails { Error } {
+    let fp = "reverse:${tx_id}"
+    if begin(mut l, key, fp, now)? is .Some(r) { return r }
+    let ti = tx_index(l, tx_id)?
+    if l.txs[ti].reverses is .Some(_) { fail .CannotReverseReversal }
+    if l.reversed_by[ti] != 0 { fail .AlreadyReversed }
+    let negated: Vec<Entry> = []
+    for e in l.txs[ti].entries {
+        negated.push(Entry { account: e.account, amount: neg_i64(e.amount)? })
+    }
+    validate_entries(l, negated.view_of())?
+    check_funds(l, negated.view_of(), .None)?
+    let id = l.txs.len() + 1
+    let tx = Transaction {
+        id
+        entries: move negated
+        memo: "reversal of ${tx_id}"
+        at: now
+        reverses: .Some(tx_id)
+        hold: .None
+    }
+    apply_record(mut l, Record.TxPosted { key: key.clone(), fp, tx })?
+    Receipt { id, replayed: false }
+}

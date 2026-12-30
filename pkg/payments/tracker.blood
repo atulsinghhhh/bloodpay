@@ -1,0 +1,76 @@
+namespace payments
+
+/// Our record of payments, driven by provider events (in memory; the events phase will persist it).
+/// Receives events in any order, any number of times: an event that has to wait for an earlier one
+/// (including one for a payment we have not registered yet) is kept and retried whenever something
+/// new is applied.
+pub struct Tracker {
+    priv payments: Vec<providers.Payment>
+    priv waiting: Vec<providers.Event>
+}
+
+pub fn Tracker.new() -> Tracker { Tracker { payments: [], waiting: [] } }
+
+/// Register a payment from a provider response (create_payment, get_payment or find_payment).
+/// Registering the same id again is ignored.
+pub fn Tracker.add(mut t: Tracker, p: providers.Payment) {
+    for q in t.payments { if q.provider == p.provider && q.id == p.id { return } }
+    t.payments.push(p.clone())
+}
+
+pub fn Tracker.get(t: Tracker, provider: str, id: str) -> Option<providers.Payment> {
+    for p in t.payments { if p.provider == provider && p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn Tracker.waiting_count(t: Tracker) -> u64 { t.waiting.len() }
+
+priv fn index_of(t: Tracker, provider: str, id: str) -> Option<u64> {
+    for i in 0..t.payments.len() {
+        if t.payments[i].provider == provider && t.payments[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Handle one event. Returns what it did, followed by what any waiting events did as a result.
+pub fn Tracker.receive(mut t: Tracker, ev: providers.Event) -> Vec<Handled> {
+    let out: Vec<Handled> = []
+    let first = Tracker.one(mut t, ev)
+    let progressed = first.outcome == providers.Outcome.Applied || first.outcome == providers.Outcome.LateSuccess
+    out.push(first)
+    // keep retrying the waiting events while something new gets applied
+    while progressed {
+        progressed = false
+        let still: Vec<providers.Event> = []
+        let batch = std.mem.take(mut t.waiting)
+        for w in batch {
+            let h = Tracker.one(mut t, w)
+            if h.outcome == providers.Outcome.NeedsEarlier {
+                still.push(w.clone())
+            } else {
+                if h.outcome == providers.Outcome.Applied || h.outcome == providers.Outcome.LateSuccess { progressed = true }
+                out.push(h)
+            }
+        }
+        // events that arrived while retrying stay too
+        for w in still { t.waiting.push(w.clone()) }
+    }
+    out
+}
+
+/// One attempt at one event. `NeedsEarlier` events are queued (once).
+priv fn Tracker.one(mut t: Tracker, ev: providers.Event) -> Handled {
+    let at = index_of(t, ev.provider, ev.payment_id)
+    if at is .None {
+        Tracker.park(mut t, ev)
+        return Handled { event_id: ev.id.clone(), outcome: .NeedsEarlier, posting: .None, review: .None }
+    }
+    let h = handle(mut t.payments[at ?? 0], ev)
+    if h.outcome == providers.Outcome.NeedsEarlier { Tracker.park(mut t, ev) }
+    h
+}
+
+priv fn Tracker.park(mut t: Tracker, ev: providers.Event) {
+    for w in t.waiting { if w.id == ev.id { return } }
+    t.waiting.push(ev.clone())
+}

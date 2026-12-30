@@ -1,0 +1,96 @@
+namespace ledger
+
+// Two-phase transfers. `hold` reserves money; then exactly one of `post_hold`, `void_hold`
+// or expiry ends it. Reserving never changes a balance, only what is *available*.
+
+/// Reserve `amount` for a later transfer: when posted it debits `debit` and credits `credit`.
+/// Funds are reserved on whichever account the transfer would reduce; an account with
+/// `no_negative` refuses the hold (InsufficientFunds) if its available balance cannot cover it.
+/// The hold expires at `expires_at` (must be after `now`).
+pub fn Ledger.hold(
+    mut l: Ledger,
+    key: str,
+    debit: u64,
+    credit: u64,
+    amount: i64,
+    expires_at: u64,
+    now: u64,
+) -> Receipt fails { Error } {
+    let fp = "hold:${debit}:${credit}:${amount}:${expires_at}"
+    if begin(mut l, key, fp, now)? is .Some(r) { return r }
+    if amount <= 0 { fail .NonPositiveAmount }
+    if debit == credit { fail .SameAccount }
+    let di = acct_index(l, debit)?
+    let ci = acct_index(l, credit)?
+    if l.accounts[di].currency != l.accounts[ci].currency { fail .CurrencyMismatch }
+    if expires_at <= now { fail .InvalidExpiry }
+    let id = l.holds.len() + 1
+    let h = Hold {
+        id
+        debit
+        credit
+        amount
+        placed_at: now
+        expires_at
+        state: .Pending
+        posted: 0
+        resolved_at: 0
+    }
+    let (rd, rc) = hold_reserves(l, h.clone())
+    if rd > 0 && l.accounts[di].no_negative {
+        let free = sub_i64(normal_of(l.accounts[di].normal, l.raw[di])?, l.reserved[di])?
+        if sub_i64(free, rd)? < 0 { fail .InsufficientFunds }
+    }
+    if rc > 0 && l.accounts[ci].no_negative {
+        let free = sub_i64(normal_of(l.accounts[ci].normal, l.raw[ci])?, l.reserved[ci])?
+        if sub_i64(free, rc)? < 0 { fail .InsufficientFunds }
+    }
+    add_i64(l.reserved[di], rd)?
+    add_i64(l.reserved[ci], rc)?
+    apply_record(mut l, Record.HoldPlaced { key: key.clone(), fp, hold: h })?
+    Receipt { id, replayed: false }
+}
+
+priv fn require_pending(l: Ledger, hi: u64) -> () fails { Error } {
+    let s = l.holds[hi].state
+    if s == .Expired { fail .HoldExpired }
+    if s != .Pending { fail .HoldNotPending }
+}
+
+/// Turn a pending hold into a real transaction for `amount`, which may be less than the held
+/// amount (the rest is released) but never more (AmountExceedsHold). Returns the transaction id.
+pub fn Ledger.post_hold(mut l: Ledger, key: str, hold_id: u64, amount: i64, now: u64) -> Receipt fails { Error } {
+    let fp = "posthold:${hold_id}:${amount}"
+    if begin(mut l, key, fp, now)? is .Some(r) { return r }
+    let hi = hold_index(l, hold_id)?
+    require_pending(l, hi)?
+    if amount <= 0 { fail .NonPositiveAmount }
+    if amount > l.holds[hi].amount { fail .AmountExceedsHold }
+    let entries: Vec<Entry> = [
+        Entry { account: l.holds[hi].debit, amount }
+        Entry { account: l.holds[hi].credit, amount: neg_i64(amount)? }
+    ]
+    validate_entries(l, entries.view_of())?
+    check_funds(l, entries.view_of(), .Some(hold_id))?
+    let id = l.txs.len() + 1
+    let tx = Transaction {
+        id
+        entries: move entries
+        memo: "hold ${hold_id}"
+        at: now
+        reverses: .None
+        hold: .Some(hold_id)
+    }
+    apply_record(mut l, Record.HoldPosted { key: key.clone(), fp, hold_id, amount, tx })?
+    Receipt { id, replayed: false }
+}
+
+/// Cancel a pending hold and release its reservation. Returns the hold id.
+pub fn Ledger.void_hold(mut l: Ledger, key: str, hold_id: u64, now: u64) -> Receipt fails { Error } {
+    let fp = "void:${hold_id}"
+    if begin(mut l, key, fp, now)? is .Some(r) { return r }
+    let hi = hold_index(l, hold_id)?
+    require_pending(l, hi)?
+    apply_record(mut l, Record.HoldVoided { key: key.clone(), fp, hold_id, at: now })?
+    Receipt { id: hold_id, replayed: false }
+}

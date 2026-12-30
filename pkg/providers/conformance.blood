@@ -1,0 +1,319 @@
+namespace providers
+
+// The shared provider test suite. Any provider (the simulator now, Razorpay and Stripe in test mode
+// later) is checked by running `run_all` inside `provide { <its layer> }` with its own `Fixtures`.
+// The cases only use the `Provider` interface, so they say what EVERY provider must do:
+//
+//   - the same idempotency key + same input = the same result, and nothing happens twice;
+//     the same key + different input is refused (DuplicateKeyDifferentInput)
+//   - a payment can be found again by OUR reference (the way out of an unknown timeout)
+//   - capture and refund can never exceed what was authorized / captured
+//   - bad input is refused with "nothing was created" certainty
+//   - webhooks with a bad signature or a garbage body are refused, never guessed
+//
+// Provider-specific things (how to make a decline, what a real webhook body looks like) come in
+// through `Fixtures`; a case whose fixture is empty is skipped and reported as skipped, not passed.
+
+/// How to exercise one provider.
+pub struct Fixtures {
+    /// Unique per run, put in every reference and key, so reruns against a real test-mode account
+    /// never collide with earlier runs.
+    run_id: str
+    currency: money.Currency
+    /// An ordinary amount (minor units, at least 1000 so partial refunds fit) that succeeds.
+    amount: i64
+    method: Method
+    /// An amount that makes this provider decline (test-mode magic), if it has one.
+    decline_amount: Option<i64>
+    /// Amounts that make the call time out without / with processing, if the provider can do that
+    /// (only the simulator can).
+    timeout_unprocessed_amount: Option<i64>
+    timeout_processed_amount: Option<i64>
+    /// True if a refund is final when the call returns (false: it may stay pending for a while).
+    refunds_immediate: bool
+    /// A signature this provider accepts for `sample_webhooks`, and one it must reject.
+    good_signature: str
+    bad_signature: str
+    /// Real or recorded webhook bodies with the event each must parse to.
+    sample_webhooks: Vec<SampleHook>
+}
+
+pub struct SampleHook { body: str, expect: Event }
+
+/// One case that did not pass (or was skipped).
+@derive(Eq, Show)
+pub struct CaseResult { name: str, passed: bool, skipped: bool, why: str }
+
+@derive(Eq, Show)
+priv struct CaseFail { why: str }
+
+priv fn ck(c: bool, why: str) -> () fails { CaseFail } {
+    if !c { fail CaseFail { why: why.clone() } }
+}
+
+priv fn rf(fx: Fixtures, n: str) -> str { "${fx.run_id}-${n}" }
+
+priv fn create_req(fx: Fixtures, n: str, amount: i64, auto: bool) -> CreateRequest {
+    CreateRequest { reference: rf(fx, n), amount, currency: fx.currency, method: fx.method, auto_capture: auto, description: "conformance ${n}" }
+}
+
+/// Call `f` and return its failure as a result instead of raising it.
+priv fn kind_of(e: ProviderError) -> ErrorKind { e.kind }
+
+priv fn expect_refused(r: Result<Payment, ProviderError>, kind: ErrorKind, cert: Certainty, what: str) -> () fails { CaseFail } {
+    match r {
+        .Ok(_) => fail CaseFail { why: "${what}: expected ${kind}, got success" }
+        .Err(e) => {
+            if e.kind != kind { fail CaseFail { why: "${what}: expected ${kind}, got ${e.kind}" } }
+            if e.certainty != cert { fail CaseFail { why: "${what}: expected certainty ${cert}, got ${e.certainty}" } }
+        }
+    }
+}
+
+// ── cases ────────────────────────────────────────────────────────────────────
+
+priv fn case_create_idempotent(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let key = rf(fx, "k-create")
+    let req = create_req(fx, "create", fx.amount, true)
+    let a = Provider.create_payment(key, req)?
+    let b = Provider.create_payment(key, req)?
+    ck(a.id == b.id, "same key and input gave two different payments")?
+    ck(a.provider == Provider.name(), "Payment.provider must be the provider's name")?
+    ck(a.reference == rf(fx, "create") && a.amount == fx.amount && a.currency == fx.currency, "payment does not echo the request")?
+    ck(a.auto_capture, "auto_capture not echoed")?
+    ck(PaymentState.has_money(a.state) || a.state == .Pending || a.state == .Authorized || a.state == .Created, "unexpected state ${a.state} for a payment that should succeed")?
+    // different input, same key
+    let other = create_req(fx, "create", fx.amount + 1, true)
+    expect_refused(try { Provider.create_payment(key, other)? }, .DuplicateKeyDifferentInput, .NothingCreated, "key reuse with different input")?
+    // still exactly one payment for that reference
+    let found = Provider.find_payment(rf(fx, "create"))?
+    ck(found is .Some(_), "find_payment did not find the payment by our reference")?
+    if found is .Some(f) { ck(f.id == a.id, "find_payment returned a different payment")? }
+}
+
+priv fn case_find_and_get(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let p = Provider.create_payment(rf(fx, "k-find"), create_req(fx, "find", fx.amount, true))?
+    let g = Provider.get_payment(p.id)?
+    ck(g.id == p.id && g.reference == p.reference && g.amount == p.amount, "get_payment does not match create_payment")?
+    ck(Provider.find_payment(rf(fx, "no-such-reference"))? is .None, "find_payment invented a payment")?
+    match try { Provider.get_payment("no_such_payment_id")? } {
+        .Ok(_) => fail CaseFail { why: "get_payment of an unknown id succeeded" }
+        .Err(e) => ck(e.kind == .NotFound, "unknown id should be NotFound, got ${e.kind}")?
+    }
+}
+
+priv fn case_authorize_then_capture(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let p = Provider.create_payment(rf(fx, "k-auth"), create_req(fx, "auth", fx.amount, false))?
+    ck(p.state == .Authorized || p.state == .Pending, "authorize-only payment is ${p.state}")?
+    ck(p.state == .Authorized, "authorize-only payment did not reach authorized (state ${p.state}); give the provider time first")?
+    ck(p.authorized == fx.amount && p.captured == 0, "authorized/captured amounts wrong")?
+    let part = fx.amount / 2
+    let c1 = Provider.capture(rf(fx, "k-cap"), p.id, part)?
+    ck(c1.state == .Captured && c1.captured == part, "partial capture: state ${c1.state}, captured ${c1.captured}")?
+    let c2 = Provider.capture(rf(fx, "k-cap"), p.id, part)?
+    ck(c2.captured == part && c2.id == p.id, "capture with the same key captured twice")?
+    expect_refused(try { Provider.capture(rf(fx, "k-cap"), p.id, part + 1)? }, .DuplicateKeyDifferentInput, .NothingCreated, "capture key reuse with different amount")?
+    // a payment that is already captured cannot be captured again with a new key
+    expect_refused(try { Provider.capture(rf(fx, "k-cap2"), p.id, part)? }, .InvalidState, .NothingCreated, "second capture of a captured payment")?
+}
+
+priv fn case_capture_over_authorized(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let p = Provider.create_payment(rf(fx, "k-over"), create_req(fx, "over", fx.amount, false))?
+    expect_refused(try { Provider.capture(rf(fx, "k-over-c"), p.id, fx.amount + 1)? }, .InvalidRequest, .NothingCreated, "capture over the authorized amount")?
+    expect_refused(try { Provider.capture(rf(fx, "k-over-z"), p.id, 0)? }, .InvalidRequest, .NothingCreated, "capture of zero")?
+    // a payment that was never authorized cannot be captured: use an auto-capture one (already captured)
+    let q = Provider.create_payment(rf(fx, "k-over2"), create_req(fx, "over2", fx.amount, true))?
+    expect_refused(try { Provider.capture(rf(fx, "k-over2-c"), q.id, fx.amount)? }, .InvalidState, .NothingCreated, "capture of an auto-captured payment")?
+    // and the authorized one is still capturable for the full amount
+    let ok = Provider.capture(rf(fx, "k-over-ok"), p.id, fx.amount)?
+    ck(ok.captured == fx.amount && ok.state == .Captured, "full capture after refused over-captures failed")?
+}
+
+priv fn case_partial_refunds(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let p = Provider.create_payment(rf(fx, "k-ref"), create_req(fx, "ref", fx.amount, true))?
+    ck(p.state == .Captured, "payment not captured (state ${p.state}); give the provider time first")?
+    let a = fx.amount / 4
+    let b = fx.amount / 4
+    let r1 = Provider.refund(rf(fx, "k-r1"), p.id, RefundRequest { reference: rf(fx, "r1"), amount: a })?
+    ck(r1.amount == a && r1.state != .Failed && r1.payment_id == p.id, "first refund wrong: ${r1}")?
+    let r2 = Provider.refund(rf(fx, "k-r2"), p.id, RefundRequest { reference: rf(fx, "r2"), amount: b })?
+    ck(r2.id != r1.id, "two refunds got the same id")?
+    // the same key again: the same refund, no third refund
+    let r1b = Provider.refund(rf(fx, "k-r1"), p.id, RefundRequest { reference: rf(fx, "r1"), amount: a })?
+    ck(r1b.id == r1.id, "refund with the same key made a second refund")?
+    expect_refund_refused(try { Provider.refund(rf(fx, "k-r1"), p.id, RefundRequest { reference: rf(fx, "r1"), amount: a + 1 })? }, .DuplicateKeyDifferentInput, "refund key reuse with different amount")?
+    if fx.refunds_immediate {
+        let g = Provider.get_payment(p.id)?
+        ck(Payment.refunded(g) == a + b, "refunded total ${Payment.refunded(g)} != ${a + b}")?
+        // after an unknown timeout on a refund, get_payment must show it with OUR reference
+        let found_ref = false
+        for rec in g.refunds { if rec.reference == rf(fx, "r1") && rec.amount == a { found_ref = true } }
+        ck(found_ref, "get_payment does not list the refund under our reference")?
+        ck(g.state == .PartiallyRefunded, "state after partial refunds is ${g.state}")?
+        // the rest, exactly
+        let rest = fx.amount - a - b
+        Provider.refund(rf(fx, "k-r3"), p.id, RefundRequest { reference: rf(fx, "r3"), amount: rest })?
+        let done = Provider.get_payment(p.id)?
+        ck(done.state == .Refunded && Payment.refunded(done) == fx.amount, "full refund did not end refunded (state ${done.state})")?
+    }
+}
+
+priv fn expect_refund_refused(r: Result<Refund, ProviderError>, kind: ErrorKind, what: str) -> () fails { CaseFail } {
+    match r {
+        .Ok(_) => fail CaseFail { why: "${what}: expected ${kind}, got success" }
+        .Err(e) => {
+            if e.kind != kind { fail CaseFail { why: "${what}: expected ${kind}, got ${e.kind}" } }
+            if e.certainty != .NothingCreated { fail CaseFail { why: "${what}: certainty should be NothingCreated, got ${e.certainty}" } }
+        }
+    }
+}
+
+priv fn case_refund_limits(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let p = Provider.create_payment(rf(fx, "k-lim"), create_req(fx, "lim", fx.amount, true))?
+    ck(p.state == .Captured, "payment not captured (state ${p.state})")?
+    expect_refund_refused(try { Provider.refund(rf(fx, "k-lim1"), p.id, RefundRequest { reference: rf(fx, "lim1"), amount: fx.amount + 1 })? }, .InvalidRequest, "refund over the captured amount")?
+    expect_refund_refused(try { Provider.refund(rf(fx, "k-lim2"), p.id, RefundRequest { reference: rf(fx, "lim2"), amount: 0 })? }, .InvalidRequest, "refund of zero")?
+    expect_refund_refused(try { Provider.refund(rf(fx, "k-lim3"), p.id, RefundRequest { reference: rf(fx, "lim3"), amount: -5 })? }, .InvalidRequest, "negative refund")?
+    // a payment that took no money cannot be refunded
+    let q = Provider.create_payment(rf(fx, "k-lim-q"), create_req(fx, "limq", fx.amount, false))?
+    expect_refund_refused(try { Provider.refund(rf(fx, "k-lim4"), q.id, RefundRequest { reference: rf(fx, "lim4"), amount: 1 })? }, .InvalidState, "refund of an uncaptured payment")?
+    // after all refused attempts nothing was refunded
+    let g = Provider.get_payment(p.id)?
+    ck(Payment.refunded(g) == 0 && g.state == .Captured, "a refused refund changed the payment")?
+}
+
+priv fn case_bad_input(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let zero = create_req(fx, "bad0", 0, true)
+    expect_refused(try { Provider.create_payment(rf(fx, "k-bad0"), zero)? }, .InvalidRequest, .NothingCreated, "zero amount")?
+    let neg = create_req(fx, "bad1", -100, true)
+    expect_refused(try { Provider.create_payment(rf(fx, "k-bad1"), neg)? }, .InvalidRequest, .NothingCreated, "negative amount")?
+    let noref = CreateRequest { reference: "", amount: fx.amount, currency: fx.currency, method: fx.method, auto_capture: true, description: "" }
+    expect_refused(try { Provider.create_payment(rf(fx, "k-bad2"), noref)? }, .InvalidRequest, .NothingCreated, "empty reference")?
+    let f0 = Provider.find_payment(rf(fx, "bad0"))?
+    let f1 = Provider.find_payment(rf(fx, "bad1"))?
+    ck(f0 is .None && f1 is .None, "a refused create left a payment behind")?
+}
+
+priv fn case_decline(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let amt = fx.decline_amount ?? 0
+    let r = try { Provider.create_payment(rf(fx, "k-decl"), create_req(fx, "decl", amt, true))? }
+    match r {
+        .Ok(p) => fail CaseFail { why: "a declined payment succeeded (state ${p.state})" }
+        .Err(e) => {
+            ck(e.kind == .Declined || e.kind == .InsufficientFunds, "decline gave ${e.kind}")?
+            ck(e.certainty == .ObjectCreated, "a decline should say ObjectCreated, got ${e.certainty}")?
+        }
+    }
+    let found = Provider.find_payment(rf(fx, "decl"))?
+    match found {
+        .None => fail CaseFail { why: "a declined payment cannot be found by reference" }
+        .Some(p) => ck(p.state == .Failed, "declined payment is ${p.state}, expected failed")?
+    }
+    // the same key answers with the same decline
+    let again = try { Provider.create_payment(rf(fx, "k-decl"), create_req(fx, "decl", amt, true))? }
+    ck(again is .Err(_), "replay of a declined create succeeded")?
+}
+
+priv fn case_timeouts(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let u = fx.timeout_unprocessed_amount ?? 0
+    let pr = fx.timeout_processed_amount ?? 0
+    // the request never arrived
+    match try { Provider.create_payment(rf(fx, "k-to1"), create_req(fx, "to1", u, true))? } {
+        .Ok(_) => fail CaseFail { why: "timeout case succeeded" }
+        .Err(e) => ck(e.kind == .Timeout && e.certainty == .Unknown, "timeout should be Timeout/Unknown, got ${e.kind}/${e.certainty}")?
+    }
+    ck(Provider.find_payment(rf(fx, "to1"))? is .None, "unprocessed timeout: find_payment should say nothing was created")?
+    // so retrying with the same key is safe, and creates it once
+    let again = Provider.create_payment(rf(fx, "k-to1"), create_req(fx, "to1", u, true))?
+    ck(again.reference == rf(fx, "to1"), "retry after an unprocessed timeout did not create the payment")?
+    // the request WAS processed, the response was lost
+    match try { Provider.create_payment(rf(fx, "k-to2"), create_req(fx, "to2", pr, true))? } {
+        .Ok(_) => fail CaseFail { why: "timeout case succeeded" }
+        .Err(e) => ck(e.kind == .Timeout && e.certainty == .Unknown, "timeout should be Timeout/Unknown, got ${e.kind}/${e.certainty}")?
+    }
+    let found = Provider.find_payment(rf(fx, "to2"))?
+    ck(found is .Some(_), "processed timeout: find_payment should find the payment")?
+    // retrying with the same key returns THAT payment, it does not make a second one
+    let retry = Provider.create_payment(rf(fx, "k-to2"), create_req(fx, "to2", pr, true))?
+    if found is .Some(f) { ck(f.id == retry.id, "retry after a processed timeout made a second payment")? }
+}
+
+priv fn case_checkout(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    let req = CheckoutRequest { reference: rf(fx, "co"), amount: fx.amount, currency: fx.currency, description: "conformance checkout", expires_in: 3600 }
+    let a = Provider.create_checkout(rf(fx, "k-co"), req)?
+    ck(a.url.len() > 8 && a.id.len() > 0, "checkout needs an id and a url")?
+    ck(a.reference == req.reference && a.amount == req.amount && a.currency == req.currency, "checkout does not echo the request")?
+    let b = Provider.create_checkout(rf(fx, "k-co"), req)?
+    ck(a.id == b.id, "same key made a second checkout")?
+    let other = CheckoutRequest { reference: rf(fx, "co"), amount: fx.amount + 1, currency: fx.currency, description: "conformance checkout", expires_in: 3600 }
+    match try { Provider.create_checkout(rf(fx, "k-co"), other)? } {
+        .Ok(_) => fail CaseFail { why: "checkout key reuse with different input succeeded" }
+        .Err(e) => ck(e.kind == .DuplicateKeyDifferentInput, "checkout key reuse gave ${e.kind}")?
+    }
+    let zero = CheckoutRequest { reference: rf(fx, "co0"), amount: 0, currency: fx.currency, description: "", expires_in: 3600 }
+    match try { Provider.create_checkout(rf(fx, "k-co0"), zero)? } {
+        .Ok(_) => fail CaseFail { why: "checkout for zero succeeded" }
+        .Err(e) => ck(e.kind == .InvalidRequest, "zero checkout gave ${e.kind}")?
+    }
+}
+
+priv fn case_webhooks(fx: Fixtures) -> () needs { Provider } fails { CaseFail, ProviderError } {
+    // untrusted input is refused, never guessed
+    match try { Provider.parse_webhook(std.bytes.of_str("not a webhook"), fx.good_signature)? } {
+        .Ok(_) => fail CaseFail { why: "a garbage body was accepted" }
+        .Err(e) => ck(e.kind == .BadWebhook, "garbage body gave ${e.kind}")?
+    }
+    match try { Provider.parse_webhook(std.bytes.of_str(""), fx.good_signature)? } {
+        .Ok(_) => fail CaseFail { why: "an empty body was accepted" }
+        .Err(e) => ck(e.kind == .BadWebhook, "empty body gave ${e.kind}")?
+    }
+    for h in fx.sample_webhooks {
+        match try { Provider.parse_webhook(std.bytes.of_str(h.body), fx.bad_signature)? } {
+            .Ok(_) => fail CaseFail { why: "a webhook with a bad signature was accepted" }
+            .Err(e) => ck(e.kind == .BadWebhook, "bad signature gave ${e.kind}")?
+        }
+        let ev = Provider.parse_webhook(std.bytes.of_str(h.body), fx.good_signature)?
+        ck(ev == h.expect, "webhook parsed to ${ev}, expected ${h.expect}")?
+    }
+}
+
+// ── the runner ───────────────────────────────────────────────────────────────
+
+priv fn passed(name: str) -> CaseResult { CaseResult { name: name.clone(), passed: true, skipped: false, why: "" } }
+priv fn failed(name: str, why: str) -> CaseResult { CaseResult { name: name.clone(), passed: false, skipped: false, why: why.clone() } }
+priv fn skipped(name: str, why: str) -> CaseResult { CaseResult { name: name.clone(), passed: false, skipped: true, why: why.clone() } }
+priv fn broken(name: str, e: ProviderError) -> CaseResult {
+    CaseResult { name: name.clone(), passed: false, skipped: false, why: "unexpected provider error ${e.kind}/${e.certainty} ${e.code}: ${e.message}" }
+}
+
+/// Names of every case, in order (a skipped case is still listed).
+pub fn case_names() -> Vec<str> {
+    ["create_idempotent", "find_and_get", "authorize_then_capture", "capture_over_authorized", "partial_refunds",
+     "refund_limits", "bad_input", "decline", "timeouts", "checkout", "webhooks"].to_vec()
+}
+
+/// Run the whole suite against the provider currently provided. A case that cannot run for lack of
+/// a fixture (no decline amount, no timeout amounts) is returned as skipped, never as passed.
+pub fn run_all(fx: Fixtures) -> Vec<CaseResult> needs { Provider } {
+    let out: Vec<CaseResult> = []
+    out.push(try { case_create_idempotent(fx)?; passed("create_idempotent") } catch { CaseFail { why } => failed("create_idempotent", why), e => broken("create_idempotent", e) })
+    out.push(try { case_find_and_get(fx)?; passed("find_and_get") } catch { CaseFail { why } => failed("find_and_get", why), e => broken("find_and_get", e) })
+    out.push(try { case_authorize_then_capture(fx)?; passed("authorize_then_capture") } catch { CaseFail { why } => failed("authorize_then_capture", why), e => broken("authorize_then_capture", e) })
+    out.push(try { case_capture_over_authorized(fx)?; passed("capture_over_authorized") } catch { CaseFail { why } => failed("capture_over_authorized", why), e => broken("capture_over_authorized", e) })
+    out.push(try { case_partial_refunds(fx)?; passed("partial_refunds") } catch { CaseFail { why } => failed("partial_refunds", why), e => broken("partial_refunds", e) })
+    out.push(try { case_refund_limits(fx)?; passed("refund_limits") } catch { CaseFail { why } => failed("refund_limits", why), e => broken("refund_limits", e) })
+    out.push(try { case_bad_input(fx)?; passed("bad_input") } catch { CaseFail { why } => failed("bad_input", why), e => broken("bad_input", e) })
+    if fx.decline_amount is .None {
+        out.push(skipped("decline", "no decline amount in the fixtures"))
+    } else {
+        out.push(try { case_decline(fx)?; passed("decline") } catch { CaseFail { why } => failed("decline", why), e => broken("decline", e) })
+    }
+    if fx.timeout_unprocessed_amount is .None || fx.timeout_processed_amount is .None {
+        out.push(skipped("timeouts", "no timeout amounts in the fixtures"))
+    } else {
+        out.push(try { case_timeouts(fx)?; passed("timeouts") } catch { CaseFail { why } => failed("timeouts", why), e => broken("timeouts", e) })
+    }
+    out.push(try { case_checkout(fx)?; passed("checkout") } catch { CaseFail { why } => failed("checkout", why), e => broken("checkout", e) })
+    out.push(try { case_webhooks(fx)?; passed("webhooks") } catch { CaseFail { why } => failed("webhooks", why), e => broken("webhooks", e) })
+    out
+}

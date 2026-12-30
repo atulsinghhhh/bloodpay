@@ -1,0 +1,45 @@
+namespace payments
+
+// The chart of accounts and the ledger keys.
+//
+//   asset:provider_receivable:<provider>:<CUR>   Debit-normal   money a provider owes us (captured, not yet settled).
+//                                                 NOT cash in the bank: settlement and fees (a later phase) move it.
+//   income:sales:<CUR>                           Credit-normal  what the customer paid for
+//   contra:refunds:<CUR>                         Debit-normal   money refunded to customers (reduces sales)
+//   expense:chargebacks:<CUR>                    Debit-normal   disputes we lost
+//
+//   captured:        Dr provider_receivable   Cr sales
+//   refund:          Dr refunds               Cr provider_receivable
+//   dispute lost:    Dr chargebacks           Cr provider_receivable
+//   everything else (authorized, pending, failed, cancelled, dispute opened/won): nothing posts.
+// Fees, settlements and payouts are NOT modelled yet.
+
+pub fn receivable_code(provider: str, c: money.Currency) -> str { "asset:provider_receivable:${provider}:${money.Currency.code(c)}" }
+pub fn sales_code(c: money.Currency) -> str { "income:sales:${money.Currency.code(c)}" }
+pub fn refunds_code(c: money.Currency) -> str { "contra:refunds:${money.Currency.code(c)}" }
+pub fn chargebacks_code(c: money.Currency) -> str { "expense:chargebacks:${money.Currency.code(c)}" }
+
+/// An account the caller must open before posting.
+@derive(Eq, Show)
+pub struct AccountSpec { code: str, currency: money.Currency, normal: ledger.Side, no_negative: bool }
+
+/// The four accounts for one provider and currency. (Open each once; `AccountExists` on a second
+/// open is harmless.) None of them forbids a negative balance: a refund may arrive before its
+/// capture has been posted, and the ledger must still record the truth.
+pub fn accounts_for(provider: str, c: money.Currency) -> Vec<AccountSpec> {
+    [
+        AccountSpec { code: receivable_code(provider, c), currency: c, normal: ledger.Side.Debit, no_negative: false }
+        AccountSpec { code: sales_code(c), currency: c, normal: ledger.Side.Credit, no_negative: false }
+        AccountSpec { code: refunds_code(c), currency: c, normal: ledger.Side.Debit, no_negative: false }
+        AccountSpec { code: chargebacks_code(c), currency: c, normal: ledger.Side.Debit, no_negative: false }
+    ].to_vec()
+}
+
+// ── idempotency keys ─────────────────────────────────────────────────────────
+// Built from the PROVIDER, the PAYMENT and (for refunds and disputes) the refund or dispute id,
+// never from the event id: two different events about the same capture or refund produce the same
+// key, so the ledger cannot post it twice (SPEC rule 3).
+
+pub fn capture_key(provider: str, payment_id: str) -> str { "pay:${provider}:${payment_id}:capture" }
+pub fn refund_key(provider: str, payment_id: str, refund_id: str) -> str { "pay:${provider}:${payment_id}:refund:${refund_id}" }
+pub fn dispute_lost_key(provider: str, payment_id: str, dispute_id: str) -> str { "pay:${provider}:${payment_id}:dispute:${dispute_id}:lost" }

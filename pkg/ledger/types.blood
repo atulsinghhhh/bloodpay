@@ -1,0 +1,142 @@
+namespace ledger
+
+// Plain data. The ledger never edits a value after it is stored; the only way state
+// changes is by appending a `Record` (see core.blood).
+
+/// Which side of the books an account's balance is normally on. Asset and expense accounts
+/// are Debit-normal; customer funds, liabilities and revenue are Credit-normal.
+@derive(Copy, Eq, Show)
+pub enum Side { Debit, Credit }
+
+/// Why a command was refused. A refused command changes nothing, except that holds whose
+/// expiry time has already passed are expired first (see `expire_due`).
+@derive(Copy, Eq, Show)
+pub enum Error {
+    AccountExists
+    UnknownAccount
+    UnknownTransaction
+    UnknownHold
+    CurrencyMismatch
+    Unbalanced
+    TooFewEntries
+    TooManyEntries
+    ZeroEntry
+    DuplicateAccount
+    SameAccount
+    NonPositiveAmount
+    InvalidExpiry
+    InvalidKey
+    InvalidCode
+    InvalidMemo
+    InsufficientFunds
+    IdempotencyConflict
+    AlreadyReversed
+    CannotReverseReversal
+    HoldNotPending
+    HoldExpired
+    AmountExceedsHold
+    TimeWentBackwards
+    Overflow
+    CorruptJournal
+    /// A saved record is malformed (bad length, tag, string, leftover bytes).
+    CorruptRecord
+    /// A saved record was written by a format version this code does not know.
+    UnsupportedVersion
+}
+
+/// Most entries one transaction may have.
+pub const MAX_ENTRIES: u64 = 100
+
+@derive(Eq, Show)
+pub struct Account {
+    id: u64
+    /// Caller-chosen unique name such as "customer:42".
+    code: str
+    currency: money.Currency
+    normal: Side
+    /// When true, no posting or hold may take the available balance below zero.
+    no_negative: bool
+    opened_at: u64
+}
+
+/// One leg of a transaction. Debit is positive, credit is negative, in minor units of the
+/// account's currency. A transaction's entries sum to zero in each currency.
+@derive(Copy, Eq, Show)
+pub struct Entry { account: u64, amount: i64 }
+
+@derive(Eq, Show)
+pub struct Transaction {
+    id: u64
+    entries: Vec<Entry>
+    memo: str
+    at: u64
+    /// Set when this transaction reverses another.
+    reverses: Option<u64>
+    /// Set when this transaction is the posting of a hold.
+    hold: Option<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum HoldState { Pending, Posted, Voided, Expired }
+
+/// A two-phase transfer. `amount` is reserved from the account(s) it would reduce; it is
+/// then posted (fully or partly), voided, or expires. Final states never change.
+@derive(Eq, Show)
+pub struct Hold {
+    id: u64
+    /// Account that is debited when the hold is posted.
+    debit: u64
+    /// Account that is credited when the hold is posted.
+    credit: u64
+    amount: i64
+    placed_at: u64
+    expires_at: u64
+    state: HoldState
+    /// Amount actually posted (0 unless state is Posted).
+    posted: i64
+    /// When the hold left Pending (0 while Pending).
+    resolved_at: u64
+}
+
+/// One account's view of one transaction, with the running raw balance after it.
+@derive(Copy, Eq, Show)
+pub struct AcctEntry { tx: u64, at: u64, amount: i64, cum: i64 }
+
+/// What a command returns. `replayed` is true when the idempotency key was already used with
+/// identical input: nothing changed and `id` is the original result.
+@derive(Copy, Eq, Show)
+pub struct Receipt { id: u64, replayed: bool }
+
+/// The journal. Every state change is exactly one of these, in order; replaying them from an
+/// empty ledger reproduces the state. Records from commands carry the idempotency `key` and
+/// the canonical input `fp`; expiries are made by the ledger itself and carry neither.
+@derive(Eq, Show)
+pub enum Record {
+    AccountOpened { key: str, fp: str, account: Account }
+    TxPosted { key: str, fp: str, tx: Transaction }
+    HoldPlaced { key: str, fp: str, hold: Hold }
+    HoldPosted { key: str, fp: str, hold_id: u64, amount: i64, tx: Transaction }
+    HoldVoided { key: str, fp: str, hold_id: u64, at: u64 }
+    HoldExpired { hold_id: u64, at: u64 }
+}
+
+/// A rule the audit found broken.
+@derive(Copy, Eq, Show)
+pub enum Violation {
+    IdsNotSequential
+    TxShape { tx: u64 }
+    TxUnbalanced { tx: u64 }
+    GlobalImbalance
+    BalanceMismatch { account: u64 }
+    ReserveMismatch { account: u64 }
+    NegativeBalance { account: u64 }
+    HoldInvalid { hold: u64 }
+    ReversalInvalid { tx: u64 }
+    IdempotencyBroken
+    TimeOrder
+    JournalMismatch
+    /// `audit` was asked of a streaming ledger, which does not hold the journal; use
+    /// `audit_state` plus `JournalAudit` fed from the store.
+    JournalNotKept
+    AuditOverflow
+}

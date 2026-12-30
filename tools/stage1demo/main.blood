@@ -1,0 +1,31 @@
+namespace stage1demo
+
+priv fn say(s: str) -> () needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write output") }
+}
+
+/// Usage: blood run stage1demo.main -- /path/to/ledger.db [seed] [payments]
+pub fn main() {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 1 {
+            std.sys.Stdio.eprintln("usage: stage1demo <ledger-file> [seed] [payments]")
+            return
+        }
+        let seed = if a.len() > 1 { std.text.parse_u64(a[1].clone()) ?? 2026 } else { 2026 }
+        let n = if a.len() > 2 { std.text.parse_u64(a[2].clone()) ?? 60 } else { 60 }
+        let r = try { run(a[0].clone(), seed, n)? }
+        match r {
+            .Ok(x) => {
+                say("simulated payments: ${x.payments}, webhooks delivered (duplicated, shuffled): ${x.webhooks}\n")
+                say("postings applied: ${x.postings_applied}; replayed (already saved) after the restart: ${x.postings_replayed_after_restart}; reviews raised: ${x.reviews}\n")
+                say("books vs provider: sales ${x.sales} vs ${x.provider_sales}; refunds ${x.refunds} vs ${x.provider_refunds}; chargebacks ${x.chargebacks} vs ${x.provider_chargebacks}\n")
+                say("provider still owes us: ${x.receivable} (= sales - refunds - chargebacks)\n")
+                say("journal rows on disk: ${x.journal_rows}; audit (state + journal read back from disk): ${x.audit_ok}\n")
+                let ok = x.sales == x.provider_sales && x.refunds == x.provider_refunds && x.chargebacks == x.provider_chargebacks && x.audit_ok
+                say(if ok { "RESULT: books match the provider exactly\n" } else { "RESULT: MISMATCH\n" })
+            }
+            .Err(e) => std.sys.Stdio.eprintln("demo failed")
+        }
+    }
+}

@@ -1,0 +1,287 @@
+namespace ledger
+
+// The ledger state and the ONE function that changes it: `apply_record`.
+//
+// Commands (commands.blood, holds.blood) validate their input, build a Record, and call
+// apply_record. Replaying a journal calls the very same function. So "replay equals live
+// state" holds by construction, and the audit checks it rather than hoping.
+
+/// What an idempotency key points at: the canonical input it was first used with, and the id
+/// (account, transaction or hold) that command produced.
+@derive(Eq, Show)
+priv struct KeyRecord { fp: str, id: u64 }
+
+pub struct Ledger {
+    priv accounts: Vec<Account>
+    /// Raw balance per account: sum of its entries, debit positive.
+    priv raw: Vec<i64>
+    /// Funds reserved by pending holds, in the account's normal-side units (always >= 0).
+    priv reserved: Vec<i64>
+    priv acct_entries: Vec<Vec<AcctEntry>>
+    priv txs: Vec<Transaction>
+    /// For each transaction, the id of the transaction that reversed it, or 0.
+    priv reversed_by: Vec<u64>
+    priv holds: Vec<Hold>
+    /// Ids of holds still Pending.
+    priv pending: Vec<u64>
+    /// Earliest `expires_at` among pending holds; u64::MAX when there are none.
+    priv next_expiry: u64
+    /// Records applied but possibly not yet saved. A ledger built with `Ledger.new` keeps every
+    /// record here forever (tests, audits); one built with `Ledger.new_streaming` keeps only the
+    /// records since the last `mark_saved`, because the store holds the history on disk.
+    priv journal: Vec<Record>
+    /// How many records have been dropped from the front of `journal` (always 0 unless streaming).
+    priv dropped: u64
+    /// How many records are known saved: `journal` entries before this are saved, the rest pending.
+    priv saved: u64
+    priv keep_journal: bool
+    priv codes: std.SecureMap<str, u64>
+    priv keys: std.SecureMap<str, KeyRecord>
+    /// Time of the most recent record. Time never goes backwards.
+    priv now: u64
+}
+
+/// A new empty ledger. `hash_key` seeds the hash tables that hold caller-supplied strings
+/// (idempotency keys, account codes) so hostile keys cannot force collisions; the server will
+/// pass random bytes. It does not affect any result.
+pub fn Ledger.new(hash_key: [u8; 16]) -> Ledger {
+    Ledger.make(hash_key, true)
+}
+
+/// Like `new`, but the in-memory journal holds only records not yet saved (see `mark_saved`).
+/// Used by `ledger_store`, which keeps the full history on disk.
+pub fn Ledger.new_streaming(hash_key: [u8; 16]) -> Ledger {
+    Ledger.make(hash_key, false)
+}
+
+priv fn Ledger.make(hash_key: [u8; 16], keep_journal: bool) -> Ledger {
+    let k = std.crypto.SipKey.from_bytes(hash_key)
+    Ledger {
+        accounts: []
+        raw: []
+        reserved: []
+        acct_entries: []
+        txs: []
+        reversed_by: []
+        holds: []
+        pending: []
+        next_expiry: std.u64.MAX
+        journal: []
+        dropped: 0
+        saved: 0
+        keep_journal
+        codes: std.SecureMap.with_key(k)
+        keys: std.SecureMap.with_key(k)
+        now: 0
+    }
+}
+
+// ── checked helpers ──────────────────────────────────────────────────────────
+
+priv fn add_i64(a: i64, b: i64) -> i64 fails { Error } {
+    try { std.i64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn sub_i64(a: i64, b: i64) -> i64 fails { Error } {
+    try { std.i64.checked_sub(a, b)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+priv fn neg_i64(a: i64) -> i64 fails { Error } {
+    try { std.i64.checked_neg(a)? } catch { std.Overflow { .. } => fail .Overflow }
+}
+
+/// Balance on the account's normal side: positive when the account holds what it normally holds.
+priv fn normal_of(side: Side, raw: i64) -> i64 fails { Error } {
+    if side == .Debit { raw } else { neg_i64(raw)? }
+}
+
+priv fn acct_index(l: Ledger, id: u64) -> u64 fails { Error } {
+    if id == 0 || id > l.accounts.len() { fail .UnknownAccount }
+    id - 1
+}
+
+priv fn hold_index(l: Ledger, id: u64) -> u64 fails { Error } {
+    if id == 0 || id > l.holds.len() { fail .UnknownHold }
+    id - 1
+}
+
+priv fn tx_index(l: Ledger, id: u64) -> u64 fails { Error } {
+    if id == 0 || id > l.txs.len() { fail .UnknownTransaction }
+    id - 1
+}
+
+/// How much of a hold's amount is reserved on its debit account (`.0`) and its credit account
+/// (`.1`). A leg reserves only when posting would REDUCE that account's normal-side balance:
+/// debiting a credit-normal account (customer funds out) or crediting a debit-normal account
+/// (cash out).
+priv fn hold_reserves(l: Ledger, h: Hold) -> (i64, i64) {
+    let d = if l.accounts[h.debit - 1].normal == .Credit { h.amount } else { 0 }
+    let c = if l.accounts[h.credit - 1].normal == .Debit { h.amount } else { 0 }
+    (d, c)
+}
+
+pub fn Record.at(r: Record) -> u64 {
+    match r {
+        .AccountOpened { account, .. } => account.opened_at
+        .TxPosted { tx, .. } => tx.at
+        .HoldPlaced { hold, .. } => hold.placed_at
+        .HoldPosted { tx, .. } => tx.at
+        .HoldVoided { at, .. } => at
+        .HoldExpired { at, .. } => at
+    }
+}
+
+// ── applying records ─────────────────────────────────────────────────────────
+
+priv fn remember_key(mut l: Ledger, key: str, fp: str, id: u64) -> () fails { Error } {
+    if std.SecureMap.contains_str(l.keys, key) { fail .CorruptJournal }
+    l.keys.insert(key.clone(), KeyRecord { fp: fp.clone(), id })
+}
+
+priv fn apply_tx(mut l: Ledger, tx: Transaction) -> () fails { Error } {
+    if tx.id != l.txs.len() + 1 { fail .CorruptJournal }
+    for e in tx.entries {
+        let i = acct_index(l, e.account)?
+        let after = add_i64(l.raw[i], e.amount)?
+        l.raw[i] = after
+        l.acct_entries[i].push(AcctEntry { tx: tx.id, at: tx.at, amount: e.amount, cum: after })
+    }
+    l.reversed_by.push(0)
+    if tx.reverses is .Some(orig) {
+        let oi = tx_index(l, orig)?
+        l.reversed_by[oi] = tx.id
+    }
+    l.txs.push(tx.clone())
+}
+
+priv fn recompute_next_expiry(mut l: Ledger) {
+    let m = std.u64.MAX
+    for id in l.pending {
+        let e = l.holds[id - 1].expires_at
+        if e < m { m = e }
+    }
+    l.next_expiry = m
+}
+
+/// Move a pending hold to a final state, release its reservation and forget it as pending.
+priv fn resolve_hold(mut l: Ledger, id: u64, state: HoldState, posted: i64, at: u64) -> () fails { Error } {
+    let hi = hold_index(l, id)?
+    if l.holds[hi].state != .Pending { fail .CorruptJournal }
+    let (rd, rc) = hold_reserves(l, l.holds[hi].clone())
+    let di = l.holds[hi].debit - 1
+    let ci = l.holds[hi].credit - 1
+    l.reserved[di] = sub_i64(l.reserved[di], rd)?
+    l.reserved[ci] = sub_i64(l.reserved[ci], rc)?
+    l.holds[hi].state = state
+    l.holds[hi].posted = posted
+    l.holds[hi].resolved_at = at
+    let kept: Vec<u64> = []
+    for p in l.pending { if p != id { kept.push(p) } }
+    l.pending = move kept
+    recompute_next_expiry(mut l)
+}
+
+/// The only mutation point. Appends `rec` to the journal after applying it.
+priv fn apply_record(mut l: Ledger, rec: Record) -> () fails { Error } {
+    if Record.at(rec) < l.now { fail .CorruptJournal }
+    match rec {
+        .AccountOpened { key, fp, account } => {
+            if account.id != l.accounts.len() + 1 { fail .CorruptJournal }
+            if std.SecureMap.contains_str(l.codes, account.code) { fail .CorruptJournal }
+            l.codes.insert(account.code.clone(), account.id)
+            l.accounts.push(account.clone())
+            l.raw.push(0)
+            l.reserved.push(0)
+            let none: Vec<AcctEntry> = []
+            l.acct_entries.push(move none)
+            remember_key(mut l, key, fp, account.id)?
+        }
+        .TxPosted { key, fp, tx } => {
+            apply_tx(mut l, tx)?
+            remember_key(mut l, key, fp, tx.id)?
+        }
+        .HoldPlaced { key, fp, hold } => {
+            if hold.id != l.holds.len() + 1 || hold.state != .Pending { fail .CorruptJournal }
+            acct_index(l, hold.debit)?
+            acct_index(l, hold.credit)?
+            let (rd, rc) = hold_reserves(l, hold.clone())
+            let di = hold.debit - 1
+            let ci = hold.credit - 1
+            l.reserved[di] = add_i64(l.reserved[di], rd)?
+            l.reserved[ci] = add_i64(l.reserved[ci], rc)?
+            l.holds.push(hold.clone())
+            l.pending.push(hold.id)
+            if hold.expires_at < l.next_expiry { l.next_expiry = hold.expires_at }
+            remember_key(mut l, key, fp, hold.id)?
+        }
+        .HoldPosted { key, fp, hold_id, amount, tx } => {
+            resolve_hold(mut l, hold_id, .Posted, amount, tx.at)?
+            apply_tx(mut l, tx)?
+            remember_key(mut l, key, fp, tx.id)?
+        }
+        .HoldVoided { key, fp, hold_id, at } => {
+            resolve_hold(mut l, hold_id, .Voided, 0, at)?
+            remember_key(mut l, key, fp, hold_id)?
+        }
+        .HoldExpired { hold_id, at } => {
+            resolve_hold(mut l, hold_id, .Expired, 0, at)?
+        }
+    }
+    l.now = Record.at(rec)
+    l.journal.push(rec.clone())
+}
+
+/// Expire every pending hold whose `expires_at` is at or before `now`, oldest first, and so
+/// release the money they reserved. Every command that can look at a balance calls this first,
+/// so an expired hold can never block or be counted by a later command. Returns how many expired.
+pub fn Ledger.expire_due(mut l: Ledger, now: u64) -> u64 fails { Error } {
+    if now < l.now { fail .TimeWentBackwards }
+    let n: u64 = 0
+    while l.next_expiry <= now {
+        // oldest first; ties by lowest hold id, so the result never depends on list order
+        let best: u64 = 0
+        let best_exp = std.u64.MAX
+        for id in l.pending {
+            let e = l.holds[id - 1].expires_at
+            if e <= now && (best == 0 || e < best_exp || (e == best_exp && id < best)) {
+                best = id
+                best_exp = e
+            }
+        }
+        if best == 0 { break }
+        apply_record(mut l, Record.HoldExpired { hold_id: best, at: now })?
+        n += 1
+    }
+    n
+}
+
+// ── saving ───────────────────────────────────────────────────────────────────
+
+/// The records applied since the last `mark_saved` (or since the ledger was made), oldest first.
+/// A storage layer saves exactly these, in one transaction, after every command, including a
+/// refused one when it still expired holds on the way.
+pub fn Ledger.pending(l: Ledger) -> Vec<Record> {
+    let out: Vec<Record> = []
+    let from = l.saved - l.dropped
+    for i in from..l.journal.len() { out.push(l.journal[i].clone()) }
+    out
+}
+
+/// Tell the ledger everything applied so far is safely saved. A streaming ledger then drops
+/// those records from memory.
+pub fn Ledger.mark_saved(mut l: Ledger) {
+    let total = l.dropped + l.journal.len()
+    l.saved = total
+    if !l.keep_journal {
+        let none: Vec<Record> = []
+        l.journal = move none
+        l.dropped = total
+    }
+}
+
+/// Apply a record read back from storage during recovery. It is already saved, so it is not
+/// pending. Fails with CorruptJournal if the record does not fit the state so far.
+pub fn Ledger.restore(mut l: Ledger, rec: Record) -> () fails { Error } {
+    apply_record(mut l, rec)?
+    Ledger.mark_saved(mut l)
+}

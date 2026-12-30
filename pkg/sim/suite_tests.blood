@@ -1,0 +1,72 @@
+namespace sim
+
+// The shared provider suite (providers.run_all), run against the simulator. Razorpay and Stripe
+// will run the very same suite with their own Fixtures.
+
+priv fn sample_hooks() -> Vec<providers.SampleHook> {
+    let a = providers.Event {
+        id: "evt_9", provider: "sim-a", kind: .PaymentCaptured, payment_id: "pay_9"
+        refund_id: "", dispute_id: "", amount: 1500, currency: money.Currency.INR, occurred_at: 42, code: ""
+    }
+    let b = providers.Event {
+        id: "evt_10", provider: "sim-a", kind: .RefundSucceeded, payment_id: "pay_9"
+        refund_id: "rf_3", dispute_id: "", amount: 500, currency: money.Currency.INR, occurred_at: 43, code: ""
+    }
+    [providers.SampleHook { body: encode_event(a), expect: a.clone() }, providers.SampleHook { body: encode_event(b), expect: b.clone() }].to_vec()
+}
+
+pub fn sim_fixtures(run_id: str) -> providers.Fixtures {
+    providers.Fixtures {
+        run_id: run_id.clone()
+        currency: money.Currency.INR
+        amount: 1000
+        method: providers.Method.Upi
+        decline_amount: .Some(MAGIC_DECLINE)
+        timeout_unprocessed_amount: .Some(MAGIC_TIMEOUT_NOT_PROCESSED)
+        timeout_processed_amount: .Some(MAGIC_TIMEOUT_PROCESSED)
+        refunds_immediate: true
+        good_signature: SIGNATURE.clone()
+        bad_signature: "forged"
+        sample_webhooks: sample_hooks()
+    }
+}
+
+/// Empty when every case passed; otherwise one line per case that did not.
+priv fn problems(rs: Vec<providers.CaseResult>) -> str {
+    let o = std.bytes.Bytes.with_capacity(64)
+    for r in rs {
+        if !r.passed { o.push_str("${r.name}: skipped=${r.skipped} ${r.why}\n") }
+    }
+    o.to_str() ?? "?"
+}
+
+test "the shared provider suite passes against the simulator, every case, none skipped" {
+    provide { Worlds.Memory(7) } {
+        provide { Sim("sim-a") } {
+            let results = providers.run_all(sim_fixtures("run1"))
+            assert results.len() == providers.case_names().len()
+            assert problems(results) == ""
+            assert bad_events("sim-a")? == 0
+        }
+    }
+}
+
+test "the shared suite also passes on a second simulated provider in the same program" {
+    provide { Worlds.Memory(8) } {
+        provide { Sim("sim-a") } {
+            assert problems(providers.run_all(sim_fixtures("a1"))) == ""
+        }
+        provide { Sim("sim-b") } {
+            assert problems(providers.run_all(sim_fixtures("b1"))) == ""
+        }
+        // the first one is untouched by the second, and still answers
+        provide { Sim("sim-a") } {
+            assert providers.Provider.find_payment("a1-create")? is .Some(_)
+            assert providers.Provider.find_payment("b1-create")? is .None
+        }
+        provide { Sim("sim-b") } {
+            assert providers.Provider.find_payment("b1-create")? is .Some(_)
+            assert providers.Provider.find_payment("a1-create")? is .None
+        }
+    }
+}

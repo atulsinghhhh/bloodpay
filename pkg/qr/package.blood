@@ -1,0 +1,6 @@
+/// Vendored from github.com/adonm/blood-qr (Apache-2.0), commit 4df6dc4. Unmodified source; see CREDIT.md.
+Package {
+    name: "qr"
+    version: "0.1.0"
+    caps: []
+}

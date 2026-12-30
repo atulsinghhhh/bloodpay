@@ -1,0 +1,124 @@
+namespace ledger
+
+// Read-only views. Nothing here changes the ledger.
+
+pub fn Ledger.account_count(l: Ledger) -> u64 { l.accounts.len() }
+pub fn Ledger.tx_count(l: Ledger) -> u64 { l.txs.len() }
+pub fn Ledger.hold_count(l: Ledger) -> u64 { l.holds.len() }
+/// Total records ever applied (including ones a streaming ledger no longer holds in memory).
+pub fn Ledger.journal_len(l: Ledger) -> u64 { l.dropped + l.journal.len() }
+/// Time of the most recent change; commands must use a time at or after this.
+pub fn Ledger.last_time(l: Ledger) -> u64 { l.now }
+
+/// The records held in memory, oldest first: the whole journal for a ledger from `Ledger.new`,
+/// only the unsaved ones for a streaming ledger (history then lives in the store).
+pub fn Ledger.journal(l: Ledger) -> [Record] from { l } { l.journal.view_of() }
+
+pub fn Ledger.get_account(l: Ledger, id: u64) -> Account fails { Error } {
+    l.accounts[acct_index(l, id)?].clone()
+}
+
+pub fn Ledger.account_by_code(l: Ledger, code: str) -> Account fails { Error } {
+    if std.SecureMap.get_cloned_str(l.codes, code) is .Some(id) { return l.accounts[id - 1].clone() }
+    fail .UnknownAccount
+}
+
+pub fn Ledger.get_transaction(l: Ledger, id: u64) -> Transaction fails { Error } {
+    l.txs[tx_index(l, id)?].clone()
+}
+
+pub fn Ledger.get_hold(l: Ledger, id: u64) -> Hold fails { Error } {
+    l.holds[hold_index(l, id)?].clone()
+}
+
+/// The id of the transaction that reversed `id`, if any.
+pub fn Ledger.reversed_by(l: Ledger, id: u64) -> Option<u64> fails { Error } {
+    let r = l.reversed_by[tx_index(l, id)?]
+    if r == 0 { .None } else { .Some(r) }
+}
+
+/// Raw balance: sum of the account's entries, debit positive.
+pub fn Ledger.raw_balance(l: Ledger, id: u64) -> i64 fails { Error } {
+    l.raw[acct_index(l, id)?]
+}
+
+/// Balance on the account's normal side (positive when the account holds what it normally holds).
+pub fn Ledger.balance(l: Ledger, id: u64) -> money.Money fails { Error } {
+    let ai = acct_index(l, id)?
+    money.Money.new(normal_of(l.accounts[ai].normal, l.raw[ai])?, l.accounts[ai].currency)
+}
+
+/// Balance minus money reserved by holds still pending at `now`. A hold whose expiry time has
+/// passed no longer reserves anything, even if no command has run yet to record its expiry.
+pub fn Ledger.available(l: Ledger, id: u64, now: u64) -> money.Money fails { Error } {
+    let ai = acct_index(l, id)?
+    let held = l.reserved[ai]
+    for hid in l.pending {
+        let h = l.holds[hid - 1].clone()
+        if h.expires_at <= now {
+            let (rd, rc) = hold_reserves(l, h.clone())
+            if h.debit == id { held = sub_i64(held, rd)? }
+            if h.credit == id { held = sub_i64(held, rc)? }
+        }
+    }
+    let bal = normal_of(l.accounts[ai].normal, l.raw[ai])?
+    money.Money.new(sub_i64(bal, held)?, l.accounts[ai].currency)
+}
+
+/// Normal-side balance as it stood at time `t`: every entry posted at or before `t`.
+pub fn Ledger.balance_at(l: Ledger, id: u64, t: u64) -> money.Money fails { Error } {
+    let ai = acct_index(l, id)?
+    let es = l.acct_entries[ai].view_of()
+    // first index whose time is after t; entries are in time order
+    let lo: u64 = 0
+    let hi = es.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if es[mid].at <= t { lo = mid + 1 } else { hi = mid }
+    }
+    let raw = if lo == 0 { 0 } else { es[lo - 1].cum }
+    money.Money.new(normal_of(l.accounts[ai].normal, raw)?, l.accounts[ai].currency)
+}
+
+/// An account's entries in order, starting after transaction id `after` (0 = from the start),
+/// at most `limit` of them. Pass the last returned `tx` as `after` for the next page.
+pub fn Ledger.entries_for(l: Ledger, id: u64, after: u64, limit: u64) -> Vec<AcctEntry> fails { Error } {
+    let ai = acct_index(l, id)?
+    let es = l.acct_entries[ai].view_of()
+    let lo: u64 = 0
+    let hi = es.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if es[mid].tx <= after { lo = mid + 1 } else { hi = mid }
+    }
+    let out: Vec<AcctEntry> = []
+    let i = lo
+    while i < es.len() && out.len() < limit {
+        out.push(es[i])
+        i += 1
+    }
+    out
+}
+
+/// Rebuild a ledger from a journal by applying every record in order. Fails with CorruptJournal
+/// if a record does not fit (wrong id order, duplicate key, time going backwards, ...).
+pub fn Ledger.replay(hash_key: [u8; 16], records: [Record]) -> Ledger fails { Error } {
+    let l = Ledger.new(hash_key)
+    for r in records { apply_record(mut l, r)? }
+    l
+}
+
+/// A canonical text of the entire state, for comparing a live ledger with a replayed one.
+pub fn Ledger.digest(l: Ledger) -> str {
+    let o = std.bytes.Bytes.with_capacity(256)
+    o.push_str("now=${l.now} next_expiry=${l.next_expiry}\n")
+    for a in l.accounts { o.push_str("A ${a}\n") }
+    o.push_str("raw=${l.raw}\nreserved=${l.reserved}\n")
+    for t in l.txs { o.push_str("T ${t}\n") }
+    o.push_str("reversed_by=${l.reversed_by}\n")
+    for h in l.holds { o.push_str("H ${h}\n") }
+    o.push_str("pending=${l.pending}\n")
+    for es in l.acct_entries { o.push_str("E ${es}\n") }
+    o.push_str("keys=${std.SecureMap.len(l.keys)} codes=${std.SecureMap.len(l.codes)}\n")
+    o.to_str() ?? ""
+}

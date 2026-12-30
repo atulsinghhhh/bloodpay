@@ -1,0 +1,315 @@
+namespace sim
+
+// Simulator behaviour beyond the shared suite: scenarios, the clock, webhook delivery, determinism.
+
+priv fn creq(reference: str, amount: i64, auto: bool) -> providers.CreateRequest {
+    providers.CreateRequest { reference: reference.clone(), amount, currency: money.Currency.INR, method: providers.Method.Upi, auto_capture: auto, description: "" }
+}
+
+priv fn kinds(hooks: Vec<Webhook>) -> str fails { providers.ProviderError } {
+    let o = std.bytes.Bytes.with_capacity(64)
+    for h in hooks {
+        let e = parse_webhook(std.bytes.of_str(h.body), h.signature)?
+        o.push_str("${providers.EventKind.name(e.kind)} ")
+    }
+    o.to_str() ?? "?"
+}
+
+test "scenario: success with auto-capture emits authorized then captured" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        assert p.state == .Captured && p.captured == 1000 && p.authorized == 1000
+        assert kinds(poll("s")?)? == "payment.authorized payment.captured "
+        // polling again returns nothing: delivered webhooks are forgotten
+        assert poll("s")?.len() == 0
+        assert bad_events("s")? == 0
+    } }
+}
+
+test "scenario: authorize only, then a partial capture releases the rest" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, false))?
+        assert p.state == .Authorized && p.authorized == 1000 && p.captured == 0
+        let c = providers.Provider.capture("k2", p.id, 700)?
+        assert c.state == .Captured && c.captured == 700 && c.authorized == 1000
+        assert kinds(poll("s")?)? == "payment.authorized payment.captured "
+    } }
+}
+
+test "scenario: decline and insufficient funds are errors that leave a failed payment to find" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        script("s", .Decline)?
+        let r = try { providers.Provider.create_payment("k1", creq("o1", 1000, true))? }
+        match r {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Declined && e.certainty == .ObjectCreated && e.code == "card_declined"
+        }
+        script("s", .InsufficientFunds)?
+        let r2 = try { providers.Provider.create_payment("k2", creq("o2", 1000, true))? }
+        match r2 {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .InsufficientFunds && e.certainty == .ObjectCreated
+        }
+        let f = providers.Provider.find_payment("o1")?
+        match f {
+            .Some(p) => assert p.state == .Failed && p.failure == "card_declined"
+            .None => assert false
+        }
+        assert kinds(poll("s")?)? == "payment.failed payment.failed "
+        assert bad_events("s")? == 0
+    } }
+}
+
+test "scenario: timeout where nothing was created, then retried with the same key" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        script("s", .TimeoutNotProcessed)?
+        let r = try { providers.Provider.create_payment("k1", creq("o1", 1000, true))? }
+        match r {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Timeout && e.certainty == .Unknown
+        }
+        assert providers.Provider.find_payment("o1")? is .None
+        assert poll("s")?.len() == 0
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        assert p.state == .Captured
+        let again = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        assert again.id == p.id
+    } }
+}
+
+test "scenario: timeout where the payment WAS processed: the lookup shows it, the retry returns it, no second payment" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        script("s", .TimeoutProcessed)?
+        let r = try { providers.Provider.create_payment("k1", creq("o1", 1000, true))? }
+        match r {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Timeout && e.certainty == .Unknown
+        }
+        let found = providers.Provider.find_payment("o1")?
+        let fp = match found { .Some(p) => p, .None => providers.Payment.new("none", "s", "o1", money.Currency.INR, 1, .Upi, true, 0) }
+        assert fp.state == .Captured
+        let retry = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        assert retry.id == fp.id
+        // a NEW key for the same order would be a second payment: the lookup is how you avoid that
+        let dup = providers.Provider.create_payment("k-other", creq("o1", 1000, true))?
+        assert dup.id != fp.id
+    } }
+}
+
+test "scenario: delayed success is pending until the clock reaches it" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        script("s", .DelayedSuccess { after: 5 * SECOND })?
+        let t0 = now("s")?
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        assert p.state == .Pending
+        advance("s", 4 * SECOND)?
+        assert providers.Provider.get_payment(p.id)?.state == .Pending
+        assert now("s")? == t0 + 4 * SECOND
+        advance("s", 1 * SECOND)?
+        let q = providers.Provider.get_payment(p.id)?
+        assert q.state == .Captured && q.captured == 1000
+        assert kinds(poll("s")?)? == "payment.pending payment.authorized payment.captured "
+        // the clock only moves when told to
+        assert now("s")? == t0 + 5 * SECOND
+    } }
+}
+
+test "scenario: UPI late success: failed first, then confirmed, flagged for review" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        script("s", .LateSuccess { fail_after: 2 * SECOND, success_after: 10 * SECOND })?
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        assert p.state == .Pending
+        advance("s", 3 * SECOND)?
+        let f = providers.Provider.get_payment(p.id)?
+        assert f.state == .Failed && !f.late_success
+        advance("s", 10 * SECOND)?
+        let c = providers.Provider.get_payment(p.id)?
+        assert c.state == .Captured && c.late_success && c.captured == 1000
+        assert kinds(poll("s")?)? == "payment.pending payment.failed payment.captured "
+        assert bad_events("s")? == 0
+    } }
+}
+
+test "scenario: partial refunds, a delayed refund, a failing refund, and the reservation of pending refunds" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        let r1 = providers.Provider.refund("r1", p.id, providers.RefundRequest { reference: "x1", amount: 300 })?
+        assert r1.state == .Succeeded
+        script_refund("s", .Delayed { after: 2 * SECOND })?
+        let r2 = providers.Provider.refund("r2", p.id, providers.RefundRequest { reference: "x2", amount: 400 })?
+        assert r2.state == .Pending
+        // 300 refunded + 400 pending: only 300 left to promise
+        let over = try { providers.Provider.refund("r3", p.id, providers.RefundRequest { reference: "x3", amount: 301 })? }
+        match over {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .InvalidRequest && e.certainty == .NothingCreated
+        }
+        script_refund("s", .Fails { after: 3 * SECOND })?
+        let r4 = providers.Provider.refund("r4", p.id, providers.RefundRequest { reference: "x4", amount: 300 })?
+        assert r4.state == .Pending
+        advance("s", 2 * SECOND)?
+        assert get_refund("s", r2.id)?.state == .Succeeded
+        assert providers.Payment.refunded(providers.Provider.get_payment(p.id)?) == 700
+        advance("s", 1 * SECOND)?
+        assert get_refund("s", r4.id)?.state == .Failed
+        // the failed refund released its reservation: 300 can be promised again
+        let r5 = providers.Provider.refund("r5", p.id, providers.RefundRequest { reference: "x5", amount: 300 })?
+        assert r5.state == .Succeeded
+        let done = providers.Provider.get_payment(p.id)?
+        assert done.state == .Refunded && providers.Payment.refunded(done) == 1000
+        assert bad_events("s")? == 0
+    } }
+}
+
+test "scenario: a dispute, lost, together with refunds never exceeds the captured amount" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        providers.Provider.refund("r1", p.id, providers.RefundRequest { reference: "x1", amount: 300 })?
+        let d = open_dispute("s", p.id, 500)?
+        // 300 refunded + 500 in dispute: 200 left
+        let too_much = try { providers.Provider.refund("r2", p.id, providers.RefundRequest { reference: "x2", amount: 201 })? }
+        assert too_much is .Err(_)
+        let too_much_dispute = try { open_dispute("s", p.id, 201)? }
+        assert too_much_dispute is .Err(_)
+        resolve_dispute("s", d, false)?
+        let q = providers.Provider.get_payment(p.id)?
+        assert providers.Payment.lost(q) == 500 && providers.Payment.refunded(q) == 300 && providers.Payment.refundable(q) == 200
+        assert (try { resolve_dispute("s", d, true)? }) is .Err(_)
+        providers.Provider.refund("r3", p.id, providers.RefundRequest { reference: "x3", amount: 200 })?
+        assert providers.Payment.refundable(providers.Provider.get_payment(p.id)?) == 0
+        assert (try { providers.Provider.refund("r4", p.id, providers.RefundRequest { reference: "x4", amount: 1 })? }) is .Err(_)
+        assert kinds(poll("s")?)? == "payment.authorized payment.captured refund.succeeded dispute.opened dispute.lost refund.succeeded "
+        assert bad_events("s")? == 0
+    } }
+}
+
+test "scenario: a won dispute frees the money; cancelling an uncaptured payment; captured money cannot be cancelled" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        let d = open_dispute("s", p.id, 1000)?
+        resolve_dispute("s", d, true)?
+        assert providers.Payment.refundable(providers.Provider.get_payment(p.id)?) == 1000
+        assert (try { cancel_payment("s", p.id)? }) is .Err(_)
+        let a = providers.Provider.create_payment("k2", creq("o2", 1000, false))?
+        cancel_payment("s", a.id)?
+        assert providers.Provider.get_payment(a.id)?.state == .Cancelled
+        assert (try { providers.Provider.capture("k3", a.id, 1000)? }) is .Err(_)
+    } }
+}
+
+test "webhooks: delivery modes (in order, reversed, duplicated, shuffled) and a delivery delay" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        set_delivery("s", .Reversed)?
+        assert kinds(poll("s")?)? == "payment.captured payment.authorized "
+        providers.Provider.create_payment("k2", creq("o2", 1000, true))?
+        set_delivery("s", .DuplicateAll)?
+        assert kinds(poll("s")?)? == "payment.authorized payment.authorized payment.captured payment.captured "
+        set_delivery("s", .InOrder)?
+        set_webhook_delay("s", 5 * SECOND)?
+        providers.Provider.create_payment("k3", creq("o3", 1000, true))?
+        assert poll("s")?.len() == 0
+        advance("s", 5 * SECOND)?
+        assert poll("s")?.len() == 2
+    } }
+}
+
+test "webhooks: untrusted bodies are refused, never guessed" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        let good = poll("s")?[1].body.clone()
+        assert providers.Provider.parse_webhook(std.bytes.of_str(good), SIGNATURE)?.kind == .PaymentCaptured
+        let bads = [
+            good.replace("kind=payment.captured", "kind=payment.exploded")
+            good.replace("amount=1000", "amount=ten")
+            good.replace("cur=INR", "cur=XXX")
+            good.replace("at=", "when=")
+            good.replace(";code=", ";extra=1;code=")
+            good.replace("id=", "id=;")
+            ""
+            "id=evt_1"
+        ]
+        for b in bads {
+            let r = try { providers.Provider.parse_webhook(std.bytes.of_str(b), SIGNATURE)? }
+            match r {
+                .Ok(_) => assert false
+                .Err(e) => assert e.kind == .BadWebhook
+            }
+        }
+        let forged = try { providers.Provider.parse_webhook(std.bytes.of_str(good), "forged")? }
+        assert forged is .Err(_)
+    } }
+}
+
+/// Run a mixed session on world `name` and return its transcript and the webhook bodies it produced.
+priv fn session(name: str) -> (str, str) needs { Worlds } fails { providers.ProviderError } {
+    set_mix(name, Mix { decline: 15, insufficient: 5, timeout: 10, delayed: 20 })?
+    let bodies = std.bytes.Bytes.with_capacity(64)
+    for i in 0..40 {
+        provide { Sim(name) } {
+            let r = try { providers.Provider.create_payment("k${i}", creq("o${i}", 1000 + (i % 7).to_i64(), i % 3 != 0))? }
+            if r is .Ok(p) {
+                if p.state == .Authorized {
+                    let _c = providers.Provider.capture("c${i}", p.id, p.authorized)?
+                }
+                if PaymentStateHasMoney(p.state) {
+                    let _r = providers.Provider.refund("f${i}", p.id, providers.RefundRequest { reference: "x${i}", amount: 100 })?
+                }
+            }
+        }
+        advance(name, 2 * SECOND)?
+        set_delivery(name, .Shuffled)?
+        for h in poll(name)? { bodies.push_str("${h.body}\n") }
+    }
+    (transcript(name)?, bodies.to_str() ?? "?")
+}
+
+priv fn PaymentStateHasMoney(s: providers.PaymentState) -> bool { providers.PaymentState.has_money(s) }
+
+test "determinism: the same seed and calls give the same transcript and webhooks, a different seed differs" {
+    let a = provide { Worlds.Memory(99) } { session("w")? }
+    let b = provide { Worlds.Memory(99) } { session("w")? }
+    assert a.0 == b.0
+    assert a.1 == b.1
+    assert a.0.len() > 1000
+    let c = provide { Worlds.Memory(100) } { session("w")? }
+    assert c.0 != a.0 || c.1 != a.1
+    // a different world NAME under the same seed also differs (names are mixed into the seed)
+    let d = provide { Worlds.Memory(99) } { session("other")? }
+    assert d.1 != a.1
+}
+
+test "random mix: every scenario shows up, and the simulator never produces a state the machine forbids" {
+    provide { Worlds.Memory(5) } {
+        set_mix("m", Mix { decline: 20, insufficient: 10, timeout: 20, delayed: 20 })?
+        let declined: u64 = 0
+        let timeouts: u64 = 0
+        let ok: u64 = 0
+        let pending: u64 = 0
+        provide { Sim("m") } {
+            for i in 0..400 {
+                let r = try { providers.Provider.create_payment("k${i}", creq("o${i}", 1000, true))? }
+                match r {
+                    .Ok(p) => { if p.state == .Pending { pending += 1 } else { ok += 1 } }
+                    .Err(e) => {
+                        if e.kind == .Declined || e.kind == .InsufficientFunds { declined += 1 }
+                        if e.kind == .Timeout { timeouts += 1 }
+                    }
+                }
+            }
+        }
+        assert declined > 50 && timeouts > 40 && ok > 80 && pending > 40
+        advance("m", 60 * SECOND)?
+        assert bad_events("m")? == 0
+    }
+}
+
+test "the clock starts at a fixed time and only advance() moves it" {
+    provide { Worlds.Memory(1) } {
+        let t = now("c")?
+        provide { Sim("c") } { providers.Provider.create_payment("k1", creq("o1", 1000, true))? }
+        assert now("c")? == t
+        advance("c", 7)?
+        assert now("c")? == t + 7
+    }
+}

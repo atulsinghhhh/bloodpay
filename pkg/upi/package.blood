@@ -1,0 +1,11 @@
+/// UPI payment links (upi://pay) and their QR codes. Pure: no network, no files.
+Package {
+    name: "upi"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "money", source: .Path { path: "../money" }, caps: [] }
+        Dep { name: "qr", source: .Path { path: "../qr" }, caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

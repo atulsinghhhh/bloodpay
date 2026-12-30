@@ -1,0 +1,122 @@
+namespace money
+
+// Text in and out. Formatting is for people (symbols, grouping); `to_plain` and
+// `parse_amount` are the exact machine form ("499.50") used by UPI links and APIs.
+
+/// Digit grouping. International groups by 3 (1,234,567); Indian groups the last 3,
+/// then by 2 (12,34,567).
+@derive(Copy, Eq, Show)
+pub enum Grouping { International, Indian }
+
+priv fn push_digits(mut out: std.bytes.Bytes, whole: u64, grouping: Grouping) {
+    let s = "$whole"
+    let n = s.len()
+    for i in 0..n {
+        let remaining = n - i
+        let comma = match grouping {
+            .International => remaining % 3 == 0
+            .Indian => remaining >= 3 && (remaining - 3) % 2 == 0
+        }
+        if i > 0 && comma { out.push_byte(',') }
+        out.push_byte(s.byte(i))
+    }
+}
+
+priv fn push_fraction(mut out: std.bytes.Bytes, frac: u64, exp: u64) {
+    if exp == 0 { return }
+    out.push_byte('.')
+    let s = "$frac"
+    let pad = exp - s.len()
+    for _i in 0..pad { out.push_byte('0') }
+    out.push_str(s)
+}
+
+/// Human format. With `symbol` true: "₹12,34,567.89" (or "AED 10.00" when the currency has no
+/// symbol); with `symbol` false: "12,34,567.89 INR". Negative amounts start with "-".
+pub fn Money.format(m: Money, grouping: Grouping, symbol: bool) -> str {
+    let mag = std.i64.unsigned_abs(m.minor)
+    let per = Currency.minor_per_major(m.currency)
+    let exp = Currency.exponent(m.currency).to_u64()
+    let out = std.bytes.Bytes.with_capacity(40)
+    if m.minor < 0 { out.push_byte('-') }
+    let sym = Currency.symbol(m.currency)
+    if symbol {
+        if sym.len() > 0 {
+            out.push_str(sym)
+        } else {
+            out.push_str(Currency.code(m.currency))
+            out.push_byte(' ')
+        }
+    }
+    push_digits(mut out, mag / per, grouping)
+    push_fraction(mut out, mag % per, exp)
+    if !symbol {
+        out.push_byte(' ')
+        out.push_str(Currency.code(m.currency))
+    }
+    out.to_str() ?? ""
+}
+
+/// Indian format for the currency's natural reading: INR uses lakh/crore grouping, others use
+/// international grouping, always with a symbol or code prefix.
+pub fn Money.display(m: Money) -> str {
+    let g = if m.currency == .INR { Grouping.Indian } else { Grouping.International }
+    Money.format(m, g, true)
+}
+
+/// Exact machine form with no grouping or symbol: "499.50", "-0.05", "1000" for JPY.
+pub fn Money.to_plain(m: Money) -> str {
+    let mag = std.i64.unsigned_abs(m.minor)
+    let per = Currency.minor_per_major(m.currency)
+    let exp = Currency.exponent(m.currency).to_u64()
+    let out = std.bytes.Bytes.with_capacity(24)
+    if m.minor < 0 { out.push_byte('-') }
+    out.push_str("${mag / per}")
+    push_fraction(mut out, mag % per, exp)
+    out.to_str() ?? ""
+}
+
+/// Parse a plain positive amount such as "499", "499.5" or "499.50" into exact minor units.
+/// Strict: digits with at most one '.', no sign, no spaces, no grouping, no exponent, and no
+/// more fraction digits than the currency has. Nothing is ever rounded.
+pub fn parse_amount(s: str, currency: Currency) -> Money fails { Error } {
+    let n = s.len()
+    if n == 0 || n > 24 { fail .InvalidAmount }
+    let exp = Currency.exponent(currency).to_u64()
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_digits: u64 = 0
+    let seen_dot = false
+    let whole_digits: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == '.' {
+            if seen_dot || whole_digits == 0 { fail .InvalidAmount }
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if seen_dot {
+                frac_digits += 1
+                if frac_digits > exp { fail .InvalidAmount }
+                frac = frac * 10 + d
+            } else {
+                whole_digits += 1
+                whole = try { std.u64.checked_add(std.u64.checked_mul(whole, 10)?, d)? } catch {
+                    std.Overflow { .. } => fail .Overflow
+                }
+            }
+        } else {
+            fail .InvalidAmount
+        }
+    }
+    if seen_dot && frac_digits == 0 { fail .InvalidAmount }
+    // Scale the fraction up to the full exponent: "499.5" in INR is 50 paise.
+    let scaled = frac
+    for _i in frac_digits..exp { scaled = scaled * 10 }
+    let per = Currency.minor_per_major(currency)
+    let total = try {
+        std.u64.checked_add(std.u64.checked_mul(whole, per)?, scaled)?
+    } catch { std.Overflow { .. } => fail .Overflow }
+    if total > std.i64.MAX.to_u64() { fail .Overflow }
+    Money { minor: total.to_i64(), currency }
+}

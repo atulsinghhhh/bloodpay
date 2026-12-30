@@ -1,0 +1,13 @@
+/// Durable storage for the ledger: saves each command's records in one storage transaction and
+/// rebuilds the ledger on start-up. The ledger package itself never sees storage.
+Package {
+    name: "ledger_store"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
+        Dep { name: "money", source: .Path { path: "../money" }, caps: [] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

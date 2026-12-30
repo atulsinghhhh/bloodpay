@@ -1,0 +1,403 @@
+namespace sim
+
+// The engine of the simulated provider: one `World` is one fake provider account. Pure code: all
+// time comes from the world's own clock (`advance`), all randomness from its seed, so the same
+// seed and the same calls give the same transcript. Every change to a payment is made by
+// `providers.Payment.apply` on an event the world itself emits, so the simulator cannot produce a
+// state the state machine forbids.
+
+/// What happens to the NEXT payment created.
+@derive(Copy, Eq, Show)
+pub enum Scenario {
+    Success
+    Decline
+    InsufficientFunds
+    /// The request never arrived: nothing was created. The caller gets a Timeout (outcome unknown).
+    TimeoutNotProcessed
+    /// The payment WAS processed but the response was lost: the caller gets a Timeout.
+    TimeoutProcessed
+    /// Pending now; authorized (and captured, if auto-capture) `after` nanoseconds later.
+    DelayedSuccess { after: u64 }
+    /// UPI style: pending, then failed after `fail_after`, then confirmed after `success_after`.
+    LateSuccess { fail_after: u64, success_after: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefundScenario {
+    Immediate
+    Delayed { after: u64 }
+    /// Accepted as pending, then fails `after` nanoseconds later.
+    Fails { after: u64 }
+}
+
+/// How queued webhooks are handed over when polled.
+@derive(Copy, Eq, Show)
+pub enum Delivery {
+    InOrder
+    Reversed
+    Shuffled
+    DuplicateAll
+    DuplicateShuffled
+}
+
+/// Random mix for payments with no scripted scenario, in whole percent (sum at most 100).
+@derive(Copy, Eq, Show)
+pub struct Mix { decline: u64, insufficient: u64, timeout: u64, delayed: u64 }
+
+/// Magic amounts (minor units) that pick a scenario with no setup, so tests and the shared provider
+/// suite can ask for them by amount alone.
+pub const MAGIC_DECLINE: i64 = 666
+pub const MAGIC_INSUFFICIENT: i64 = 667
+pub const MAGIC_TIMEOUT_NOT_PROCESSED: i64 = 668
+pub const MAGIC_TIMEOUT_PROCESSED: i64 = 669
+pub const MAGIC_DELAYED: i64 = 670
+
+/// What a webhook delivery looks like on the wire. The signature is a placeholder (`SIGNATURE`):
+/// real HMAC verification belongs to Phase 5/6; the shape is final.
+pub const SIGNATURE: str = "sim-v1"
+
+pub const SECOND: u64 = 1000000000
+
+@derive(Eq, Show)
+priv struct KeyRec {
+    key: str
+    fp: str
+    /// 1 payment, 2 refund, 3 checkout, 4 capture
+    kind: u64
+    id: str
+    /// a decline is replayed as the same decline: 0 none, 1 declined, 2 insufficient funds
+    err: u64
+}
+
+@derive(Eq, Show)
+priv enum Action {
+    Authorize { pid: str }
+    Fail { pid: str }
+    Confirm { pid: str }
+    RefundOk { pid: str, rid: str }
+    RefundFail { pid: str, rid: str }
+}
+
+@derive(Eq, Show)
+priv struct Sched { at: u64, seq: u64, action: Action }
+
+@derive(Eq, Show)
+priv struct Queued { ev: providers.Event, ready_at: u64 }
+
+@derive(Eq, Show)
+pub struct Webhook { body: str, signature: str }
+
+pub struct World {
+    priv name: str
+    priv seed: u64
+    priv ctr: u64
+    priv now: u64
+    priv next_n: u64
+    priv payments: Vec<providers.Payment>
+    priv refunds: Vec<providers.Refund>
+    priv checkouts: Vec<providers.Checkout>
+    priv keys: Vec<KeyRec>
+    priv script: Vec<Scenario>
+    /// keys whose request already timed out once (a magic-amount timeout fires only once per key)
+    priv timed_out: Vec<str>
+    priv refund_script: Vec<RefundScenario>
+    priv mix: Mix
+    priv delivery: Delivery
+    priv webhook_delay: u64
+    priv timeline: Vec<Sched>
+    priv outbox: Vec<Queued>
+    /// Events the world emitted that the state machine did not simply apply. Always 0 unless the
+    /// simulator itself is wrong; tests assert it.
+    priv bad: u64
+    priv log: Vec<str>
+}
+
+pub fn World.new(name: str, seed: u64) -> World {
+    World {
+        name: name.clone(), seed, ctr: 0, now: 1000000, next_n: 0
+        payments: [], refunds: [], checkouts: [], keys: []
+        script: [], timed_out: [], refund_script: []
+        mix: Mix { decline: 0, insufficient: 0, timeout: 0, delayed: 0 }
+        delivery: .InOrder, webhook_delay: 0
+        timeline: [], outbox: [], bad: 0, log: []
+    }
+}
+
+pub fn World.now(w: World) -> u64 { w.now }
+pub fn World.bad_events(w: World) -> u64 { w.bad }
+/// Everything the world did, one line per call, for determinism checks.
+pub fn World.transcript(w: World) -> str {
+    let o = std.bytes.Bytes.with_capacity(256)
+    for l in w.log {
+        o.push_str(l)
+        o.push_str("\n")
+    }
+    o.to_str() ?? ""
+}
+
+pub fn World.rand(mut w: World) -> u64 {
+    w.ctr += 1
+    std.rand.splitmix_word(w.seed, w.ctr)
+}
+
+pub fn World.next_id(mut w: World, prefix: str) -> str {
+    w.next_n += 1
+    "${prefix}_${w.next_n}"
+}
+
+priv fn err(kind: providers.ErrorKind, c: providers.Certainty, code: str, msg: str) -> providers.ProviderError {
+    providers.ProviderError.new(kind, c, code, msg)
+}
+
+priv fn pay_index(w: World, id: str) -> Option<u64> {
+    for i in 0..w.payments.len() { if w.payments[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn key_index(w: World, key: str) -> Option<u64> {
+    for i in 0..w.keys.len() { if w.keys[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn valid_text(s: str, min: u64, max: u64) -> bool {
+    let n = s.len()
+    if n < min || n > max { return false }
+    for i in 0..n {
+        let b = s.byte(i)
+        // printable, and none of the characters the webhook wire format uses as separators
+        if b < 32 || b == 127 || b == 59 || b == 61 { return false }
+    }
+    true
+}
+
+// ── events ───────────────────────────────────────────────────────────────────
+
+/// Create an event, apply it to the world's own copy of the payment, queue it for webhook delivery.
+pub fn World.emit(mut w: World, pid: str, kind: providers.EventKind, amount: i64, refund_id: str, dispute_id: str, code: str) {
+    let i = pay_index(w, pid) ?? 0
+    let id = World.next_id(mut w, "evt")
+    let ev = providers.Event {
+        id: id.clone(), provider: w.name.clone(), kind, payment_id: pid.clone()
+        refund_id: refund_id.clone(), dispute_id: dispute_id.clone()
+        amount, currency: w.payments[i].currency, occurred_at: w.now, code: code.clone()
+    }
+    let o = providers.Payment.apply(mut w.payments[i], ev)
+    if o != providers.Outcome.Applied && o != providers.Outcome.LateSuccess && o != providers.Outcome.Noted { w.bad += 1 }
+    // a succeeded refund carries OUR reference, so an unknown refund outcome can be looked up in the payment
+    if kind == .RefundSucceeded {
+        for r in w.refunds {
+            if r.id == refund_id {
+                for j in 0..w.payments[i].refunds.len() {
+                    if w.payments[i].refunds[j].id == refund_id { w.payments[i].refunds[j].reference = r.reference.clone() }
+                }
+            }
+        }
+    }
+    w.outbox.push(Queued { ev, ready_at: w.now + w.webhook_delay })
+}
+
+pub fn World.schedule(mut w: World, after: u64, action: Action) {
+    w.next_n += 1
+    w.timeline.push(Sched { at: w.now + after, seq: w.next_n, action: action.clone() })
+}
+
+/// Run every scheduled action that is due, in time order (ties by creation order).
+priv fn World.run_due(mut w: World) {
+    while true {
+        let best: Option<u64> = .None
+        for i in 0..w.timeline.len() {
+            if w.timeline[i].at <= w.now {
+                match best {
+                    .None => { best = .Some(i) }
+                    .Some(b) => {
+                        let a = w.timeline[i].at
+                        let c = w.timeline[b].at
+                        if a < c || (a == c && w.timeline[i].seq < w.timeline[b].seq) { best = .Some(i) }
+                    }
+                }
+            }
+        }
+        let .Some(bi) = best else { return }
+        let s = w.timeline[bi].clone()
+        let rest: Vec<Sched> = []
+        for j in 0..w.timeline.len() { if j != bi { rest.push(w.timeline[j].clone()) } }
+        w.timeline = move rest
+        World.perform(mut w, s.action)
+    }
+}
+
+priv fn World.perform(mut w: World, a: Action) {
+    match a {
+        .Authorize { pid } => {
+            let i = pay_index(w, pid) ?? 0
+            let amt = w.payments[i].amount
+            World.emit(mut w, pid, .PaymentAuthorized, amt, "", "", "")
+            if w.payments[i].auto_capture { World.emit(mut w, pid, .PaymentCaptured, amt, "", "", "") }
+        }
+        .Fail { pid } => World.emit(mut w, pid, .PaymentFailed, 0, "", "", "upi_timeout")
+        .Confirm { pid } => {
+            let i = pay_index(w, pid) ?? 0
+            let amt = w.payments[i].amount
+            if w.payments[i].auto_capture {
+                World.emit(mut w, pid, .PaymentCaptured, amt, "", "", "")
+            } else {
+                World.emit(mut w, pid, .PaymentAuthorized, amt, "", "", "")
+            }
+        }
+        .RefundOk { pid, rid } => {
+            let amt = World.settle_refund(mut w, rid, true)
+            World.emit(mut w, pid, .RefundSucceeded, amt, rid, "", "")
+        }
+        .RefundFail { pid, rid } => {
+            let amt = World.settle_refund(mut w, rid, false)
+            World.emit(mut w, pid, .RefundFailed, amt, rid, "", "refund_failed")
+        }
+    }
+}
+
+/// Mark a pending refund finished and return its amount.
+priv fn World.settle_refund(mut w: World, rid: str, ok: bool) -> i64 {
+    for i in 0..w.refunds.len() {
+        if w.refunds[i].id == rid {
+            w.refunds[i].state = if ok { providers.RefundState.Succeeded } else { providers.RefundState.Failed }
+            return w.refunds[i].amount
+        }
+    }
+    0
+}
+
+/// Money promised to refunds still pending, per payment: it is reserved so two refunds cannot
+/// together exceed what is left.
+pub fn World.pending_refund_total(w: World, pid: str) -> i64 {
+    let n: i64 = 0
+    for r in w.refunds { if r.payment_id == pid && r.state == .Pending { n += r.amount } }
+    n
+}
+
+// ── time and webhooks ────────────────────────────────────────────────────────
+
+/// Move the clock forward and run whatever became due.
+pub fn World.advance(mut w: World, ns: u64) {
+    w.now += ns
+    World.run_due(mut w)
+    w.log.push("advance ${ns} now=${w.now}")
+}
+
+pub fn World.script(mut w: World, s: Scenario) {
+    w.script.push(s)
+    w.log.push("script ${s}")
+}
+
+pub fn World.script_refund(mut w: World, s: RefundScenario) {
+    w.refund_script.push(s)
+    w.log.push("script_refund ${s}")
+}
+
+pub fn World.set_mix(mut w: World, m: Mix) {
+    w.mix = m
+    w.log.push("mix ${m}")
+}
+
+pub fn World.set_delivery(mut w: World, d: Delivery) {
+    w.delivery = d
+    w.log.push("delivery ${d}")
+}
+
+pub fn World.set_webhook_delay(mut w: World, ns: u64) {
+    w.webhook_delay = ns
+    w.log.push("webhook_delay ${ns}")
+}
+
+/// Wire form of an event (also what `parse_webhook` reads).
+pub fn encode_event(e: providers.Event) -> str {
+    "id=${e.id};kind=${providers.EventKind.name(e.kind)};provider=${e.provider};payment=${e.payment_id};refund=${e.refund_id};dispute=${e.dispute_id};amount=${e.amount};cur=${money.Currency.code(e.currency)};at=${e.occurred_at};code=${e.code}"
+}
+
+/// Hand over the webhooks that are due, in the order the delivery mode says, and forget them.
+/// Calling it again returns only what has become due since.
+pub fn World.poll(mut w: World) -> Vec<Webhook> {
+    let due: Vec<providers.Event> = []
+    let keep: Vec<Queued> = []
+    for q in w.outbox {
+        if q.ready_at <= w.now { due.push(q.ev.clone()) } else { keep.push(q.clone()) }
+    }
+    w.outbox = move keep
+    let out: Vec<providers.Event> = []
+    match w.delivery {
+        .InOrder => { for e in due { out.push(e.clone()) } }
+        .Reversed => {
+            let n = due.len()
+            for i in 0..n { out.push(due[n - 1 - i].clone()) }
+        }
+        .Shuffled => { out = World.shuffled(mut w, due) }
+        .DuplicateAll => {
+            for e in due {
+                out.push(e.clone())
+                out.push(e.clone())
+            }
+        }
+        .DuplicateShuffled => {
+            let twice: Vec<providers.Event> = []
+            for e in due {
+                twice.push(e.clone())
+                twice.push(e.clone())
+            }
+            out = World.shuffled(mut w, twice)
+        }
+    }
+    let hooks: Vec<Webhook> = []
+    for e in out { hooks.push(Webhook { body: encode_event(e), signature: SIGNATURE.clone() }) }
+    w.log.push("poll ${hooks.len()}")
+    hooks
+}
+
+priv fn World.shuffled(mut w: World, xs: Vec<providers.Event>) -> Vec<providers.Event> {
+    let d = xs.clone()
+    let k = d.len()
+    if k < 2 { return d }
+    for i in 0..k - 1 {
+        let j = i + World.rand(mut w) % (k - i)
+        let tmp = d[i].clone()
+        d[i] = d[j].clone()
+        d[j] = tmp
+    }
+    d
+}
+
+/// Read a webhook body. Strict: every field present once, known kind and currency, numbers parse,
+/// signature matches. Anything else is `BadWebhook`; nothing is guessed.
+pub fn parse_webhook(body: [u8], signature: str) -> providers.Event fails { providers.ProviderError } {
+    let bad = err(.BadWebhook, .NothingCreated, "bad_webhook", "untrusted webhook")
+    if signature != SIGNATURE { fail bad }
+    let text = try { std.bytes.Bytes.from_vec(body.to_vec()).to_str()? } catch { _ => fail bad }
+    let parts = std.text.split(text, ";")
+    if parts.len() != 10 { fail bad }
+    let keys = ["id", "kind", "provider", "payment", "refund", "dispute", "amount", "cur", "at", "code"]
+    let vals: Vec<str> = []
+    for i in 0..10 {
+        let kv = std.text.split(parts[i], "=")
+        if kv.len() != 2 || kv[0] != keys[i] { fail bad }
+        vals.push(kv[1].clone())
+    }
+    let kind = EventKindOrBad(vals[1].clone())?
+    let cur = try { money.Currency.from_code(vals[7].clone())? } catch { _ => fail bad }
+    let amount = try { std.text.parse_i64(vals[6].clone())? } catch {
+        std.Malformed { .. } => fail bad
+        std.Overflow { .. } => fail bad
+    }
+    let at = try { std.text.parse_u64(vals[8].clone())? } catch {
+        std.Malformed { .. } => fail bad
+        std.Overflow { .. } => fail bad
+    }
+    if vals[0].len() == 0 || vals[3].len() == 0 { fail bad }
+    providers.Event {
+        id: vals[0].clone(), provider: vals[2].clone(), kind, payment_id: vals[3].clone()
+        refund_id: vals[4].clone(), dispute_id: vals[5].clone(), amount, currency: cur
+        occurred_at: at, code: vals[9].clone()
+    }
+}
+
+priv fn EventKindOrBad(s: str) -> providers.EventKind fails { providers.ProviderError } {
+    if providers.EventKind.parse(s) is .Some(k) { return k }
+    fail err(.BadWebhook, .NothingCreated, "bad_webhook", "unknown event kind")
+}

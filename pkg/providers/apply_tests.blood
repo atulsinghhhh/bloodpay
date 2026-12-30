@@ -1,0 +1,365 @@
+namespace providers
+
+// Event application: every outcome, the money rules, late success, and convergence under any
+// delivery order with duplicates.
+
+priv fn inr() -> money.Currency { money.Currency.INR }
+
+priv fn fresh(amount: i64) -> Payment {
+    Payment.new("pay_1", "t", "ORD-1", inr(), amount, .Upi, true, 1)
+}
+
+priv fn ev(id: str, kind: EventKind, amount: i64, at: u64) -> Event {
+    Event { id: id.clone(), provider: "t", kind, payment_id: "pay_1", refund_id: "", dispute_id: "", amount, currency: inr(), occurred_at: at, code: "" }
+}
+
+priv fn rev(id: str, rid: str, amount: i64, at: u64) -> Event {
+    Event { id: id.clone(), provider: "t", kind: .RefundSucceeded, payment_id: "pay_1", refund_id: rid.clone(), dispute_id: "", amount, currency: inr(), occurred_at: at, code: "" }
+}
+
+priv fn dev(id: str, kind: EventKind, did: str, amount: i64, at: u64) -> Event {
+    Event { id: id.clone(), provider: "t", kind, payment_id: "pay_1", refund_id: "", dispute_id: did.clone(), amount, currency: inr(), occurred_at: at, code: "" }
+}
+
+/// A payment that has been captured for `amount`.
+priv fn captured(amount: i64) -> Payment {
+    let p = fresh(amount)
+    assert Payment.apply(mut p, ev("e1", .PaymentAuthorized, amount, 2)) == Outcome.Applied
+    assert Payment.apply(mut p, ev("e2", .PaymentCaptured, amount, 3)) == Outcome.Applied
+    p
+}
+
+test "apply: the normal life, duplicates and stale events change nothing" {
+    let p = fresh(1000)
+    assert Payment.apply(mut p, ev("e0", .PaymentPending, 0, 2)) == Outcome.Applied
+    assert p.state == .Pending
+    assert Payment.apply(mut p, ev("e0b", .PaymentPending, 0, 2)) == Outcome.Duplicate
+    assert Payment.apply(mut p, ev("e1", .PaymentAuthorized, 1000, 3)) == Outcome.Applied
+    assert p.state == .Authorized && p.authorized == 1000
+    assert Payment.apply(mut p, ev("e1b", .PaymentAuthorized, 1000, 3)) == Outcome.Duplicate
+    assert Payment.apply(mut p, ev("e2", .PaymentCaptured, 800, 4)) == Outcome.Applied
+    assert p.state == .Captured && p.captured == 800
+    let snap = p.clone()
+    // a late "pending" or "authorized" after capture: nothing changes
+    assert Payment.apply(mut p, ev("e0c", .PaymentPending, 0, 2)) == Outcome.Stale
+    assert Payment.apply(mut p, ev("e1c", .PaymentAuthorized, 1000, 3)) == Outcome.Duplicate
+    assert Payment.apply(mut p, ev("e2b", .PaymentCaptured, 800, 4)) == Outcome.Duplicate
+    assert p == snap
+}
+
+test "apply: auto-capture straight from created, and capture can arrive before authorization" {
+    let p = fresh(500)
+    assert Payment.apply(mut p, ev("e2", .PaymentCaptured, 500, 3)) == Outcome.Applied
+    assert p.state == .Captured && p.captured == 500 && p.authorized == 0
+    // the authorization arrives afterwards: recorded, not dropped
+    assert Payment.apply(mut p, ev("e1", .PaymentAuthorized, 500, 2)) == Outcome.Applied
+    assert p.authorized == 500 && p.state == .Captured
+    // an authorization smaller than what was captured is a contradiction
+    let q = fresh(500)
+    assert Payment.apply(mut q, ev("e2", .PaymentCaptured, 500, 3)) == Outcome.Applied
+    assert Payment.apply(mut q, ev("e1", .PaymentAuthorized, 400, 2)) == Outcome.Conflict { why: .OverAuthorized }
+}
+
+test "apply: captured can never exceed authorized or the amount asked for" {
+    let p = fresh(1000)
+    assert Payment.apply(mut p, ev("e1", .PaymentAuthorized, 600, 2)) == Outcome.Applied
+    let snap = p.clone()
+    assert Payment.apply(mut p, ev("e2", .PaymentCaptured, 601, 3)) == Outcome.Conflict { why: .OverAuthorized }
+    assert p == snap
+    assert Payment.apply(mut p, ev("e2", .PaymentCaptured, 600, 3)) == Outcome.Applied
+    let q = fresh(1000)
+    assert Payment.apply(mut q, ev("e3", .PaymentAuthorized, 1001, 2)) == Outcome.Conflict { why: .AmountMismatch }
+    assert Payment.apply(mut q, ev("e4", .PaymentCaptured, 0, 2)) == Outcome.Conflict { why: .AmountMismatch }
+    assert Payment.apply(mut q, ev("e5", .PaymentCaptured, -5, 2)) == Outcome.Conflict { why: .AmountMismatch }
+}
+
+test "apply: a second capture with a different amount is a conflict, not a second capture" {
+    let p = captured(1000)
+    let snap = p.clone()
+    assert Payment.apply(mut p, ev("e9", .PaymentCaptured, 900, 5)) == Outcome.Conflict { why: .AmountMismatch }
+    assert p == snap
+}
+
+test "apply: LATE SUCCESS: a failed payment the provider later confirms is applied AND flagged, never dropped" {
+    let p = fresh(1000)
+    let f = Event { id: "e1", provider: "t", kind: .PaymentFailed, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 0, currency: inr(), occurred_at: 2, code: "upi_timeout" }
+    assert Payment.apply(mut p, f) == Outcome.Applied
+    assert p.state == .Failed && p.failure == "upi_timeout" && !p.late_success
+    // the provider confirms success after all
+    let o = Payment.apply(mut p, ev("e2", .PaymentCaptured, 1000, 9))
+    assert o == Outcome.LateSuccess
+    assert Outcome.needs_review(o)
+    assert p.state == .Captured && p.captured == 1000 && p.late_success && p.failure == ""
+    // the same confirmation again is a duplicate (and the flag stays)
+    assert Payment.apply(mut p, ev("e2b", .PaymentCaptured, 1000, 9)) == Outcome.Duplicate
+    assert p.late_success
+}
+
+test "apply: late success to authorized, then a normal capture" {
+    let p = fresh(1000)
+    assert Payment.apply(mut p, ev("e1", .PaymentFailed, 0, 2)) == Outcome.Applied
+    assert Payment.apply(mut p, ev("e2", .PaymentAuthorized, 1000, 5)) == Outcome.LateSuccess
+    assert p.state == .Authorized && p.late_success
+    assert Payment.apply(mut p, ev("e3", .PaymentCaptured, 1000, 6)) == Outcome.Applied
+    assert p.state == .Captured && p.late_success
+}
+
+test "apply: cancelled is final: a success after cancellation is a conflict to review" {
+    let p = fresh(1000)
+    assert Payment.apply(mut p, ev("e1", .PaymentCancelled, 0, 2)) == Outcome.Applied
+    assert p.state == .Cancelled
+    let snap = p.clone()
+    let o = Payment.apply(mut p, ev("e2", .PaymentCaptured, 1000, 5))
+    assert o == Outcome.Conflict { why: .CancelledThenSuccess }
+    assert Outcome.needs_review(o)
+    assert Payment.apply(mut p, ev("e3", .PaymentAuthorized, 1000, 5)) == Outcome.Conflict { why: .CancelledThenSuccess }
+    assert Payment.apply(mut p, ev("e4", .PaymentCancelled, 0, 2)) == Outcome.Duplicate
+    assert Payment.apply(mut p, ev("e5", .PaymentFailed, 0, 3)) == Outcome.Stale
+    assert p == snap
+}
+
+test "apply: captured money cannot become failed or cancelled; an OLD such event is stale, a NEW one a conflict" {
+    let p = captured(1000)
+    let snap = p.clone()
+    assert Payment.apply(mut p, ev("e8", .PaymentFailed, 0, 2)) == Outcome.Stale
+    assert Payment.apply(mut p, ev("e9", .PaymentCancelled, 0, 1)) == Outcome.Stale
+    let o = Payment.apply(mut p, ev("e10", .PaymentFailed, 0, 50))
+    assert o == Outcome.Conflict { why: .MoneyCannotFail } && Outcome.needs_review(o)
+    assert Payment.apply(mut p, ev("e11", .PaymentCancelled, 0, 50)) == Outcome.Conflict { why: .MoneyCannotFail }
+    assert p == snap
+    // also after refunds
+    assert Payment.apply(mut p, rev("e12", "rf1", 1000, 6)) == Outcome.Applied
+    assert p.state == .Refunded
+    assert Payment.apply(mut p, ev("e13", .PaymentFailed, 0, 90)) == Outcome.Conflict { why: .MoneyCannotFail }
+    assert p.state == .Refunded
+}
+
+test "apply: several partial refunds in a row, then the last one makes it refunded" {
+    let p = captured(1000)
+    assert Payment.apply(mut p, rev("r1", "rf1", 300, 5)) == Outcome.Applied
+    assert p.state == .PartiallyRefunded && Payment.refunded(p) == 300
+    assert Payment.apply(mut p, rev("r2", "rf2", 200, 6)) == Outcome.Applied
+    assert p.state == .PartiallyRefunded && Payment.refunded(p) == 500 && Payment.refundable(p) == 500
+    assert Payment.apply(mut p, rev("r3", "rf3", 500, 7)) == Outcome.Applied
+    assert p.state == .Refunded && Payment.refunded(p) == 1000 && Payment.refundable(p) == 0
+    // refunded is final: any further refund is over the captured amount
+    assert Payment.apply(mut p, rev("r4", "rf4", 1, 8)) == Outcome.Conflict { why: .OverRefundable }
+}
+
+test "apply: refunds can never exceed the captured amount (SPEC rule 4)" {
+    let p = captured(1000)
+    assert Payment.apply(mut p, rev("r1", "rf1", 600, 5)) == Outcome.Applied
+    let snap = p.clone()
+    let o = Payment.apply(mut p, rev("r2", "rf2", 401, 6))
+    assert o == Outcome.Conflict { why: .OverRefundable } && Outcome.needs_review(o)
+    assert p == snap
+    assert Payment.apply(mut p, rev("r3", "rf3", 0, 6)) == Outcome.Conflict { why: .AmountMismatch }
+    assert Payment.apply(mut p, rev("r4", "rf4", -1, 6)) == Outcome.Conflict { why: .AmountMismatch }
+    assert Payment.apply(mut p, rev("r5", "rf5", 400, 6)) == Outcome.Applied
+}
+
+test "apply: TWO DIFFERENT EVENTS about the SAME refund are counted once" {
+    let p = captured(1000)
+    assert Payment.apply(mut p, rev("evt_a", "rf1", 300, 5)) == Outcome.Applied
+    // a second event id, same refund id
+    assert Payment.apply(mut p, rev("evt_b", "rf1", 300, 6)) == Outcome.Duplicate
+    assert Payment.refunded(p) == 300
+    // same refund id with a different amount contradicts what we know
+    assert Payment.apply(mut p, rev("evt_c", "rf1", 350, 7)) == Outcome.Conflict { why: .RefundMismatch }
+    assert Payment.refunded(p) == 300
+}
+
+test "apply: a refund before its capture waits (NeedsEarlier); on an unpaid cancelled payment it is a conflict" {
+    let p = fresh(1000)
+    assert Payment.apply(mut p, rev("r1", "rf1", 100, 5)) == Outcome.NeedsEarlier
+    assert p == fresh(1000)
+    assert Payment.apply(mut p, ev("e1", .PaymentFailed, 0, 2)) == Outcome.Applied
+    assert Payment.apply(mut p, rev("r1", "rf1", 100, 5)) == Outcome.NeedsEarlier
+    let c = fresh(1000)
+    assert Payment.apply(mut c, ev("e1", .PaymentCancelled, 0, 2)) == Outcome.Applied
+    assert Payment.apply(mut c, rev("r1", "rf1", 100, 5)) == Outcome.Conflict { why: .NotPaid }
+}
+
+test "apply: a failed refund is noted, but contradicts a refund we know succeeded" {
+    let p = captured(1000)
+    let fail_ev = Event { id: "x1", provider: "t", kind: .RefundFailed, payment_id: "pay_1", refund_id: "rf9", dispute_id: "", amount: 100, currency: inr(), occurred_at: 5, code: "" }
+    assert Payment.apply(mut p, fail_ev) == Outcome.Noted
+    assert Payment.apply(mut p, rev("r1", "rf1", 100, 6)) == Outcome.Applied
+    let again = Event { id: "x2", provider: "t", kind: .RefundFailed, payment_id: "pay_1", refund_id: "rf1", dispute_id: "", amount: 100, currency: inr(), occurred_at: 7, code: "" }
+    assert Payment.apply(mut p, again) == Outcome.Conflict { why: .RefundMismatch }
+}
+
+test "apply: disputes are separate; refunds plus lost disputes never exceed the captured amount" {
+    let p = captured(1000)
+    assert Payment.apply(mut p, rev("r1", "rf1", 300, 5)) == Outcome.Applied
+    assert Payment.apply(mut p, dev("d1", .DisputeOpened, "dp1", 500, 6)) == Outcome.Applied
+    assert p.state == .PartiallyRefunded
+    // 300 refunded + 500 open: only 200 is left to refund, or to dispute
+    assert Payment.refundable(p) == 200
+    assert Payment.apply(mut p, rev("r2", "rf2", 201, 7)) == Outcome.Conflict { why: .OverRefundable }
+    assert Payment.apply(mut p, dev("d2", .DisputeOpened, "dp2", 201, 7)) == Outcome.Conflict { why: .OverRefundable }
+    assert Payment.apply(mut p, dev("d1b", .DisputeOpened, "dp1", 500, 8)) == Outcome.Duplicate
+    assert Payment.apply(mut p, dev("d1c", .DisputeOpened, "dp1", 400, 8)) == Outcome.Conflict { why: .DisputeMismatch }
+    assert Payment.apply(mut p, dev("d3", .DisputeLost, "dp1", 500, 9)) == Outcome.Applied
+    assert Payment.lost(p) == 500 && Payment.open_disputed(p) == 0
+    assert Payment.refunded(p) + Payment.lost(p) == 800
+    assert Payment.refundable(p) == 200
+    assert Payment.apply(mut p, dev("d3b", .DisputeLost, "dp1", 500, 9)) == Outcome.Duplicate
+    // a lost dispute cannot also be won
+    assert Payment.apply(mut p, dev("d4", .DisputeWon, "dp1", 500, 10)) == Outcome.Conflict { why: .DisputeMismatch }
+    // the rest can still be refunded, and that is exactly the limit
+    assert Payment.apply(mut p, rev("r3", "rf3", 200, 11)) == Outcome.Applied
+    assert Payment.refundable(p) == 0
+    assert Payment.refunded(p) + Payment.lost(p) == p.captured
+    assert Payment.apply(mut p, rev("r4", "rf4", 1, 12)) == Outcome.Conflict { why: .OverRefundable }
+    // 500 refunded + 500 lost: not "refunded" (refunded != captured)
+    assert p.state == .PartiallyRefunded
+}
+
+test "apply: a won dispute frees the money again; unknown disputes wait" {
+    let p = captured(1000)
+    assert Payment.apply(mut p, dev("d0", .DisputeWon, "dp1", 0, 4)) == Outcome.NeedsEarlier
+    assert Payment.apply(mut p, dev("d1", .DisputeOpened, "dp1", 1000, 5)) == Outcome.Applied
+    assert Payment.refundable(p) == 0
+    assert Payment.apply(mut p, dev("d2", .DisputeWon, "dp1", 1000, 6)) == Outcome.Applied
+    assert Payment.refundable(p) == 1000 && Payment.lost(p) == 0
+    assert Payment.apply(mut p, dev("d2b", .DisputeWon, "dp1", 1000, 6)) == Outcome.Duplicate
+    assert Payment.apply(mut p, dev("d5", .DisputeLost, "dp1", 1000, 7)) == Outcome.Conflict { why: .DisputeMismatch }
+    // a dispute on a payment that never took money waits (or conflicts if cancelled)
+    let q = fresh(1000)
+    assert Payment.apply(mut q, dev("d6", .DisputeOpened, "dq", 10, 3)) == Outcome.NeedsEarlier
+}
+
+test "apply: an event for another payment, provider or currency is a conflict and changes nothing" {
+    let p = captured(1000)
+    let snap = p.clone()
+    let other = Event { id: "x", provider: "t", kind: .PaymentCaptured, payment_id: "pay_2", refund_id: "", dispute_id: "", amount: 1000, currency: inr(), occurred_at: 9, code: "" }
+    assert Payment.apply(mut p, other) == Outcome.Conflict { why: .WrongPayment }
+    let prov = Event { id: "x", provider: "other", kind: .PaymentCaptured, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 1000, currency: inr(), occurred_at: 9, code: "" }
+    assert Payment.apply(mut p, prov) == Outcome.Conflict { why: .WrongPayment }
+    let usd = Event { id: "x", provider: "t", kind: .PaymentCaptured, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 1000, currency: money.Currency.USD, occurred_at: 9, code: "" }
+    assert Payment.apply(mut p, usd) == Outcome.Conflict { why: .CurrencyMismatch }
+    assert p == snap
+}
+
+// ── convergence: any order, any duplicates, same final payment ───────────────
+
+/// A valid history for one payment (partial capture, two refunds, a lost dispute).
+priv fn history() -> Vec<Event> {
+    [
+        ev("h1", .PaymentPending, 0, 2)
+        ev("h2", .PaymentAuthorized, 1000, 3)
+        ev("h3", .PaymentCaptured, 900, 4)
+        rev("h4", "rf1", 200, 5)
+        rev("h5", "rf2", 100, 6)
+        dev("h6", .DisputeOpened, "dp1", 300, 7)
+        dev("h7", .DisputeLost, "dp1", 300, 8)
+        rev("h8", "rf3", 300, 9)
+    ].to_vec()
+}
+
+/// Apply a delivery (in the given order, with duplicates), retrying events that wait for earlier
+/// ones, until nothing more changes. Any Conflict fails the property.
+priv fn run_delivery(delivery: Vec<Event>) -> (Payment, u64) {
+    let p = fresh(1000)
+    let waiting: Vec<Event> = []
+    let conflicts: u64 = 0
+    for e in delivery {
+        let o = Payment.apply(mut p, e)
+        if o == Outcome.NeedsEarlier { waiting.push(e.clone()) }
+        if Outcome.needs_review(o) { conflicts += 1 }
+        // after every applied event, retry the waiting ones
+        if o == Outcome.Applied {
+            let again = true
+            while again {
+                again = false
+                let still: Vec<Event> = []
+                for w in waiting {
+                    let o2 = Payment.apply(mut p, w)
+                    if o2 == Outcome.NeedsEarlier { still.push(w.clone()) } else if o2 == Outcome.Applied { again = true }
+                    if Outcome.needs_review(o2) { conflicts += 1 }
+                }
+                waiting = move still
+            }
+        }
+    }
+    (p, conflicts)
+}
+
+test "apply: convergence: any order and any duplication of a valid history ends in the same payment, with no conflict" {
+    let base = history()
+    let want = run_delivery(base)
+    assert want.1 == 0
+    assert want.0.state == .Refunded || want.0.state == .PartiallyRefunded
+    assert Payment.refunded(want.0) == 600 && Payment.lost(want.0) == 300 && want.0.captured == 900 && want.0.authorized == 1000
+    for seed in 1..=400 {
+        // build a delivery: every event once or twice, shuffled by the seed (Fisher-Yates)
+        let d: Vec<Event> = []
+        for i in 0..base.len() {
+            d.push(base[i].clone())
+            if std.rand.splitmix_word(seed, i) % 3 == 0 { d.push(base[i].clone()) }
+        }
+        let k = d.len()
+        for i in 0..k {
+            let j = i + std.rand.splitmix_word(seed, 100 + i) % (k - i)
+            let tmp = d[i].clone()
+            d[i] = d[j].clone()
+            d[j] = tmp
+        }
+        let got = run_delivery(d)
+        assert got.1 == 0
+        assert got.0.state == want.0.state
+        assert got.0.authorized == want.0.authorized && got.0.captured == want.0.captured
+        assert Payment.refunded(got.0) == Payment.refunded(want.0)
+        assert Payment.lost(got.0) == Payment.lost(want.0)
+        assert !got.0.late_success
+    }
+}
+
+test "apply: random event streams, including invalid ones, never break the rules" {
+    // events chosen at random from valid and hostile ones; the invariants must hold after EVERY event
+    for seed in 1..=300 {
+        let p = fresh(1000)
+        for i in 0..40 {
+            let r = std.rand.splitmix_word(seed, i * 5) % 12
+            let amt = (std.rand.splitmix_word(seed, i * 5 + 1) % 1100).to_i64()
+            let at = 2 + i
+            let e = match r {
+                0 => ev("a${i}", .PaymentPending, 0, at)
+                1 => ev("a${i}", .PaymentAuthorized, amt, at)
+                2 => ev("a${i}", .PaymentCaptured, amt, at)
+                3 => ev("a${i}", .PaymentFailed, 0, at)
+                4 => ev("a${i}", .PaymentCancelled, 0, at)
+                5 => rev("a${i}", "rf${i % 5}", amt % 400, at)
+                6 => rev("a${i}", "rf${i % 5}", amt % 400, at)
+                7 => dev("a${i}", .DisputeOpened, "dp${i % 3}", amt % 500, at)
+                8 => dev("a${i}", .DisputeWon, "dp${i % 3}", 0, at)
+                9 => dev("a${i}", .DisputeLost, "dp${i % 3}", 0, at)
+                10 => ev("a${i}", .RefundFailed, amt, at)
+                _ => ev("a${i}", .PaymentCaptured, amt, at)
+            }
+            let before = p.clone()
+            let o = Payment.apply(mut p, e)
+            // a refused-or-ignored event changes nothing
+            if o == Outcome.Duplicate || o == Outcome.Stale || o == Outcome.NeedsEarlier || o == Outcome.Noted {
+                assert p == before
+            }
+            if o is .Conflict(_) { assert p == before }
+            // the money rules, always
+            assert p.captured <= p.amount
+            assert p.authorized <= p.amount
+            if p.authorized > 0 && PaymentState.has_money(p.state) { assert p.captured <= p.authorized }
+            assert Payment.refunded(p) >= 0 && Payment.lost(p) >= 0 && Payment.open_disputed(p) >= 0
+            assert Payment.refunded(p) + Payment.lost(p) + Payment.open_disputed(p) <= p.captured
+            if !PaymentState.has_money(p.state) { assert p.captured == 0 && p.refunds.len() == 0 && p.disputes.len() == 0 }
+            // the state follows the table: a change is always an allowed transition
+            if p.state != before.state { assert PaymentState.can_go(before.state, p.state) }
+            // final states never change
+            if PaymentState.is_final(before.state) { assert p.state == before.state }
+            // money states are never left except by refunds
+            if before.state == .Captured || before.state == .PartiallyRefunded || before.state == .Refunded {
+                assert PaymentState.has_money(p.state)
+            }
+        }
+    }
+}

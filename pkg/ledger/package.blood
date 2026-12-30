@@ -1,0 +1,8 @@
+/// In-memory double-entry ledger. Depends on `money` only: no storage, network, files or clock.
+Package {
+    name: "ledger"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "money", source: .Path { path: "../money" }, caps: [] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

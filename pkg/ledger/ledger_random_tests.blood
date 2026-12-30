@@ -1,0 +1,544 @@
+namespace ledger
+
+// Randomised testing. A seeded driver issues thousands of valid AND invalid commands. A second,
+// much simpler "shadow" model (plain vectors, written separately from the ledger) predicts the
+// outcome of every command, and the ledger must agree. `Ledger.audit` recomputes every rule from
+// scratch at intervals. Same seed, same run: any failure can be replayed.
+
+@derive(Copy, Eq, Show)
+priv struct Rng { s: u64 }
+
+priv fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.s = x
+    x
+}
+
+/// 0..n-1 (n > 0).
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { Rng.next(mut r) % n }
+
+/// A remembered successful command, so it can be retried (same key, same input).
+priv struct Cmd { kind: u64, key: str, a: u64, b: u64, c: i64, d: u64, entries: Vec<Entry>, id: u64 }
+
+/// The shadow's idea of a hold. state: 0 pending, 1 posted, 2 voided, 3 expired.
+@derive(Copy)
+priv struct SH { debit: u64, credit: u64, amount: i64, expires: u64, state: u64 }
+
+priv struct Stats {
+    posts_ok: u64
+    posts_refused_funds: u64
+    bad_posts: u64
+    reversals_ok: u64
+    reversals_refused: u64
+    holds_ok: u64
+    holds_refused_funds: u64
+    post_hold_full: u64
+    post_hold_partial: u64
+    post_hold_exceeds: u64
+    post_hold_expired: u64
+    voids_ok: u64
+    not_pending: u64
+    replays: u64
+    conflicts: u64
+    time_back: u64
+    opens: u64
+    expiries_seen: u64
+}
+
+priv struct World {
+    l: Ledger
+    rng: Rng
+    now: u64
+    inr: Vec<u64>
+    usd: Vec<u64>
+    nn: Vec<bool>
+    shadow_raw: Vec<i64>
+    /// per transaction: entries as the shadow saw them, and state 0 plain / 1 reversed / 2 is a reversal
+    stx: Vec<Vec<Entry>>
+    stx_state: Vec<u64>
+    holds: Vec<SH>
+    ring: Vec<Cmd>
+    keyn: u64
+    st: Stats
+}
+
+priv fn new_stats() -> Stats {
+    Stats {
+        posts_ok: 0, posts_refused_funds: 0, bad_posts: 0, reversals_ok: 0, reversals_refused: 0
+        holds_ok: 0, holds_refused_funds: 0, post_hold_full: 0, post_hold_partial: 0, post_hold_exceeds: 0
+        post_hold_expired: 0, voids_ok: 0, not_pending: 0, replays: 0, conflicts: 0, time_back: 0
+        opens: 0, expiries_seen: 0
+    }
+}
+
+priv fn key(mut w: World) -> str {
+    w.keyn += 1
+    "k${w.keyn}"
+}
+
+priv fn open_acct(mut w: World, cur: money.Currency, side: Side, nn: bool) -> u64 {
+    let n = Ledger.account_count(w.l) + 1
+    let k = key(mut w)
+    let r = Ledger.open_account(mut w.l, k, "a${n}", cur, side, nn, w.now) ?? Receipt { id: 0, replayed: false }
+    assert r.id == n
+    w.nn.push(nn)
+    w.shadow_raw.push(0)
+    if cur == money.Currency.INR { w.inr.push(r.id) } else { w.usd.push(r.id) }
+    remember(mut w, 0, k, r.id, 0, 0, 0, [])
+    r.id
+}
+
+priv fn remember(mut w: World, kind: u64, k: str, a: u64, b: u64, c: i64, d: u64, entries: [Entry]) {
+    let cmd = Cmd { kind, key: k.clone(), a, b, c, d, entries: entries.to_vec(), id: 0 }
+    if w.ring.len() < 32 {
+        w.ring.push(cmd)
+    } else {
+        let i = Rng.below(mut w.rng, 32)
+        w.ring[i] = cmd
+    }
+}
+
+priv fn new_world(seed: u64) -> World {
+    let w = World {
+        l: Ledger.new([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6])
+        rng: Rng { s: seed * 2654435761 + 88172645463325252 }
+        now: 0
+        inr: [], usd: [], nn: [], shadow_raw: [], stx: [], stx_state: [], holds: [], ring: []
+        keyn: 0
+        st: new_stats()
+    }
+    // six INR and six USD accounts, every side / no_negative combination represented
+    for i in 0..6 {
+        let side = if i % 2 == 0 { Side.Debit } else { Side.Credit }
+        let nn = i % 3 != 0
+        open_acct(mut w, money.Currency.INR, side, nn)
+        open_acct(mut w, money.Currency.USD, side, nn)
+    }
+    w
+}
+
+// ── shadow bookkeeping ───────────────────────────────────────────────────────
+
+priv fn shadow_apply(mut w: World, entries: [Entry]) {
+    for e in entries { w.shadow_raw[e.account - 1] = w.shadow_raw[e.account - 1] + e.amount }
+    w.stx.push(entries.to_vec())
+    w.stx_state.push(0)
+}
+
+/// Every command (except a replay or a conflict, which are answered first) expires due holds.
+priv fn shadow_expire(mut w: World) {
+    for h in mut w.holds {
+        if h.state == 0 && h.expires <= w.now {
+            h.state = 3
+            w.st.expiries_seen += 1
+        }
+    }
+}
+
+priv fn pick_group(mut w: World) -> Vec<u64> {
+    if Rng.below(mut w.rng, 2) == 0 { w.inr.clone() } else { w.usd.clone() }
+}
+
+priv fn pick_two(mut w: World) -> (u64, u64) {
+    let g = pick_group(mut w)
+    let i = Rng.below(mut w.rng, g.len())
+    let j = (i + 1 + Rng.below(mut w.rng, g.len() - 1)) % g.len()
+    (g[i], g[j])
+}
+
+priv fn amount(mut w: World, max: u64) -> i64 { (1 + Rng.below(mut w.rng, max)).to_i64() }
+
+// ── operations ───────────────────────────────────────────────────────────────
+
+priv fn op_post(mut w: World) {
+    shadow_expire(mut w)
+    let (a, b) = pick_two(mut w)
+    let x = amount(mut w, 3000)
+    let entries: Vec<Entry> = if Rng.below(mut w.rng, 2) == 0 {
+        [Entry { account: a, amount: x }, Entry { account: b, amount: 0 - x }]
+    } else {
+        [Entry { account: a, amount: 0 - x }, Entry { account: b, amount: x }]
+    }
+    let k = key(mut w)
+    match try { Ledger.post(mut w.l, k, entries.view_of(), "", w.now)? } {
+        .Ok(r) => {
+            assert r.id == w.stx.len() + 1 && !r.replayed
+            shadow_apply(mut w, entries.view_of())
+            w.st.posts_ok += 1
+            remember(mut w, 1, k, 0, 0, 0, 0, entries.view_of())
+        }
+        .Err(er) => {
+            assert er == Error.InsufficientFunds
+            w.st.posts_refused_funds += 1
+        }
+    }
+}
+
+priv fn op_multi(mut w: World) {
+    shadow_expire(mut w)
+    let g = pick_group(mut w)
+    let k_count = 3 + Rng.below(mut w.rng, 3)
+    if k_count > g.len() { return }
+    // k distinct accounts from the group
+    let chosen: Vec<u64> = []
+    let start = Rng.below(mut w.rng, g.len())
+    for i in 0..k_count { chosen.push(g[(start + i) % g.len()]) }
+    let entries: Vec<Entry> = []
+    let sum: i64 = 0
+    for i in 0..(k_count - 1) {
+        let v = amount(mut w, 2000)
+        let signed = if Rng.below(mut w.rng, 2) == 0 { v } else { 0 - v }
+        entries.push(Entry { account: chosen[i], amount: signed })
+        sum += signed
+    }
+    if sum == 0 {
+        entries[0] = Entry { account: chosen[0], amount: entries[0].amount + 1 }
+        sum += 1
+    }
+    entries.push(Entry { account: chosen[k_count - 1], amount: 0 - sum })
+    let k = key(mut w)
+    match try { Ledger.post(mut w.l, k, entries.view_of(), "", w.now)? } {
+        .Ok(r) => {
+            shadow_apply(mut w, entries.view_of())
+            w.st.posts_ok += 1
+            remember(mut w, 1, k, 0, 0, 0, 0, entries.view_of())
+        }
+        .Err(er) => {
+            assert er == Error.InsufficientFunds
+            w.st.posts_refused_funds += 1
+        }
+    }
+}
+
+/// Invalid commands: each must fail with its own specific error and change no balance.
+priv fn op_bad(mut w: World) {
+    shadow_expire(mut w)
+    let (a, b) = pick_two(mut w)
+    let x = amount(mut w, 1000)
+    let v = Rng.below(mut w.rng, 6)
+    let entries: Vec<Entry> = if v == 0 {
+        [Entry { account: a, amount: x }, Entry { account: b, amount: 0 - x - 1 }]
+    } else if v == 1 {
+        [Entry { account: a, amount: 0 }, Entry { account: b, amount: x }, Entry { account: a + 0, amount: 0 - x }]
+    } else if v == 2 {
+        [Entry { account: a, amount: x }, Entry { account: a, amount: 0 - x }]
+    } else if v == 3 {
+        [Entry { account: a, amount: x }, Entry { account: 99999, amount: 0 - x }]
+    } else if v == 4 {
+        // one INR leg and one USD leg: sums to zero overall, not per currency
+        [Entry { account: w.inr[0], amount: x }, Entry { account: w.usd[0], amount: 0 - x }]
+    } else {
+        [Entry { account: a, amount: x }]
+    }
+    let want = if v == 0 { Error.Unbalanced } else if v == 1 { Error.ZeroEntry } else if v == 2 {
+        Error.DuplicateAccount
+    } else if v == 3 { Error.UnknownAccount } else if v == 4 { Error.Unbalanced } else { Error.TooFewEntries }
+    let txs = Ledger.tx_count(w.l)
+    let k = key(mut w)
+    let res = try { Ledger.post(mut w.l, k, entries.view_of(), "", w.now)? }
+    assert res is .Err(er) && er == want
+    assert Ledger.tx_count(w.l) == txs
+    w.st.bad_posts += 1
+}
+
+priv fn op_reverse(mut w: World) {
+    shadow_expire(mut w)
+    let n = w.stx.len()
+    if n == 0 { return }
+    let t = 1 + Rng.below(mut w.rng, n)
+    let k = key(mut w)
+    let state = w.stx_state[t - 1]
+    match try { Ledger.reverse(mut w.l, k, t, w.now)? } {
+        .Ok(r) => {
+            assert state == 0 && r.id == n + 1
+            let neg: Vec<Entry> = []
+            for e in w.stx[t - 1].clone() { neg.push(Entry { account: e.account, amount: 0 - e.amount }) }
+            shadow_apply(mut w, neg.view_of())
+            w.stx_state[t - 1] = 1
+            w.stx_state[n] = 2
+            w.st.reversals_ok += 1
+            remember(mut w, 2, k, t, 0, 0, 0, [])
+        }
+        .Err(er) => {
+            if state == 1 { assert er == Error.AlreadyReversed }
+            else if state == 2 { assert er == Error.CannotReverseReversal }
+            else { assert er == Error.InsufficientFunds }
+            w.st.reversals_refused += 1
+        }
+    }
+}
+
+priv fn op_hold(mut w: World) {
+    shadow_expire(mut w)
+    let (a, b) = pick_two(mut w)
+    let x = amount(mut w, 3000)
+    let exp = w.now + 1 + Rng.below(mut w.rng, 150)
+    let k = key(mut w)
+    match try { Ledger.hold(mut w.l, k, a, b, x, exp, w.now)? } {
+        .Ok(r) => {
+            assert r.id == w.holds.len() + 1
+            w.holds.push(SH { debit: a, credit: b, amount: x, expires: exp, state: 0 })
+            w.st.holds_ok += 1
+            remember(mut w, 3, k, a, b, x, exp, [])
+        }
+        .Err(er) => {
+            assert er == Error.InsufficientFunds
+            w.st.holds_refused_funds += 1
+        }
+    }
+}
+
+priv fn pick_hold(mut w: World) -> u64 {
+    let n = w.holds.len()
+    // favour recent holds: they are the ones likely to still be pending
+    if Rng.below(mut w.rng, 3) != 0 && n > 8 { n - Rng.below(mut w.rng, 8) } else { 1 + Rng.below(mut w.rng, n) }
+}
+
+priv fn op_post_hold(mut w: World) {
+    if w.holds.len() == 0 { return }
+    shadow_expire(mut w)
+    let id = pick_hold(mut w)
+    let s = w.holds[id - 1].state
+    let held = w.holds[id - 1].amount
+    let mode = Rng.below(mut w.rng, 10)
+    let too_much = mode < 3
+    let amt = if too_much { held + 1 + amount(mut w, 50) } else if mode < 6 { held } else { 1 + (Rng.next(mut w.rng) % held.to_u64()).to_i64() }
+    let k = key(mut w)
+    let txs = Ledger.tx_count(w.l)
+    let res = try { Ledger.post_hold(mut w.l, k, id, amt, w.now)? }
+    if s == 0 {
+        if too_much {
+            assert res is .Err(er) && er == Error.AmountExceedsHold
+            w.st.post_hold_exceeds += 1
+            assert Ledger.tx_count(w.l) == txs
+        } else {
+            assert res is .Ok(r) && r.id == w.stx.len() + 1
+            let h = w.holds[id - 1].clone_sh()
+            let entries: Vec<Entry> = [Entry { account: h.debit, amount: amt }, Entry { account: h.credit, amount: 0 - amt }]
+            shadow_apply(mut w, entries.view_of())
+            w.holds[id - 1].state = 1
+            if amt == held { w.st.post_hold_full += 1 } else { w.st.post_hold_partial += 1 }
+            remember(mut w, 4, k, id, 0, amt, 0, [])
+        }
+    } else if s == 3 {
+        assert res is .Err(er) && er == Error.HoldExpired
+        w.st.post_hold_expired += 1
+    } else {
+        assert res is .Err(er) && er == Error.HoldNotPending
+        w.st.not_pending += 1
+    }
+}
+
+priv fn SH.clone_sh(h: SH) -> SH {
+    SH { debit: h.debit, credit: h.credit, amount: h.amount, expires: h.expires, state: h.state }
+}
+
+priv fn op_void(mut w: World) {
+    if w.holds.len() == 0 { return }
+    shadow_expire(mut w)
+    let id = pick_hold(mut w)
+    let s = w.holds[id - 1].state
+    let k = key(mut w)
+    let res = try { Ledger.void_hold(mut w.l, k, id, w.now)? }
+    if s == 0 {
+        assert res is .Ok(r) && r.id == id
+        w.holds[id - 1].state = 2
+        w.st.voids_ok += 1
+        remember(mut w, 5, k, id, 0, 0, 0, [])
+    } else if s == 3 {
+        assert res is .Err(er) && er == Error.HoldExpired
+    } else {
+        assert res is .Err(er) && er == Error.HoldNotPending
+        w.st.not_pending += 1
+    }
+}
+
+priv fn reissue(mut w: World, c: Cmd, tweak: bool) -> Result<Receipt, Error> {
+    if c.kind == 0 {
+        let a = Ledger.get_account(w.l, c.a) ?? Account { id: 0, code: "", currency: money.Currency.INR, normal: .Debit, no_negative: false, opened_at: 0 }
+        let code = if tweak { "${a.code}-other" } else { a.code.clone() }
+        try { Ledger.open_account(mut w.l, c.key, code, a.currency, a.normal, a.no_negative, w.now)? }
+    } else if c.kind == 1 {
+        let es = c.entries.clone()
+        if tweak { es[0] = Entry { account: es[0].account, amount: es[0].amount + 1 } }
+        try { Ledger.post(mut w.l, c.key, es.view_of(), if tweak { "x" } else { "" }, w.now)? }
+    } else if c.kind == 2 {
+        try { Ledger.reverse(mut w.l, c.key, if tweak { c.a + 1 } else { c.a }, w.now)? }
+    } else if c.kind == 3 {
+        try { Ledger.hold(mut w.l, c.key, c.a, c.b, if tweak { c.c + 1 } else { c.c }, c.d, w.now)? }
+    } else if c.kind == 4 {
+        try { Ledger.post_hold(mut w.l, c.key, c.a, if tweak { c.c + 1 } else { c.c }, w.now)? }
+    } else {
+        // void: a tweak means "same key, but ask for a different hold"
+        try { Ledger.void_hold(mut w.l, c.key, if tweak { c.a + 1 } else { c.a }, w.now)? }
+    }
+}
+
+/// Retry a past command: must answer with the original id, change nothing at all.
+priv fn op_replay(mut w: World) {
+    if w.ring.len() == 0 { return }
+    let c = w.ring[Rng.below(mut w.rng, w.ring.len())].clone_cmd()
+    let j = Ledger.journal_len(w.l)
+    let res = reissue(mut w, c.clone_cmd(), false)
+    assert res is .Ok(r) && r.replayed
+    assert Ledger.journal_len(w.l) == j
+    w.st.replays += 1
+}
+
+priv fn Cmd.clone_cmd(c: Cmd) -> Cmd {
+    Cmd { kind: c.kind, key: c.key.clone(), a: c.a, b: c.b, c: c.c, d: c.d, entries: c.entries.clone(), id: c.id }
+}
+
+/// Same key, different input: must be refused as a conflict, changing nothing.
+priv fn op_conflict(mut w: World) {
+    if w.ring.len() == 0 { return }
+    let c = w.ring[Rng.below(mut w.rng, w.ring.len())].clone_cmd()
+    let j = Ledger.journal_len(w.l)
+    let res = reissue(mut w, c, true)
+    assert res is .Err(er) && er == Error.IdempotencyConflict
+    assert Ledger.journal_len(w.l) == j
+    w.st.conflicts += 1
+}
+
+priv fn op_time_travel(mut w: World) {
+    let t = Ledger.last_time(w.l)
+    if t == 0 { return }
+    let (a, b) = pick_two(mut w)
+    let k = key(mut w)
+    let j = Ledger.journal_len(w.l)
+    let res = try { Ledger.post(mut w.l, k, [Entry { account: a, amount: 1 }, Entry { account: b, amount: -1 }], "", t - 1)? }
+    assert res is .Err(er) && er == Error.TimeWentBackwards
+    assert Ledger.journal_len(w.l) == j
+    w.st.time_back += 1
+}
+
+priv fn op_open(mut w: World) {
+    // bounded, so the per-operation balance check stays cheap at a million operations
+    if Ledger.account_count(w.l) >= 64 { return }
+    shadow_expire(mut w)
+    let c = if Rng.below(mut w.rng, 2) == 0 { money.Currency.INR } else { money.Currency.USD }
+    let s = if Rng.below(mut w.rng, 2) == 0 { Side.Debit } else { Side.Credit }
+    open_acct(mut w, c, s, Rng.below(mut w.rng, 2) == 0)
+    w.st.opens += 1
+}
+
+// ── checks ───────────────────────────────────────────────────────────────────
+
+/// Cheap, every operation: the ledger's balances match the shadow's, and no_negative holds.
+priv fn check_balances(w: World) {
+    for i in 0..w.shadow_raw.len() {
+        let id = i + 1
+        assert (Ledger.raw_balance(w.l, id) ?? 0) == w.shadow_raw[i]
+        if w.nn[i] {
+            let avail = Ledger.available(w.l, id, w.now) ?? money.Money.new(-1, money.Currency.INR)
+            assert avail.minor >= 0
+            assert (Ledger.balance(w.l, id) ?? money.Money.new(-1, money.Currency.INR)).minor >= avail.minor
+        }
+    }
+}
+
+priv fn run_ops(mut w: World, ops: u64, audit_every: u64) {
+    for n in 1..=ops {
+        // time: mostly small steps, sometimes standing still, rarely a big jump
+        let r = Rng.below(mut w.rng, 100)
+        if r < 50 { w.now += 0 } else if r < 98 { w.now += 1 + Rng.below(mut w.rng, 3) } else { w.now += Rng.below(mut w.rng, 400) }
+        let p = Rng.below(mut w.rng, 100)
+        if p < 28 { op_post(mut w) }
+        else if p < 36 { op_multi(mut w) }
+        else if p < 42 { op_bad(mut w) }
+        else if p < 50 { op_reverse(mut w) }
+        else if p < 62 { op_hold(mut w) }
+        else if p < 74 { op_post_hold(mut w) }
+        else if p < 80 { op_void(mut w) }
+        else if p < 88 { op_replay(mut w) }
+        else if p < 93 { op_conflict(mut w) }
+        else if p < 96 { op_time_travel(mut w) }
+        else { op_open(mut w) }
+        check_balances(w)
+        if audit_every > 0 && n % audit_every == 0 { assert (try { Ledger.audit(w.l)? }) is .Ok(_) }
+    }
+}
+
+/// Final, thorough checks after a run.
+priv fn finish(mut w: World) {
+    // let every outstanding hold run out, in the ledger and in the shadow
+    w.now += 1000000
+    Ledger.expire_due(mut w.l, w.now) ?? 0
+    shadow_expire(mut w)
+    for i in 0..w.holds.len() {
+        let h = Ledger.get_hold(w.l, i + 1) ?? Hold {
+            id: 0, debit: 0, credit: 0, amount: 0, placed_at: 0, expires_at: 0, state: .Pending, posted: 0, resolved_at: 0
+        }
+        let want = w.holds[i].state
+        let got = match h.state { .Pending => 0, .Posted => 1, .Voided => 2, .Expired => 3 }
+        assert got == want && got != 0
+    }
+    check_balances(w)
+    assert (try { Ledger.audit(w.l)? }) is .Ok(_)
+    // balance_at against a naive recomputation from the shadow's own history
+    for _q in 0..40 {
+        let id = 1 + Rng.below(mut w.rng, w.shadow_raw.len())
+        let t = Rng.below(mut w.rng, Ledger.last_time(w.l) + 2)
+        let naive: i64 = 0
+        let side = (Ledger.get_account(w.l, id) ?? Account { id: 0, code: "", currency: money.Currency.INR, normal: .Debit, no_negative: false, opened_at: 0 }).normal
+        let es = Ledger.entries_for(w.l, id, 0, std.u64.MAX) ?? []
+        for e in es { if e.at <= t { naive += e.amount } }
+        let want = if side == .Debit { naive } else { 0 - naive }
+        assert (Ledger.balance_at(w.l, id, t) ?? money.Money.new(-999, money.Currency.INR)).minor == want
+    }
+}
+
+priv fn drive(seed: u64, ops: u64, audit_every: u64) -> Stats {
+    let w = new_world(seed)
+    run_ops(mut w, ops, audit_every)
+    finish(mut w)
+    w.st
+}
+
+// ── tests ────────────────────────────────────────────────────────────────────
+
+test "random: every rule holds across many seeds (2,000 operations each, audited every 50)" {
+    for seed in 1..=12 {
+        let _ = drive(seed, 2000, 50)
+    }
+}
+
+test "random: the run exercises every branch (not a vacuous pass)" {
+    let s = drive(77, 20000, 1000)
+    assert s.posts_ok > 1000 && s.posts_refused_funds > 50 && s.bad_posts > 500
+    assert s.reversals_ok > 100 && s.reversals_refused > 20
+    assert s.holds_ok > 500 && s.holds_refused_funds > 20
+    assert s.post_hold_full > 50 && s.post_hold_partial > 50 && s.post_hold_exceeds > 50
+    assert s.post_hold_expired > 10 && s.voids_ok > 50 && s.not_pending > 50
+    assert s.replays > 500 && s.conflicts > 200 && s.time_back > 100 && s.opens > 20
+    assert s.expiries_seen > 100
+}
+
+test "random: property over seeds drawn by verify" {
+    verify.property(seed: 31, trials: 20) { mut t =>
+        let seed = t.draw<u64>() % 1000000 + 1
+        let s = drive(seed, 1500, 100)
+        s.posts_ok > 0
+    }
+}
+
+@tag("slow")
+@timeout(ms: 3000000)
+test "random: 100,000 operations keep every rule" {
+    let s = drive(2026, 100000, 5000)
+    assert s.posts_ok > 5000 && s.expiries_seen > 500
+}
+
+// The Stage 1 exit criterion: one million random operations, every rule checked.
+// Balances are compared with the shadow after EVERY operation; the full audit (which recomputes
+// every rule from scratch and replays the whole journal) runs every 100,000 operations and at the end.
+@tag("slow")
+@tag("million")
+@timeout(ms: 3000000)
+test "random: 1,000,000 operations keep every rule" {
+    let s = drive(1000000, 1000000, 100000)
+    assert s.posts_ok > 100000 && s.expiries_seen > 10000 && s.replays > 50000
+}

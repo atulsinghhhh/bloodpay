@@ -1,0 +1,254 @@
+namespace ledger
+
+// The audit recomputes every rule from the raw transactions, holds and journal, and compares
+// with what the ledger stored. It trusts nothing it can recompute. It reads only; it is meant
+// to run after random operations in tests and on demand in the server.
+
+priv fn zero_key() -> [u8; 16] {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+priv fn cur_slot(curs: Vec<money.Currency>, c: money.Currency) -> Option<u64> {
+    for i in 0..curs.len() {
+        if curs[i] == c { return .Some(i) }
+    }
+    .None
+}
+
+priv fn add_u64_v(a: u64, b: u64) -> u64 fails { Violation } {
+    try { std.u64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .AuditOverflow }
+}
+
+priv fn add_i64_v(a: i64, b: i64) -> i64 fails { Violation } {
+    try { std.i64.checked_add(a, b)? } catch { std.Overflow { .. } => fail .AuditOverflow }
+}
+
+/// Every rule from SPEC section 7 that the ledger owns, plus the internal bookkeeping
+/// (indexes, reservations, idempotency records) and "replaying the journal gives this exact
+/// state". Returns the first violation found.
+pub fn Ledger.audit(l: Ledger) -> () fails { Violation } {
+    if !l.keep_journal { fail .JournalNotKept }
+    Ledger.audit_state(l)?
+    let ja = JournalAudit.new()
+    for r in l.journal { JournalAudit.feed(mut ja, l, r)? }
+    Ledger.audit_finish(l, ja)?
+}
+
+/// Every check that needs only the state, not the journal: ids, transaction shape and balance,
+/// reversal links, hold legality and reservations.
+pub fn Ledger.audit_state(l: Ledger) -> () fails { Violation } {
+    audit_ids(l)?
+    audit_transactions(l)?
+    audit_reversals(l)?
+    audit_holds(l)?
+}
+
+priv fn audit_ids(l: Ledger) -> () fails { Violation } {
+    let na = l.accounts.len()
+    if l.raw.len() != na || l.reserved.len() != na || l.acct_entries.len() != na { fail .IdsNotSequential }
+    if std.SecureMap.len(l.codes) != na { fail .IdsNotSequential }
+    if l.reversed_by.len() != l.txs.len() { fail .IdsNotSequential }
+    for i in 0..na {
+        if l.accounts[i].id != i + 1 { fail .IdsNotSequential }
+        if std.SecureMap.get_cloned_str(l.codes, l.accounts[i].code) != .Some(i + 1) { fail .IdsNotSequential }
+    }
+    for i in 0..l.txs.len() { if l.txs[i].id != i + 1 { fail .IdsNotSequential } }
+    for i in 0..l.holds.len() { if l.holds[i].id != i + 1 { fail .IdsNotSequential } }
+}
+
+/// Shape of each transaction, zero-sum per currency, total debits == total credits per
+/// currency, balances == sum of entries, per-account entry lists and running balances.
+priv fn audit_transactions(l: Ledger) -> () fails { Violation } {
+    let na = l.accounts.len()
+    let raw2: Vec<i64> = Vec.filled(na, 0)
+    let seen: Vec<Vec<AcctEntry>> = []
+    for _i in 0..na {
+        let e: Vec<AcctEntry> = []
+        seen.push(move e)
+    }
+    let gc: Vec<money.Currency> = []
+    let gd: Vec<u64> = []
+    let gk: Vec<u64> = []
+    let prev: u64 = 0
+    for t in l.txs {
+        if t.entries.len() < 2 || t.entries.len() > MAX_ENTRIES { fail .TxShape { tx: t.id } }
+        if t.at < prev || t.at > l.now { fail .TimeOrder }
+        prev = t.at
+        let tc: Vec<money.Currency> = []
+        let ts: Vec<i64> = []
+        for i in 0..t.entries.len() {
+            let e = t.entries[i]
+            if e.amount == 0 || e.account == 0 || e.account > na { fail .TxShape { tx: t.id } }
+            for j in 0..i {
+                if t.entries[j].account == e.account { fail .TxShape { tx: t.id } }
+            }
+            let ai = e.account - 1
+            raw2[ai] = add_i64_v(raw2[ai], e.amount)?
+            seen[ai].push(AcctEntry { tx: t.id, at: t.at, amount: e.amount, cum: raw2[ai] })
+            let c = l.accounts[ai].currency
+            if cur_slot(tc, c) is .Some(k) {
+                ts[k] = add_i64_v(ts[k], e.amount)?
+            } else {
+                tc.push(c)
+                ts.push(e.amount)
+            }
+            if cur_slot(gc, c) is .None {
+                gc.push(c)
+                gd.push(0)
+                gk.push(0)
+            }
+            let gi = cur_slot(gc, c) ?? 0
+            if e.amount > 0 {
+                gd[gi] = add_u64_v(gd[gi], e.amount.to_u64())?
+            } else {
+                gk[gi] = add_u64_v(gk[gi], std.i64.unsigned_abs(e.amount))?
+            }
+        }
+        for s in ts { if s != 0 { fail .TxUnbalanced { tx: t.id } } }
+    }
+    for i in 0..gc.len() { if gd[i] != gk[i] { fail .GlobalImbalance } }
+    for i in 0..na {
+        if raw2[i] != l.raw[i] { fail .BalanceMismatch { account: i + 1 } }
+        if seen[i].len() != l.acct_entries[i].len() { fail .BalanceMismatch { account: i + 1 } }
+        for j in 0..seen[i].len() {
+            if seen[i][j] != l.acct_entries[i][j] { fail .BalanceMismatch { account: i + 1 } }
+        }
+    }
+}
+
+priv fn audit_reversals(l: Ledger) -> () fails { Violation } {
+    let rb: Vec<u64> = Vec.filled(l.txs.len(), 0)
+    for t in l.txs {
+        if t.reverses is .Some(o) {
+            if o == 0 || o >= t.id { fail .ReversalInvalid { tx: t.id } }
+            let orig = l.txs[o - 1].clone()
+            if orig.reverses is .Some(_) { fail .ReversalInvalid { tx: t.id } }
+            if rb[o - 1] != 0 { fail .ReversalInvalid { tx: t.id } }
+            if t.hold is .Some(_) { fail .ReversalInvalid { tx: t.id } }
+            rb[o - 1] = t.id
+            if orig.entries.len() != t.entries.len() { fail .ReversalInvalid { tx: t.id } }
+            for i in 0..orig.entries.len() {
+                let a = orig.entries[i]
+                let b = t.entries[i]
+                if a.account != b.account || (std.i64.checked_neg(a.amount) ?? 0) != b.amount { fail .ReversalInvalid { tx: t.id } }
+            }
+        }
+    }
+    for i in 0..rb.len() {
+        if rb[i] != l.reversed_by[i] { fail .ReversalInvalid { tx: i + 1 } }
+    }
+}
+
+priv fn audit_holds(l: Ledger) -> () fails { Violation } {
+    let na = l.accounts.len()
+    let res2: Vec<i64> = Vec.filled(na, 0)
+    // which transaction (if any) posted each hold, and how many
+    let posted_by: Vec<u64> = Vec.filled(l.holds.len(), 0)
+    for t in l.txs {
+        if t.hold is .Some(h) {
+            if h == 0 || h > l.holds.len() || posted_by[h - 1] != 0 { fail .HoldInvalid { hold: h } }
+            posted_by[h - 1] = t.id
+        }
+    }
+    let pending_count: u64 = 0
+    let min_exp = std.u64.MAX
+    for h in l.holds {
+        let ok = h.amount > 0 && h.debit != h.credit && h.debit >= 1 && h.debit <= na
+            && h.credit >= 1 && h.credit <= na && h.expires_at > h.placed_at
+        if !ok { fail .HoldInvalid { hold: h.id } }
+        if l.accounts[h.debit - 1].currency != l.accounts[h.credit - 1].currency { fail .HoldInvalid { hold: h.id } }
+        match h.state {
+            .Pending => {
+                if h.posted != 0 || h.resolved_at != 0 || posted_by[h.id - 1] != 0 { fail .HoldInvalid { hold: h.id } }
+                pending_count += 1
+                if h.expires_at < min_exp { min_exp = h.expires_at }
+                if l.accounts[h.debit - 1].normal == .Credit {
+                    res2[h.debit - 1] = add_i64_v(res2[h.debit - 1], h.amount)?
+                }
+                if l.accounts[h.credit - 1].normal == .Debit {
+                    res2[h.credit - 1] = add_i64_v(res2[h.credit - 1], h.amount)?
+                }
+            }
+            .Posted => {
+                if h.posted <= 0 || h.posted > h.amount || posted_by[h.id - 1] == 0 { fail .HoldInvalid { hold: h.id } }
+                let t = l.txs[posted_by[h.id - 1] - 1].clone()
+                let neg = std.i64.checked_neg(h.posted) ?? 0
+                if t.entries.len() != 2 || t.at != h.resolved_at { fail .HoldInvalid { hold: h.id } }
+                if t.entries[0] != (Entry { account: h.debit, amount: h.posted }) { fail .HoldInvalid { hold: h.id } }
+                if t.entries[1] != (Entry { account: h.credit, amount: neg }) { fail .HoldInvalid { hold: h.id } }
+                if h.resolved_at < h.placed_at { fail .HoldInvalid { hold: h.id } }
+            }
+            .Voided => {
+                if h.posted != 0 || posted_by[h.id - 1] != 0 || h.resolved_at < h.placed_at { fail .HoldInvalid { hold: h.id } }
+            }
+            .Expired => {
+                // an expiry is only legal once the expiry time has been reached
+                if h.posted != 0 || posted_by[h.id - 1] != 0 || h.resolved_at < h.expires_at { fail .HoldInvalid { hold: h.id } }
+            }
+        }
+    }
+    if pending_count != l.pending.len() || min_exp != l.next_expiry { fail .HoldInvalid { hold: 0 } }
+    for id in l.pending {
+        if id == 0 || id > l.holds.len() || l.holds[id - 1].state != .Pending { fail .HoldInvalid { hold: id } }
+    }
+    for i in 0..na {
+        if res2[i] != l.reserved[i] || res2[i] < 0 { fail .ReserveMismatch { account: i + 1 } }
+        if l.accounts[i].no_negative {
+            let bal = normal_of(l.accounts[i].normal, l.raw[i]) ?? std.i64.MIN
+            if bal < 0 || bal < l.reserved[i] { fail .NegativeBalance { account: i + 1 } }
+        }
+    }
+}
+
+/// The journal-side checks, done one record at a time so the history never has to be in memory:
+/// idempotency records match the journal one to one, time never goes backwards, counts agree,
+/// and replaying the records into an empty ledger gives exactly the live state. Feed every record
+/// in order with `feed`, then call `Ledger.audit_finish`.
+pub struct JournalAudit {
+    priv replay: Ledger
+    priv prev: u64
+    priv keyed: u64
+    priv accts: u64
+    priv txs: u64
+    priv holds: u64
+}
+
+pub fn JournalAudit.new() -> JournalAudit {
+    JournalAudit { replay: Ledger.new_streaming(zero_key()), prev: 0, keyed: 0, accts: 0, txs: 0, holds: 0 }
+}
+
+/// Check one journal record against the live ledger `l` and apply it to the audit's own replay.
+pub fn JournalAudit.feed(mut a: JournalAudit, l: Ledger, r: Record) -> () fails { Violation } {
+    let at = Record.at(r)
+    if at < a.prev { fail .TimeOrder }
+    a.prev = at
+    let k: str = ""
+    let f: str = ""
+    let id: u64 = 0
+    let has = true
+    match r {
+        .AccountOpened { key, fp, account } => { k = key.clone(); f = fp.clone(); id = account.id; a.accts += 1 }
+        .TxPosted { key, fp, tx } => { k = key.clone(); f = fp.clone(); id = tx.id; a.txs += 1 }
+        .HoldPlaced { key, fp, hold } => { k = key.clone(); f = fp.clone(); id = hold.id; a.holds += 1 }
+        .HoldPosted { key, fp, tx, .. } => { k = key.clone(); f = fp.clone(); id = tx.id; a.txs += 1 }
+        .HoldVoided { key, fp, hold_id, .. } => { k = key.clone(); f = fp.clone(); id = hold_id }
+        .HoldExpired { .. } => { has = false }
+    }
+    if has {
+        a.keyed += 1
+        if std.SecureMap.get_view_str(l.keys, k) is .Some(kr) {
+            if kr.id != id || kr.fp != f { fail .IdempotencyBroken }
+        } else {
+            fail .IdempotencyBroken
+        }
+    }
+    try { Ledger.restore(mut a.replay, r)? } catch { _ => fail .JournalMismatch }
+}
+
+/// After every record has been fed: totals agree and the replay equals the live state.
+pub fn Ledger.audit_finish(l: Ledger, a: JournalAudit) -> () fails { Violation } {
+    if std.SecureMap.len(l.keys) != a.keyed { fail .IdempotencyBroken }
+    if a.prev != l.now { fail .TimeOrder }
+    if a.accts != l.accounts.len() || a.txs != l.txs.len() || a.holds != l.holds.len() { fail .JournalMismatch }
+    if Ledger.digest(a.replay) != Ledger.digest(l) { fail .JournalMismatch }
+}
