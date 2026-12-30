@@ -1,0 +1,110 @@
+namespace eventwriter
+
+// The checker: after a kill -9 and restart, what is on disk must be consistent.
+
+priv fn read_lines(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => {
+        std.sys.Stdio.eprintln("eventwriter: cannot read ${path}")
+        std.sys.Process.exit(6)
+        []
+    } }
+    let text = std.bytes.Bytes.from_vec(raw).to_str() ?? ""
+    let out: Vec<str> = []
+    for l in std.text.lines(text) { out.push(l.clone()) }
+    out
+}
+
+priv fn cnt(mut h: events.Hub, sql: str) -> i64 needs { std.sys.Fs } fails { events.HubError } {
+    match events.Hub.query(mut h, sql, [])?[0][0] {
+        .Int { v } => v
+        _ => -1
+    }
+}
+
+priv fn has(xs: Vec<str>, x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+priv fn problems_of(mut h: events.Hub, mut r: events.Hub, acks: Vec<str>, log: Vec<str>, mut problems: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { events.HubError } {
+    // a kill during the very first start-up can leave the chart of accounts half opened (each account is
+    // its own keyed command); finishing it is idempotent and is what the writer does on every start
+    for a in payments.accounts_for("sim", inr()) {
+        events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+    }
+    events.Hub.audit(mut h)?
+    let missing = events.Hub.missing_postings(mut h)?
+    if missing.len() > 0 { problems.push("a payment's state needs postings that are missing: ${missing[0]}") }
+    let k = cnt(mut h, "SELECT count(*) FROM events_in")?
+    let seq = cnt(mut h, "SELECT count(*) FROM events_in WHERE event_id = 'e' || (ord - 1)")?
+    if seq != k { problems.push("saved events are not the contiguous prefix e0..e${k - 1}") }
+    // 1. every event the writer printed an ack for is saved
+    let acked: u64 = 0
+    for l in acks {
+        let p = std.text.split(l, " ")
+        if p.len() == 3 && p[0] == "A" {
+            acked += 1
+            let c = cnt(mut h, "SELECT count(*) FROM events_in WHERE event_id = '${p[2]}'")?
+            if c != 1 { problems.push("acknowledged event ${p[2]} is not saved") }
+        }
+    }
+    // 2. effects are all-or-nothing: every applied outcome has its outbox row (one endpoint), no more
+    let applied = cnt(mut h, "SELECT count(*) FROM event_outcomes WHERE outcome IN ('applied', 'late_success', 'duplicate_success')")?
+    let rows = cnt(mut h, "SELECT count(*) FROM outbox")?
+    if applied != rows { problems.push("outbox rows (${rows}) do not match applied outcomes (${applied})") }
+    let orphan = cnt(mut h, "SELECT count(*) FROM event_outcomes o WHERE NOT EXISTS (SELECT 1 FROM steps s WHERE s.id = o.step)")?
+    if orphan != 0 { problems.push("${orphan} outcomes without their step") }
+    // 3. delivery: a message marked delivered reached the receiver; nothing reached it that was not committed
+    let delivered = events.Hub.outbox(mut h, "delivered")?
+    for d in delivered { if !has(log, d.event_id) { problems.push("message ${d.event_id} is marked delivered but the receiver never got it") } }
+    let all_ids: Vec<str> = []
+    for st in ["pending", "delivered", "dead"] { for o in events.Hub.outbox(mut h, st)? { all_ids.push(o.event_id.clone()) } }
+    for id in log { if !has(all_ids, id) { problems.push("the receiver got ${id}, which is not a committed message") } }
+    // 4. the rebuilt state equals an uninterrupted run of the same events
+    let n = k.to_u64()
+    build_ref(mut r, n)?
+    if ledger.Ledger.digest(events.Hub.ledger(h)) != ledger.Ledger.digest(events.Hub.ledger(r)) { problems.push("ledger differs from an uninterrupted run") }
+    for p in events.Hub.payments(r) {
+        if events.Hub.payment(h, p.provider, p.id) != .Some(p.clone()) { problems.push("payment ${p.id} differs from an uninterrupted run") }
+    }
+    for p in events.Hub.payments(h) {
+        if events.Hub.payment(r, p.provider, p.id) is .None && p.state != providers.PaymentState.Created { problems.push("payment ${p.id} has state without events") }
+    }
+    if events.Hub.waiting_count(h) != events.Hub.waiting_count(r) { problems.push("waiting events differ from an uninterrupted run") }
+    say("# SUMMARY events=${k} acked=${acked} outbox=${rows} delivered=${delivered.len()} receiver_lines=${log.len()}\n")
+    n
+}
+
+pub fn check(a: Vec<str>) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    if a.len() < 5 { std.sys.Process.exit(2) }
+    let acks = read_lines(a[2])
+    let log = read_lines(a[3])
+    let t0 = std.sys.Clock.now()
+    match try { events.Hub.open(a[1].clone(), hk(), events.HubConfig.standard())? } {
+        .Err(e) => {
+            say("# OPEN_ERROR ${e}\n")
+            std.sys.Process.exit(3)
+        }
+        .Ok(h) => {
+            let t1 = std.sys.Clock.now()
+            let rr = try { open_hub(a[4].clone(), "0")? }
+            match rr {
+                .Err(e) => {
+                    events.Hub.close(move h)
+                    say("# REF_ERROR ${e}\n")
+                    std.sys.Process.exit(3)
+                }
+                .Ok(r) => {
+                    let problems: Vec<str> = []
+                    let res = try { problems_of(mut h, mut r, acks, log, mut problems)? }
+                    events.Hub.close(move h)
+                    events.Hub.close(move r)
+                    if res is .Err(e) { problems.push("check failed: ${e}") }
+                    for p in problems { say("# PROBLEM ${p}\n") }
+                    if problems.len() > 0 { std.sys.Process.exit(1) }
+                    say("# OK recovery_ms=${(t1 - t0) / 1000000}\n")
+                }
+            }
+        }
+    }
+}

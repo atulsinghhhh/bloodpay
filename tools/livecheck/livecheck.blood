@@ -50,11 +50,58 @@ priv fn probe() -> () needs { std.sys.Stdio, provider_http.Http } {
     }
 }
 
+/// Stripe's documented test PaymentMethods that make a server-side confirm be DECLINED (docs:
+/// stripe.com/docs/testing, "Declined payments"). Only these two are confirmed by the docs page;
+/// `pm_card_chargeDeclined` (without `visa_`) is NOT listed there and is not used.
+priv fn decline_probe(pm: str, want: providers.ErrorKind, label: str) -> u64 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, provider_http.Http, crypto.Crypto } {
+    let c = try { provider_stripe.Config.from_env()? }
+    let base = match c {
+        .Err(_) => {
+            say("  FAIL     ${label}: the Stripe key in the environment was not accepted\n")
+            return 1
+        }
+        .Ok(o) => match o {
+            .None => {
+                say("  SKIPPED  ${label}: STRIPE_TEST_SECRET_KEY is not set\n")
+                return 0
+            }
+            .Some(b) => b
+        }
+    }
+    let cfg = match try { provider_stripe.Config.with_test_payment_method(base, pm)? } {
+        .Ok(x) => x
+        .Err(_) => {
+            say("  FAIL     ${label}: could not configure ${pm}\n")
+            return 1
+        }
+    }
+    let secs = std.sys.Clock.wall().ns / 1000000000
+    let req = providers.CreateRequest { reference: "lcd-${secs}-${label}", amount: 1000, currency: money.Currency.INR, method: providers.Method.Card, auto_capture: true, description: "livecheck decline probe" }
+    let key = providers.new_key(secs.to_u64(), "decline-${label}")
+    provide { provider_stripe.Stripe(cfg) } {
+        match try { providers.Provider.create_payment(key, req)? } {
+            .Ok(p) => {
+                say("  FAIL     ${label}: ${pm} was not declined (state ${providers.PaymentState.name(p.state)})\n")
+                1
+            }
+            .Err(e) => {
+                if e.kind == want {
+                    say("  PASS     ${label}: ${pm} -> ${e.kind} (certainty ${e.certainty}, code ${e.code})\n")
+                    0
+                } else {
+                    say("  FAIL     ${label}: ${pm} -> ${e.kind}, expected ${want}\n")
+                    1
+                }
+            }
+        }
+    }
+}
+
 pub fn main() {
     provide { std.sys.Host } {
         let a = std.os.args()
         if a.len() < 1 {
-            std.sys.Stdio.eprintln("usage: livecheck stripe | razorpay | probe")
+            std.sys.Stdio.eprintln("usage: livecheck stripe | stripe-decline | razorpay | probe")
             return
         }
         let which = a[0].clone()
@@ -86,6 +133,13 @@ pub fn main() {
                             }
                         }
                     }
+                } else if which == "stripe-decline" {
+                    say("Stripe test mode, documented decline PaymentMethods:\n")
+                    provide { provider_http.Live([provider_stripe.HOST]) } {
+                        let n = decline_probe("pm_card_visa_chargeDeclined", providers.ErrorKind.Declined, "decline")
+                        let m = decline_probe("pm_card_visa_chargeDeclinedInsufficientFunds", providers.ErrorKind.InsufficientFunds, "insufficient_funds")
+                        say("${n + m} failure(s)\n")
+                    }
                 } else if which == "razorpay" {
                     let c = try { provider_razorpay.Config.from_env()? }
                     match c {
@@ -104,7 +158,7 @@ pub fn main() {
                         }
                     }
                 } else {
-                    std.sys.Stdio.eprintln("usage: livecheck stripe | razorpay | probe")
+                    std.sys.Stdio.eprintln("usage: livecheck stripe | stripe-decline | razorpay | probe")
                 }
             }
         }

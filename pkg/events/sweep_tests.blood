@@ -1,0 +1,217 @@
+namespace events
+
+// Waiting events: bounded, never dropped, with a review path; rebuilding state from the saved steps.
+
+priv fn cfg_small() -> HubConfig { HubConfig { max_age: 1000, max_attempts: 3, grace: 500, body_limit: 262144, queue_cap: 10000 } }
+
+priv fn status_of(mut h: Hub, id: str) -> str needs { std.sys.Fs } fails { HubError } {
+    let rows = Hub.query(mut h, "SELECT status FROM events_in WHERE event_id = ?", [ledger_store.Param.Text { v: id.clone() }])?
+    match rows[0][0] {
+        .Text { v } => v.clone()
+        _ => "?"
+    }
+}
+
+priv fn sweep_at(mut h: Hub, now: u64) -> SweepReport needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    provide { sim.Sim("sim") } { Hub.sweep(mut h, now)? }
+}
+
+priv fn t_sweep(path: str) -> () needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    let h = start(path, cfg_small())?
+    let r = try { sweep_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn sweep_body(mut h: Hub) -> () needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    // (a) an event for a payment that is not ours (a shared provider account): waits, then is IGNORED; no review
+    Hub.receive(mut h, ev("f1", .PaymentCaptured, "somebody_elses", 500, 1), raw("f1"), 1000)?
+    let s1 = sweep_at(mut h, 1100)?
+    assert s1.checked == 1 && s1.ignored == 0 && s1.lookup_failed == 1
+    assert status_of(mut h, "f1")? == "waiting"
+    let s2 = sweep_at(mut h, 1600)?
+    assert s2.ignored == 1 && Hub.waiting_count(h) == 0
+    assert status_of(mut h, "f1")? == "ignored"
+    assert Hub.open_reviews(mut h)?.len() == 0
+    // it is still saved, with its body
+    assert count(mut h, "SELECT count(*) FROM events_in WHERE event_id = 'f1' AND length(body) > 0")? == 1
+    // (b) an event for a payment we KNOW that never gets its earlier event: stuck, with a review, after max_age
+    Hub.receive(mut h, rev("r1", "pay_1", "rf_1", 300, 2), raw("r1"), 2000)?
+    let s3 = sweep_at(mut h, 2500)?
+    assert s3.stuck == 0 && status_of(mut h, "r1")? == "waiting"
+    let s4 = sweep_at(mut h, 3100)?
+    assert s4.stuck == 1 && status_of(mut h, "r1")? == "stuck" && Hub.waiting_count(h) == 0
+    let rs = Hub.open_reviews(mut h)?
+    assert rs.len() == 1 && rs[0].kind == "stuck" && rs[0].subject == "sim:r1"
+    // the capture arrives late; the stuck refund is saved, so a person can requeue it
+    Hub.receive(mut h, ev("c1", .PaymentCaptured, "pay_1", 1000, 1), raw("c1"), 3200)?
+    assert bal(h, "contra:refunds:INR") == 0
+    let q = Hub.requeue(mut h, "sim", "r1", 3300)?
+    assert q.len() == 1 && q[0].outcome == providers.Outcome.Applied
+    assert bal(h, "contra:refunds:INR") == 300 && status_of(mut h, "r1")? == "applied"
+    // only a stuck or ignored event can be requeued
+    assert try { Hub.requeue(mut h, "sim", "r1", 3400)? } is .Err(HubError.NotRequeueable)
+    assert try { Hub.requeue(mut h, "sim", "nope", 3400)? } is .Err(HubError.NotFound)
+    // (c) the attempt limit: three sweeps, however young the event is
+    Hub.receive(mut h, rev("r2", "pay_1", "rf_2", 10, 3), raw("r2"), 4000)?
+    // r2 applies at once (the capture is there), so use a second unpaid payment for the waiting case
+    Hub.register_payment(mut h, pay("pay_3", "ORD-3"), 5)?
+    Hub.receive(mut h, rev("r3", "pay_3", "rf_3", 10, 3), raw("r3"), 4001)?
+    sweep_at(mut h, 4002)?
+    sweep_at(mut h, 4003)?
+    assert status_of(mut h, "r3")? == "waiting"
+    let s5 = sweep_at(mut h, 4004)?
+    assert s5.stuck == 1 && status_of(mut h, "r3")? == "stuck"
+    assert Hub.missing_postings(mut h)?.len() == 0
+    Hub.audit(mut h)?
+    ()
+}
+
+test "waiting events: ignored (not ours, no review) or stuck (ours, with a review) after their limits, and requeue works" {
+    provide { std.sys.Host, sim.Worlds.Memory(1) } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_sweep(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_alias(path: str) -> () needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { alias_body(mut h)? }
+    Hub.close(move h)
+    r?
+    // after a restart the learned name still maps to our payment
+    let h2 = start(path, std_cfg())?
+    let r2 = try { alias_after(mut h2)? }
+    Hub.close(move h2)
+    r2?
+}
+
+priv fn alias_body(mut h: Hub) -> () needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    // our payment is a checkout we registered under OUR reference
+    Hub.register_checkout(mut h, "sim", providers.Checkout { id: "chk_1", url: "https://example.com/chk_1", reference: "ORD-9", amount: 1000, currency: inr(), expires_at: 999999 }, 5)?
+    // the customer pays: the provider's payment has another id, and the webhook does not carry our reference
+    let made = provide { sim.Sim("sim") } {
+        try { providers.Provider.create_payment("k1", providers.CreateRequest { reference: "ORD-9", amount: 1000, currency: inr(), method: .Upi, auto_capture: true, description: "x" })? }
+    }
+    let p = match made {
+        .Ok(x) => x
+        .Err(_) => fail HubError.NotFound
+    }
+    let r = Hub.receive(mut h, ev("e1", .PaymentCaptured, p.id, 1000, 50), raw("e1"), 60)?
+    assert r.handled[0].outcome == providers.Outcome.NeedsEarlier && bal(h, "income:sales:INR") == 0
+    // asking the provider who this payment is lets the event apply
+    let s = sweep_at(mut h, 70)?
+    assert s.aliased == 1 && s.applied == 1 && Hub.waiting_count(h) == 0
+    assert bal(h, "income:sales:INR") == 0 - 1000
+    assert count(mut h, "SELECT count(*) FROM payments_reg WHERE kind = 'alias'")? == 1
+    ()
+}
+
+priv fn alias_after(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    assert Hub.waiting_count(h) == 0 && bal(h, "income:sales:INR") == 0 - 1000
+    assert (Hub.payment(h, "sim", "chk_1") ?? pay("x", "x")).state == providers.PaymentState.Captured
+    Hub.audit(mut h)?
+    ()
+}
+
+test "waiting events: an unknown provider object is mapped to our payment by asking the provider, and that is remembered" {
+    provide { std.sys.Host, sim.Worlds.Memory(2) } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_alias(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── rebuilding state: a changed outcome opens a review unless money is involved ──
+
+priv fn build(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { build_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn build_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 100)?
+    Hub.receive(mut h, rev("e2", "pay_1", "rf_1", 300, 110), raw("b2"), 120)?
+    // a duplicate-looking event (stale): same capture again under another event id
+    Hub.receive(mut h, ev("e3", .PaymentCaptured, "pay_1", 1000, 91), raw("b3"), 130)?
+    ()
+}
+
+priv fn tamper(path: str, sql: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let s = try { ledger_store.Store.open(path, hk())? } catch { e => fail store_err(e) }
+    let none: Vec<ledger_store.Param> = []
+    let r = try { ledger_store.Store.exec_now(mut s, [ledger_store.Stmt { sql: sql.clone(), params: none }])? }
+    ledger_store.Store.close(move s)
+    match r {
+        .Ok(_) => ()
+        .Err(e) => fail store_err(e)
+    }
+}
+
+priv fn open_result(path: str) -> str needs { std.sys.Fs } {
+    match try { Hub.open(path, hk(), std_cfg())? } {
+        .Ok(h) => {
+            let n = try { Hub.open_reviews(mut h)? }
+            Hub.close(move h)
+            match n {
+                .Ok(rs) => "opened, ${rs.len()} reviews${if rs.len() > 0 { " ${rs[0].kind}" } else { "" }}"
+                .Err(_) => "opened, reviews unreadable"
+            }
+        }
+        .Err(e) => "${e}"
+    }
+}
+
+priv fn fresh(dir: str, name: str) -> str needs { std.sys.Fs } fails { HubError } {
+    let path = "${dir}/${name}.db"
+    build(path)?
+    path
+}
+
+priv fn t_rebuild(dir: str) -> () needs { std.sys.Fs } fails { HubError } {
+        // untouched: opens, no review
+        let p0 = fresh(dir, "ok")?
+        assert open_result(p0) == "opened, 0 reviews"
+        // a recorded posting amount that the replay no longer reproduces: MONEY. Refuse to open.
+        let p1 = fresh(dir, "money")?
+        tamper(p1, "UPDATE event_outcomes SET posting_amount = posting_amount + 1 WHERE id = 1")?
+        assert open_result(p1).contains("ReplayMismatch")
+        let p1b = fresh(dir, "money2")?
+        tamper(p1b, "UPDATE event_outcomes SET posting_key = 'pay:sim:other:capture' WHERE id = 1")?
+        assert open_result(p1b).contains("ReplayMismatch")
+        // a recorded outcome that differs but moves no money: open, and open a review (once, however often we reopen)
+        let p2 = fresh(dir, "other")?
+        tamper(p2, "UPDATE event_outcomes SET outcome = 'noted' WHERE id = 3")?
+        assert open_result(p2) == "opened, 1 reviews replay_difference"
+        assert open_result(p2) == "opened, 1 reviews replay_difference"
+        // unknown format numbers and missing rows are refused, never guessed
+        let p3 = fresh(dir, "fmt")?
+        tamper(p3, "UPDATE events_in SET fmt = 2")?
+        assert open_result(p3).contains("UnknownFormat")
+        let p4 = fresh(dir, "stepfmt")?
+        tamper(p4, "UPDATE steps SET fmt = 9 WHERE id = 2")?
+        assert open_result(p4).contains("UnknownFormat")
+        let p5 = fresh(dir, "missing")?
+        tamper(p5, "DELETE FROM events_in WHERE event_id = 'e2'")?
+        assert open_result(p5).contains("MissingRow")
+        // a damaged saved event is refused too
+        let p6 = fresh(dir, "damaged")?
+        tamper(p6, "UPDATE events_in SET ev = 'garbage' WHERE event_id = 'e1'")?
+        assert open_result(p6).contains("UnknownFormat")
+}
+
+test "rebuild: a different money result refuses to open; a different non-money result opens with a review; unknown formats are refused" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_rebuild(std.test.TempDir.path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

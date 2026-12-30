@@ -1,0 +1,257 @@
+namespace ledger_store
+
+// Format 2 migration (with a backup) and the unit of work (ledger records + extra rows, one transaction).
+
+priv fn ins_event(id: str) -> Stmt {
+    Stmt { sql: "INSERT INTO events_in(fmt, provider, mode, event_id, received_at, occurred_at, kind, payment_id, ev, body, body_sha, status, attempts) VALUES (1, 'sim', 'test', ?, 5, 5, 'payment.captured', 'pay_1', '', x'00', x'00', 'applied', 0)", params: [Param.Text { v: id.clone() }].to_vec() }
+}
+
+priv fn count(mut s: Store, table: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let rows = Store.query(mut s, "SELECT count(*) FROM ${table}", [])?
+    match rows[0][0] {
+        .Int { v } => v
+        _ => -1
+    }
+}
+
+/// Turn a format-2 file into what an old (format 1) file looks like: only meta and journal.
+priv fn downgrade(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    for t in ["payments_reg", "events_in", "steps", "event_outcomes", "reviews", "review_resolutions", "endpoints", "outbox", "outbox_attempts"] {
+        raw_exec(path, "DROP TABLE IF EXISTS ${t}")?
+    }
+    raw_exec(path, "UPDATE meta SET v = 1 WHERE k = 'format'")?
+}
+
+priv fn t_migrate(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let n = make_file(path)?
+    let s0 = Store.open(path, hk())?
+    let want = digest(s0)
+    Store.close(move s0)
+    downgrade(path)?
+    let size_before = (std.sys.Fs.read(path) ?? []).len()
+    // opening an old file migrates it, after a BACKUP of the old file
+    let s = Store.open(path, hk())?
+    let r = try {
+        assert Store.format(mut s)? == 2
+        assert digest(s) == want && Store.rows_saved(s) == n
+        Store.audit(mut s)?
+        // the new tables exist and are empty
+        assert count(mut s, "events_in")? == 0 && count(mut s, "outbox")? == 0
+        Store.exec_now(mut s, [ins_event("e1")])?
+        assert count(mut s, "events_in")? == 1
+    }
+    Store.close(move s)
+    r?
+    let bak = "${path}.format1.bak"
+    let backup = std.sys.Fs.read(bak) ?? []
+    assert backup.len() > 0 && backup.len() == size_before
+    // a second open does not migrate again and makes no second backup
+    let s2 = Store.open(path, hk())?
+    let r2 = try { assert Store.format(mut s2)? == 2 }
+    Store.close(move s2)
+    r2?
+    assert !(std.sys.Fs.exists("${path}.format1.bak.1") ?? true)
+}
+
+test "migration: a format-1 file is backed up, then moved to format 2 with the ledger untouched" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_migrate("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_future_format(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    make_file(path)?
+    raw_exec(path, "UPDATE meta SET v = 3 WHERE k = 'format'")?
+    expect_open_error(path, StoreError.BadFormat)
+    assert !(std.sys.Fs.exists("${path}.format1.bak") ?? true)
+}
+
+test "migration: a format newer than this code is refused and nothing is backed up or changed" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_future_format("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_unit(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let s = Store.open(path, hk())?
+    let r = try {
+        Store.open_account(mut s, "o1", "cash", money.Currency.INR, .Debit, false, 1)?
+        Store.open_account(mut s, "o2", "wallet", money.Currency.INR, .Credit, false, 1)?
+        let before = Store.rows_saved(s)
+        // a unit: two ledger commands plus extra rows, saved together
+        Store.unit_begin(mut s)?
+        Store.post(mut s, "u1", [e(1, 100), e(2, -100)], "dep", 2)?
+        let refused = try { Store.post(mut s, "u2", [e(1, 5), e(2, -4)], "bad", 3)? }
+        assert refused is .Err(StoreError.Refused { error: ledger.Error.Unbalanced })
+        // nothing is saved yet: a reader of the FILE would see no new rows, and the commands did not ack
+        assert Store.rows_saved(s) == before
+        Store.unit_commit(mut s, [ins_event("ev-1"), ins_event("ev-2")])?
+        assert Store.rows_saved(s) == before + 1
+        assert count(mut s, "events_in")? == 2
+        // a unit with ONLY extra rows (the ledger refused everything)
+        Store.unit_begin(mut s)?
+        let refused2 = try { Store.post(mut s, "u3", [e(1, 5), e(2, -4)], "bad", 4)? }
+        assert refused2 is .Err(_)
+        Store.unit_commit(mut s, [ins_event("ev-3")])?
+        assert Store.rows_saved(s) == before + 1 && count(mut s, "events_in")? == 3
+        // nesting and a commit without begin are refused
+        Store.unit_begin(mut s)?
+        assert (try { Store.unit_begin(mut s)? }) is .Err(StoreError.NestedUnit)
+        Store.unit_commit(mut s, [])?
+        assert (try { Store.unit_commit(mut s, [])? }) is .Err(StoreError.NestedUnit)
+        // a failing extra statement saves NOTHING of the unit (the ledger record included) and stops the store
+        Store.unit_begin(mut s)?
+        Store.post(mut s, "u4", [e(1, 7), e(2, -7)], "dep", 5)?
+        let dup = try { Store.unit_commit(mut s, [ins_event("ev-1")])? }
+        assert dup is .Err(StoreError.Disk)
+        assert Store.is_failed(s)
+    }
+    Store.close(move s)
+    r?
+    // after reopening: the failed unit left nothing behind (no u4, no duplicate event), the earlier work is intact
+    let s2 = Store.open(path, hk())?
+    let r2 = try {
+        assert count(mut s2, "events_in")? == 3
+        assert bal(s2, 2) == 100
+        let again = Store.post(mut s2, "u1", [e(1, 100), e(2, -100)], "dep", 9)?
+        assert again.replayed
+        Store.audit(mut s2)?
+    }
+    Store.close(move s2)
+    r2?
+}
+
+test "unit of work: records and extra rows commit together; a refused command changes nothing; a failed commit leaves nothing" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_unit("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── power loss: during the migration itself, and during a unit of work ───────
+
+priv layer MigrationCutTarget(): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    let want: PwRef = pw_ref()
+    fn setup() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, subsector_tear: true })
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => fail pw_err()
+            .Ok(s) => {
+                let r = try { pw_base(mut s)? }
+                Store.close(move s)
+                if r is .Err(_) { fail pw_err() }
+            }
+        }
+        // make it an OLD file
+        let d = try { downgrade("/ledger.db")? }
+        if d is .Err(_) { fail pw_err() }
+    }
+    fn run() fails { std.sys.IoError } {
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => fail pw_err()
+            .Ok(s) => Store.close(move s)
+        }
+    }
+    /// After ANY cut: the file opens, the ledger is exactly the baseline (nothing lost), and the audit passes.
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !want.ok { return false }
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => false
+            .Ok(s) => {
+                let d = digest(s)
+                let audit = try { Store.audit(mut s)? }
+                let fmt = try { Store.format(mut s)? }
+                let rows = Store.rows_saved(s)
+                Store.close(move s)
+                if audit is .Err(_) { return false }
+                let f_ok = match fmt { .Ok(x) => x == 2, .Err(_) => false }
+                f_ok && d == want.before && rows == want.rows_before
+            }
+        }
+    }
+}
+
+test "power loss during migration: cut at every file-system operation, the ledger is never lost and the file always opens" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, MigrationCutTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() >= 10
+}
+
+priv layer UnitCutTarget(): std.sim.CutSweepTarget needs { std.sim.Disk, std.sys.Fs } {
+    let want: PwRef = pw_ref()
+    fn setup() fails { std.sys.IoError } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, subsector_tear: true })
+        std.sys.write_text("/acked", "0")?
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => fail pw_err()
+            .Ok(s) => {
+                let r = try { pw_base(mut s)? }
+                Store.close(move s)
+                if r is .Err(_) { fail pw_err() }
+            }
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => fail pw_err()
+            .Ok(s) => {
+                // one unit: an expiry + a posting (two journal rows) AND an event row, all or nothing
+                let r = try {
+                    Store.unit_begin(mut s)?
+                    Store.post(mut s, "d2", [e(1, 25), e(2, -25)], "deposit", 100)?
+                    Store.unit_commit(mut s, [ins_event("ev-cut")])?
+                }
+                let m = try { if r is .Ok(_) { pw_mark("/acked")? } }
+                Store.close(move s)
+                if r is .Err(_) { fail pw_err() }
+                if m is .Err(_) { fail pw_err() }
+            }
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !want.ok { return false }
+        let acked = (std.sys.Fs.read_text("/acked") ?? "0") == "1"
+        let opened = try { Store.open("/ledger.db", hk())? }
+        match opened {
+            .Err(_) => false
+            .Ok(s) => {
+                let d = digest(s)
+                let ev = try { count(mut s, "events_in")? }
+                let audit = try { Store.audit(mut s)? }
+                let rows = Store.rows_saved(s)
+                Store.close(move s)
+                if audit is .Err(_) { return false }
+                let n_ev = match ev { .Ok(x) => x, .Err(_) => -1 }
+                // all or nothing: the posting (rows_after, the "after" digest) and the event row go together
+                let after = d == want.after && rows == want.rows_after && n_ev == 1
+                let before = d == want.before && rows == want.rows_before && n_ev == 0
+                if acked { after } else { before || after }
+            }
+        }
+    }
+}
+
+test "power loss during a unit of work: the ledger records and the event row are all-or-nothing, and an acknowledged unit is never lost" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, UnitCutTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.passed()
+    assert sweep.edges() >= 10
+}

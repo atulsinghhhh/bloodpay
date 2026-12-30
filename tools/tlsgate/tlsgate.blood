@@ -50,7 +50,10 @@ pub fn main() {
         let url = a[0].clone()
         let cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: true }
         provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
-            if a[1] == "system" {
+            if a[1] == "live" {
+                // the DEFAULT client, no overrides: what does it refuse on its own?
+                provide { http.Client.Live } { say("${fetch(url)}\n") }
+            } else if a[1] == "system" {
                 provide { http.ClientFetch(cfg) } { say("${fetch(url)}\n") }
             } else if a.len() > 2 {
                 let pem = a[2].clone()

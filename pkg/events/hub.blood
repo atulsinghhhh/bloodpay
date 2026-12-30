@@ -1,0 +1,456 @@
+namespace events
+
+// The Hub: the one place inbound provider events are saved, applied and posted.
+//
+//   receive(event, raw body)  ->  ONE storage transaction containing
+//        the event row (with its raw body and checksum), the step that applies it, every outcome,
+//        every ledger posting, every review note and every outbox row it causes
+//   and only after that commit may the caller answer the provider with 2xx.
+//
+// Payment state is not saved as a snapshot: it is REBUILT on start-up by replaying the saved steps
+// (register a payment, receive an event, retry the waiting ones, drop one) in order, and comparing
+// each replayed result with the result that was recorded. A difference that moves no money opens a
+// review; a difference in money (a posting key or amount) refuses to open: books and state would disagree.
+
+pub const STEP_FMT: i64 = 1
+
+@derive(Eq, Show)
+pub enum HubError {
+    Store { e: ledger_store.StoreError }
+    Ledger { e: ledger.Error }
+    Mode { e: mode.ModeError }
+    /// The waiting queue is full and this event would have to wait. Nothing was saved: answer the
+    /// provider with an error so it sends the event again.
+    QueueFull
+    BodyTooLarge
+    /// The event belongs to the other mode.
+    WrongMode
+    /// An earlier write failed; reopen the hub (state is rebuilt from disk).
+    Failed
+    /// A saved row uses a format this code does not know.
+    UnknownFormat { step: u64 }
+    MissingRow { step: u64 }
+    /// Replaying a step gave a different MONEY result than the one recorded.
+    ReplayMismatch { step: u64 }
+    BadEndpoint { why: str }
+    NotFound
+    /// The event is not stuck or ignored, so there is nothing to put back.
+    NotRequeueable
+}
+
+@derive(Copy, Eq, Show)
+pub struct HubConfig {
+    /// Seconds an event may wait for an earlier one before it is marked stuck (known payment) or ignored (unknown).
+    max_age: u64
+    /// Sweeps an event may wait through.
+    max_attempts: u64
+    /// Seconds an event for a payment we do not know may wait for it to be registered before it is ignored.
+    grace: u64
+    /// Largest inbound body kept.
+    body_limit: u64
+    /// Most events waiting at once.
+    queue_cap: u64
+}
+
+pub fn HubConfig.standard() -> HubConfig {
+    HubConfig { max_age: 7 * 86400, max_attempts: 50, grace: 86400, body_limit: 262144, queue_cap: 10000 }
+}
+
+pub struct Hub {
+    priv s: ledger_store.Store
+    priv t: payments.Tracker
+    priv cfg: HubConfig
+    priv failed: bool
+}
+
+/// What `receive` did with an inbound event.
+@derive(Copy, Eq, Show)
+pub enum ReceiveKind {
+    /// New: saved and applied (or waiting).
+    New
+    /// Seen before with the same body: nothing changed. Safe to answer 2xx.
+    Duplicate
+    /// The same event id arrived with a DIFFERENT body: not applied, a review was opened.
+    ConflictingBody
+}
+
+pub struct Received { kind: ReceiveKind, handled: Vec<payments.Handled> }
+
+// ── small helpers ────────────────────────────────────────────────────────────
+
+priv fn t(s: str) -> ledger_store.Param { ledger_store.Param.Text { v: s.clone() } }
+priv fn n(v: i64) -> ledger_store.Param { ledger_store.Param.Int { v } }
+priv fn u(v: u64) -> ledger_store.Param { ledger_store.Param.Int { v: v.to_i64() } }
+priv fn st(sql: str, ps: Vec<ledger_store.Param>) -> ledger_store.Stmt { ledger_store.Stmt { sql: sql.clone(), params: ps.clone() } }
+
+priv fn cell_i(r: Vec<ledger_store.Param>, i: u64) -> i64 {
+    match r[i] {
+        .Int { v } => v
+        _ => 0
+    }
+}
+
+priv fn cell_s(r: Vec<ledger_store.Param>, i: u64) -> str {
+    match r[i] {
+        .Text { v } => v.clone()
+        _ => ""
+    }
+}
+
+priv fn cell_b(r: Vec<ledger_store.Param>, i: u64) -> Vec<u8> {
+    match r[i] {
+        .Blob { v } => v.clone()
+        _ => []
+    }
+}
+
+priv fn store_err(e: ledger_store.StoreError) -> HubError { HubError.Store { e } }
+
+priv fn guard(h: Hub) -> () fails { HubError } {
+    if h.failed || ledger_store.Store.is_failed(h.s) { fail .Failed }
+}
+
+pub fn outcome_name(o: providers.Outcome) -> str {
+    match o {
+        .Applied => "applied"
+        .LateSuccess => "late_success"
+        .Duplicate => "duplicate"
+        .Stale => "stale"
+        .NeedsEarlier => "needs_earlier"
+        .Noted => "noted"
+        .DuplicateSuccess => "duplicate_success"
+        .Conflict { .. } => "conflict"
+    }
+}
+
+priv fn review_stmt(at: u64, kind: str, ref_: str, body: str) -> ledger_store.Stmt {
+    st("INSERT INTO reviews(opened_at, kind, ref, body) SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM reviews WHERE kind = ? AND ref = ?)", [u(at), t(kind), t(ref_), t(body), t(kind), t(ref_)].to_vec())
+}
+
+priv fn payment_row(p: providers.Payment, kind: str, now: u64) -> ledger_store.Stmt {
+    st("INSERT INTO payments_reg(fmt, provider, kind, id, reference, currency, amount, method, auto, created_at, mode) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [n(STEP_FMT), t(p.provider), t(kind), t(p.id), t(p.reference), t(money.Currency.code(p.currency)), n(p.amount), t(providers.Method.name(p.method)), n(if p.auto_capture { 1 } else { 0 }), u(now), t(mode.Mode.name(p.mode))].to_vec())
+}
+
+// ── open, close, rebuild ─────────────────────────────────────────────────────
+
+/// Open the ledger file (migrating an older one, with a backup) and rebuild payment state from the saved steps.
+pub fn Hub.open(path: str, hash_key: [u8; 16], cfg: HubConfig) -> Hub needs { std.sys.Fs } fails { HubError } {
+    let s = try { ledger_store.Store.open(path, hash_key)? } catch { e => fail store_err(e) }
+    let tr = payments.Tracker.with_cap(cfg.queue_cap)
+    let r = try { rebuild(mut s, mut tr)? }
+    match r {
+        .Ok(_) => Hub { s, t: tr, cfg, failed: false }
+        .Err(e) => {
+            ledger_store.Store.close(move s)
+            fail e
+        }
+    }
+}
+
+pub fn Hub.close(move h: Hub) needs { std.sys.Fs } {
+    ledger_store.Store.close(move h.s)
+}
+
+/// The ledger, for reads.
+pub fn Hub.ledger(h: Hub) -> view ledger.Ledger from { h } { ledger_store.Store.ledger(h.s) }
+
+/// Audit the ledger and its saved rows (the ledger audit and the checksum chain).
+pub fn Hub.audit(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    try { ledger_store.Store.audit(mut h.s)? } catch { e => fail store_err(e) }
+}
+
+/// A read-only query on the saved rows (reports and tests).
+pub fn Hub.query(mut h: Hub, sql: str, params: [ledger_store.Param]) -> Vec<Vec<ledger_store.Param>> needs { std.sys.Fs } fails { HubError } {
+    try { ledger_store.Store.query(mut h.s, sql, params)? } catch { e => fail store_err(e) }
+}
+
+/// Open a ledger account (kept here so a caller that holds only the Hub can set up its chart).
+pub fn Hub.open_account(mut h: Hub, key: str, code: str, currency: money.Currency, normal: ledger.Side, no_negative: bool, now: u64) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    try { ledger_store.Store.open_account(mut h.s, key, code, currency, normal, no_negative, now)? } catch { e => fail store_err(e) }
+    ()
+}
+
+pub fn Hub.waiting_count(h: Hub) -> u64 { payments.Tracker.waiting_count(h.t) }
+
+/// Our record of one payment.
+pub fn Hub.payment(h: Hub, provider: str, id: str) -> Option<providers.Payment> { payments.Tracker.get(h.t, provider, id) }
+
+pub fn Hub.payments(h: Hub) -> Vec<providers.Payment> { payments.Tracker.all(h.t) }
+
+pub fn Hub.is_failed(h: Hub) -> bool { h.failed || ledger_store.Store.is_failed(h.s) }
+
+priv fn rebuild(mut s: ledger_store.Store, mut tr: payments.Tracker) -> () needs { std.sys.Fs } fails { HubError } {
+    let steps = try { ledger_store.Store.query(mut s, "SELECT id, fmt, kind, ref, at FROM steps ORDER BY id", [])? } catch { e => fail store_err(e) }
+    for r in steps { replay_step(mut s, mut tr, r)? }
+    // the saved status of every waiting event must match what the replay left waiting
+    let rows = try { ledger_store.Store.query(mut s, "SELECT event_id, provider FROM events_in WHERE status = 'waiting'", [])? } catch { e => fail store_err(e) }
+    let waiting = payments.Tracker.waiting_events(tr)
+    let differ = rows.len() != waiting.len()
+    for w in waiting {
+        let seen = false
+        for r in rows { if cell_s(r, 0) == w.id && cell_s(r, 1) == w.provider { seen = true } }
+        if !seen { differ = true }
+    }
+    if differ {
+        try { ledger_store.Store.exec_now(mut s, [review_stmt(0, "replay_difference", "waiting-set", "after rebuilding, the events waiting for an earlier event are not the ones saved as waiting; nothing was changed, please check")])? } catch { e => fail store_err(e) }
+    }
+    ()
+}
+
+priv struct Seen { event_id: str, outcome: str, key: str, amount: i64 }
+
+priv fn seen_of(hs: Vec<payments.Handled>) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    for h in hs {
+        let key = ""
+        let amount: i64 = 0
+        if h.posting is .Some(p) { key = p.key.clone(); amount = p.amount }
+        out.push(Seen { event_id: h.event_id.clone(), outcome: outcome_name(h.outcome), key, amount })
+    }
+    out
+}
+
+/// Compare what a replayed step did with what was recorded for it.
+priv fn compare(mut s: ledger_store.Store, step: i64, at: i64, got: Vec<Seen>) -> () needs { std.sys.Fs } fails { HubError } {
+    let rec = try { ledger_store.Store.query(mut s, "SELECT e.event_id, o.outcome, o.posting_key, o.posting_amount FROM event_outcomes o JOIN events_in e ON e.ord = o.ord WHERE o.step = ? ORDER BY o.id", [n(step)])? } catch { e => fail store_err(e) }
+    let money_differs = false
+    let other_differs = rec.len() != got.len()
+    let i: u64 = 0
+    let top = if rec.len() > got.len() { rec.len() } else { got.len() }
+    while i < top {
+        let rk = ""
+        let ra: i64 = 0
+        let ro = ""
+        let rid = ""
+        let gk = ""
+        let ga: i64 = 0
+        let go = ""
+        let gid = ""
+        if i < rec.len() { rid = cell_s(rec[i], 0); ro = cell_s(rec[i], 1); rk = cell_s(rec[i], 2); ra = cell_i(rec[i], 3) }
+        if i < got.len() { gid = got[i].event_id.clone(); go = got[i].outcome.clone(); gk = got[i].key.clone(); ga = got[i].amount }
+        if rk != gk || ra != ga { money_differs = true }
+        if rid != gid || ro != go { other_differs = true }
+        i += 1
+    }
+    if money_differs { fail HubError.ReplayMismatch { step: step.to_u64() } }
+    if other_differs {
+        try { ledger_store.Store.exec_now(mut s, [review_stmt(at.to_u64(), "replay_difference", "step:${step}", "replaying step ${step} gave a different result than the one recorded (no money differs); the rebuilt state was kept, please check")])? } catch { e => fail store_err(e) }
+    }
+    ()
+}
+
+priv fn event_row(mut s: ledger_store.Store, ord: i64, step: i64) -> providers.Event needs { std.sys.Fs } fails { HubError } {
+    let rows = try { ledger_store.Store.query(mut s, "SELECT fmt, ev FROM events_in WHERE ord = ?", [n(ord)])? } catch { e => fail store_err(e) }
+    if rows.len() == 0 { fail HubError.MissingRow { step: step.to_u64() } }
+    try { decode_event(cell_i(rows[0], 0), cell_s(rows[0], 1))? } catch { _ => fail HubError.UnknownFormat { step: step.to_u64() } }
+}
+
+priv fn replay_step(mut s: ledger_store.Store, mut tr: payments.Tracker, r: Vec<ledger_store.Param>) -> () needs { std.sys.Fs } fails { HubError } {
+    let id = cell_i(r, 0)
+    let sid = id.to_u64()
+    if cell_i(r, 1) != STEP_FMT { fail HubError.UnknownFormat { step: sid } }
+    let kind = cell_s(r, 2)
+    let ref_ = cell_i(r, 3)
+    let at = cell_i(r, 4)
+    if kind == "reg" {
+        let rows = try { ledger_store.Store.query(mut s, "SELECT fmt, provider, kind, id, reference, currency, amount, method, auto, created_at, mode FROM payments_reg WHERE seq = ?", [n(ref_)])? } catch { e => fail store_err(e) }
+        if rows.len() == 0 { fail HubError.MissingRow { step: sid } }
+        let row = rows[0].clone()
+        if cell_i(row, 0) != STEP_FMT { fail HubError.UnknownFormat { step: sid } }
+        let provider = cell_s(row, 1)
+        if cell_s(row, 2) == "alias" {
+            payments.Tracker.add_alias(mut tr, provider, cell_s(row, 3), cell_s(row, 4))
+            return ()
+        }
+        let cur = try { money.Currency.from_code(cell_s(row, 5))? } catch { _ => fail HubError.UnknownFormat { step: sid } }
+        let m = mode.Mode.parse(cell_s(row, 10)) ?? fail HubError.UnknownFormat { step: sid }
+        let p0 = providers.Payment.new(cell_s(row, 3), provider, cell_s(row, 4), cur, cell_i(row, 6), providers.Method.parse(cell_s(row, 7)), cell_i(row, 8) != 0, cell_i(row, 9).to_u64())
+        let p = try { providers.Payment.in_mode(p0, m)? } catch { e => fail HubError.Mode { e } }
+        payments.Tracker.add(mut tr, p)
+        return ()
+    }
+    if kind == "ev" {
+        let ev = event_row(mut s, ref_, id)?
+        compare(mut s, id, at, seen_of(payments.Tracker.receive(mut tr, ev)))?
+        return ()
+    }
+    if kind == "retry" {
+        compare(mut s, id, at, seen_of(payments.Tracker.retry_waiting(mut tr)))?
+        return ()
+    }
+    if kind == "drop" {
+        let ev = event_row(mut s, ref_, id)?
+        payments.Tracker.drop_waiting(mut tr, ev.provider, ev.id)
+        return ()
+    }
+    fail HubError.UnknownFormat { step: sid }
+}
+
+// ── registering payments ─────────────────────────────────────────────────────
+
+priv fn commit(mut h: Hub, extras: Vec<ledger_store.Stmt>) -> () needs { std.sys.Fs } fails { HubError } {
+    match try { ledger_store.Store.exec_now(mut h.s, extras.view_of())? } {
+        .Ok(_) => ()
+        .Err(e) => {
+            h.failed = true
+            fail store_err(e)
+        }
+    }
+}
+
+/// Register one of our payments (from a create_payment or get_payment answer). Only who and how much
+/// is kept: the state itself always comes from the provider's events. Registering the same id again does nothing.
+pub fn Hub.register_payment(mut h: Hub, p: providers.Payment, now: u64) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    try { mode.Mode.require_unlocked(p.mode)? } catch { e => fail HubError.Mode { e } }
+    if payments.Tracker.get(h.t, p.provider, p.id) is .Some(_) { return () }
+    let q0 = providers.Payment.new(p.id, p.provider, p.reference, p.currency, p.amount, p.method, p.auto_capture, now)
+    let q = try { providers.Payment.in_mode(q0, p.mode)? } catch { e => fail HubError.Mode { e } }
+    register_row(mut h, q, "payment", now)?
+}
+
+/// Register a hosted checkout (a Stripe Checkout Session, a Razorpay payment link) under OUR reference.
+pub fn Hub.register_checkout(mut h: Hub, provider: str, c: providers.Checkout, now: u64) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    if payments.Tracker.get(h.t, provider, c.id) is .Some(_) { return () }
+    let q = providers.Payment.new(c.id, provider, c.reference, c.currency, c.amount, .Other, true, 0)
+    register_row(mut h, q, "checkout", 0)?
+}
+
+priv fn register_row(mut h: Hub, q: providers.Payment, kind: str, created: u64) -> () needs { std.sys.Fs } fails { HubError } {
+    let row = payment_row(q, kind, created)
+    let step = st("INSERT INTO steps(fmt, kind, ref, at) VALUES (?, 'reg', (SELECT seq FROM payments_reg WHERE provider = ? AND id = ?), ?)", [n(STEP_FMT), t(q.provider), t(q.id), u(created)].to_vec())
+    commit(mut h, [row, step].to_vec())?
+    payments.Tracker.add(mut h.t, q)
+}
+
+// ── receiving events ─────────────────────────────────────────────────────────
+
+priv fn event_row_stmt(ev: providers.Event, raw: [u8], sha: [u8; 32], now: u64) -> ledger_store.Stmt {
+    st("INSERT INTO events_in(fmt, provider, mode, event_id, received_at, occurred_at, kind, payment_id, ev, body, body_sha, status, attempts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', 0)",
+        [n(EVENT_FMT), t(ev.provider), t(mode.Mode.name(ev.mode)), t(ev.id), u(now), u(ev.occurred_at), t(providers.EventKind.name(ev.kind)), t(ev.payment_id), t(encode_event(ev)),
+         ledger_store.Param.Blob { v: raw.to_vec() }, ledger_store.Param.Blob { v: sha.to_vec() }].to_vec())
+}
+
+priv fn sha_of(raw: [u8]) -> [u8; 32] { std.crypto.sha256(raw) }
+
+/// Save and apply one verified inbound event. `raw` is the verified body exactly as received.
+/// Returns only after the transaction committed: that is the moment the caller may answer 2xx.
+pub fn Hub.receive(mut h: Hub, ev: providers.Event, raw: [u8], now: u64) -> Received needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    try { mode.Mode.require_unlocked(ev.mode)? } catch { e => fail HubError.Mode { e } }
+    if raw.len() > h.cfg.body_limit { fail .BodyTooLarge }
+    let sha = sha_of(raw)
+    let prior = try { ledger_store.Store.query(mut h.s, "SELECT body_sha FROM events_in WHERE provider = ? AND mode = ? AND event_id = ?", [t(ev.provider), t(mode.Mode.name(ev.mode)), t(ev.id)])? } catch { e => fail store_err(e) }
+    if prior.len() > 0 {
+        if cell_b(prior[0], 0) == sha.to_vec() { return Received { kind: .Duplicate, handled: [] } }
+        let hex = std.enc.hex_32(sha)
+        commit(mut h, [review_stmt(now, "event_id_reused", "${ev.provider}:${ev.id}:${hex}", "event ${ev.id} from ${ev.provider} arrived again with a DIFFERENT body than the one already applied; the new body was NOT applied. Compare the two (the first is saved), and ask the provider if this is not a mistake")].to_vec())?
+        return Received { kind: .ConflictingBody, handled: [] }
+    }
+    // a full queue never drops an event: one that would have to wait is refused so the provider sends it again
+    if payments.Tracker.is_full(h.t) && payments.Tracker.would_wait(mut h.t, ev) { fail .QueueFull }
+    let known = payments.Tracker.waiting_events(h.t)
+    known.push(ev.clone())
+    let step = st("INSERT INTO steps(fmt, kind, ref, at) VALUES (?, 'ev', (SELECT ord FROM events_in WHERE provider = ? AND mode = ? AND event_id = ?), ?)", [n(STEP_FMT), t(ev.provider), t(mode.Mode.name(ev.mode)), t(ev.id), u(now)].to_vec())
+    let lead = [event_row_stmt(ev, raw, sha, now)].to_vec()
+    let handled = payments.Tracker.receive(mut h.t, ev)
+    apply_step(mut h, known, handled, now, lead, step)?
+    Received { kind: .New, handled }
+}
+
+/// Everything one step caused, saved in one transaction with its ledger postings.
+priv fn apply_step(mut h: Hub, known: Vec<providers.Event>, handled: Vec<payments.Handled>, now: u64, lead: Vec<ledger_store.Stmt>, step: ledger_store.Stmt) -> () needs { std.sys.Fs } fails { HubError } {
+    if payments.Tracker.overflowed(h.t) {
+        h.failed = true
+        fail .QueueFull
+    }
+    let eps = endpoints_for(mut h.s)?
+    let extras: Vec<ledger_store.Stmt> = lead.clone()
+    extras.push(step.clone())
+    try { ledger_store.Store.unit_begin(mut h.s)? } catch { e => fail store_err(e) }
+    let r = try { fill_unit(mut h, known, handled, now, eps, mut extras)? }
+    match r {
+        .Err(e) => {
+            ledger_store.Store.unit_abort(mut h.s)
+            h.failed = true
+            fail e
+        }
+        .Ok(_) => ()
+    }
+    match try { ledger_store.Store.unit_commit(mut h.s, extras.view_of())? } {
+        .Ok(_) => ()
+        .Err(e) => {
+            h.failed = true
+            fail store_err(e)
+        }
+    }
+}
+
+priv fn find_event(known: Vec<providers.Event>, id: str) -> Option<providers.Event> {
+    for e in known { if e.id == id { return .Some(e.clone()) } }
+    .None
+}
+
+priv fn fill_unit(mut h: Hub, known: Vec<providers.Event>, handled: Vec<payments.Handled>, now: u64, eps: Vec<Endpoint>, mut extras: Vec<ledger_store.Stmt>) -> () needs { std.sys.Fs } fails { HubError } {
+    for hd in handled {
+        let ev = find_event(known, hd.event_id) ?? fail HubError.NotFound
+        let key = ""
+        let amount: i64 = 0
+        if hd.posting is .Some(ps) {
+            post_one(mut h.s, ps, now, ev.occurred_at)?
+            key = ps.key.clone()
+            amount = ps.amount
+        }
+        extras.push(st("INSERT INTO event_outcomes(step, ord, at, outcome, posting_key, posting_amount) VALUES ((SELECT max(id) FROM steps), (SELECT ord FROM events_in WHERE provider = ? AND mode = ? AND event_id = ?), ?, ?, ?, ?)",
+            [t(ev.provider), t(mode.Mode.name(ev.mode)), t(ev.id), u(now), t(outcome_name(hd.outcome)), t(key), n(amount)].to_vec()))
+        if hd.outcome != providers.Outcome.NeedsEarlier {
+            extras.push(st("UPDATE events_in SET status = 'applied' WHERE provider = ? AND mode = ? AND event_id = ?", [t(ev.provider), t(mode.Mode.name(ev.mode)), t(ev.id)].to_vec()))
+        }
+        if hd.review is .Some(text) { extras.push(review_stmt(now, "event", "${ev.provider}:${ev.id}", text)) }
+        if hd.outcome == providers.Outcome.Applied || hd.outcome == providers.Outcome.LateSuccess || hd.outcome == providers.Outcome.DuplicateSuccess {
+            if payments.Tracker.payment_of(mut h.t, ev) is .Some(p) { enqueue(mut extras, eps, ev, p, hd.outcome, now) }
+        }
+    }
+    ()
+}
+
+/// A ledger posting. Its time is never before the ledger's last time (the ledger's clock cannot go
+/// back), so a late event still posts; the event's own time is kept in the memo and in `events_in`.
+priv fn post_one(mut s: ledger_store.Store, ps: payments.Posting, now: u64, occurred: u64) -> () needs { std.sys.Fs } fails { HubError } {
+    let es = try { payments.Posting.entries(ps, ledger_store.Store.ledger(s))? } catch { e => fail HubError.Ledger { e } }
+    let last = ledger.Ledger.last_time(ledger_store.Store.ledger(s))
+    let at = if now > last { now } else { last }
+    let memo = payments.fit_memo("${ps.memo} [event time ${occurred}]")
+    try { ledger_store.Store.post(mut s, ps.key, es.view_of(), memo, at)? } catch { e => fail store_err(e) }
+    ()
+}
+
+// ── events that are not applied to a payment ─────────────────────────────────
+
+/// Save a verified event that is not applied to a payment: a kind we deliberately do not use
+/// (`Ignored`) or one we do not understand (`Unrecognized`, which also opens a review). Saved under
+/// the checksum of its body, so the same body twice is one row.
+pub fn Hub.record_other(mut h: Hub, provider: str, parsed: providers.Parsed, raw: [u8], now: u64) -> ReceiveKind needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    if raw.len() > h.cfg.body_limit { fail .BodyTooLarge }
+    let sha = sha_of(raw)
+    let id = "sha:${std.enc.hex_32(sha)}"
+    let what = ""
+    let status = "ignored_kind"
+    match parsed {
+        .Ignored { what: w } => { what = w.clone() }
+        .Unrecognized { u: un } => { what = "${un.what}: ${un.value} (${un.object_id})"; status = "unrecognized" }
+        .Event { .. } => fail HubError.NotFound
+    }
+    let have = try { ledger_store.Store.query(mut h.s, "SELECT ord FROM events_in WHERE provider = ? AND mode = 'test' AND event_id = ?", [t(provider), t(id)])? } catch { e => fail store_err(e) }
+    if have.len() > 0 { return .Duplicate }
+    let row = st("INSERT INTO events_in(fmt, provider, mode, event_id, received_at, occurred_at, kind, payment_id, ev, body, body_sha, status, attempts) VALUES (?, ?, 'test', ?, ?, 0, ?, '', '', ?, ?, ?, 0)",
+        [n(EVENT_FMT), t(provider), t(id), u(now), t(what), ledger_store.Param.Blob { v: raw.to_vec() }, ledger_store.Param.Blob { v: sha.to_vec() }, t(status)].to_vec())
+    let extras: Vec<ledger_store.Stmt> = [row].to_vec()
+    if status == "unrecognized" { extras.push(review_stmt(now, "unrecognized", "${provider}:${id}", "an event we do not understand arrived and was saved but NOT applied: ${what}")) }
+    commit(mut h, extras)?
+    .New
+}

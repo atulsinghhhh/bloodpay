@@ -1,0 +1,49 @@
+namespace events
+
+// The saved form of an event is frozen: testdata/golden_events_v1.txt holds rows exactly as format 1
+// wrote them. If a code change makes any of them unreadable or changes how they are written, this
+// fails: bump EVENT_FMT and keep reading the old one instead.
+
+priv fn sample() -> providers.Event {
+    providers.Event { id: "evt|1%\n", provider: "stripe", kind: .RefundSucceeded, payment_id: "pi_1", refund_id: "re_1", dispute_id: "", amount: 4200, currency: money.Currency.INR, occurred_at: 1700000123, code: "", attempt_id: "ch_1", reference: "ORD\r|7", mode: mode.Mode.Test }
+}
+
+test "codec: an event survives encoding with | % and line breaks inside fields" {
+    let e = sample()
+    let text = encode_event(e)
+    assert !text.contains("\n") && !text.contains("\r")
+    assert decode_event(EVENT_FMT, text)? == e
+}
+
+test "codec: a format this code does not know is refused, and a damaged row is never guessed at" {
+    let text = encode_event(sample())
+    assert try { decode_event(2, text)? } is .Err(CodecError.UnknownFormat)
+    assert try { decode_event(0, text)? } is .Err(CodecError.UnknownFormat)
+    assert try { decode_event(1, "a|b|c")? } is .Err(CodecError.Malformed)
+    assert try { decode_event(1, text.replace("refund.succeeded", "refund.mystery"))? } is .Err(CodecError.Malformed)
+    assert try { decode_event(1, text.replace("INR", "ZZZ"))? } is .Err(CodecError.Malformed)
+    assert try { decode_event(1, text.replace("4200", "42x0"))? } is .Err(CodecError.Malformed)
+    assert try { decode_event(1, text.replace("%0D", "%0"))? } is .Err(CodecError.Malformed)
+    assert try { decode_event(1, text.replace("ch_1", "%zz"))? } is .Err(CodecError.Malformed)
+}
+
+test "golden file: rows written by format 1 still decode, and encode back to the same text" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read("pkg/events/testdata/golden_events_v1.txt")?
+        let text = std.bytes.Bytes.from_vec(raw).to_str() ?? ""
+        let n: u64 = 0
+        for line in std.text.lines(text) {
+            if line.len() == 0 { continue }
+            let e = decode_event(1, line)?
+            assert encode_event(e) == line
+            n += 1
+        }
+        assert n == 4
+        // spot checks: the fields land where the format says
+        let l = std.text.lines(text)
+        let e2 = decode_event(1, l[1])?
+        assert e2.reference == "ref|with|pipes%" && e2.refund_id == "re_9" && e2.amount == 5000 && e2.currency == money.Currency.USD
+        let e4 = decode_event(1, l[3])?
+        assert e4.code == "card\ndeclined" && e4.kind == providers.EventKind.PaymentFailed
+    }
+}

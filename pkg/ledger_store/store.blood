@@ -17,7 +17,11 @@ namespace ledger_store
 // Nothing in this package ever updates or deletes a journal row.
 
 /// Format of the file layout and of the chain (not the record encoding, which has its own).
-pub const FILE_FORMAT: u64 = 1
+pub const FILE_FORMAT: u64 = 2
+
+/// The oldest format this code opens (and migrates). Format 1 = ledger only; format 2 adds the tables
+/// for registered payments, stored events, reviews and the outbox (see `schema_v2`).
+priv const OLDEST_FORMAT: u64 = 1
 
 @derive(Copy, Eq, Show)
 pub enum StoreError {
@@ -33,6 +37,10 @@ pub enum StoreError {
     DbCorrupt
     /// The durability settings did not take effect, so the store refuses to run.
     NoDurability
+    /// Moving an older file to the current format failed (the file is unchanged; a backup exists).
+    MigrationFailed
+    /// A unit of work is already open, or none is.
+    NestedUnit
     /// Live mode is locked (mode.LIVE_UNLOCKED).
     LiveLocked
     /// The file belongs to the other mode: test and live data never mix (SPEC rule 9).
@@ -61,6 +69,9 @@ pub struct Store {
     priv next_cmd: u64
     priv chain: [u8; 32]
     priv failed: bool
+    /// True between `unit_begin` and `unit_commit`: commands then do not save by themselves.
+    priv in_unit: bool
+    priv path: str
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
@@ -140,20 +151,102 @@ priv fn configure(mut db: bsqlite.Database, fast: bool) -> () needs { std.sys.Fs
     if one_text(mut db, "PRAGMA journal_mode")? != "wal" { fail .NoDurability }
 }
 
+/// The tables added in format 2. Each statement is idempotent (`IF NOT EXISTS`).
+///   payments_reg      payments and checkouts registered by the caller (a skeleton in state `created`)
+///   events_in         every distinct provider event received (raw verified body, its sha256, status)
+///   steps             the ORDERED log of everything that changed derived state (a payment registered, an
+///                     event received, a retry pass, a re-queue): replaying it rebuilds that state exactly
+///   event_outcomes    what each step did to each event (Applied, Duplicate, NeedsEarlier ... and the posting)
+///   reviews, review_resolutions   things a human must look at, and how each was closed (append-only)
+///   endpoints, outbox, outbox_attempts   outgoing webhooks: where, what, and every delivery attempt
+/// Every row that is replayed carries `fmt`, the version of its encoding, so a later code change can
+/// still read it (or refuse it clearly). `journal` is never updated or deleted; `events_in.status`,
+/// `outbox` state and `endpoints` counters are caches that may be updated.
+pub fn schema_v2() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS payments_reg(seq INTEGER PRIMARY KEY AUTOINCREMENT, fmt INTEGER NOT NULL, provider TEXT NOT NULL, kind TEXT NOT NULL, id TEXT NOT NULL, reference TEXT NOT NULL, currency TEXT NOT NULL, amount INTEGER NOT NULL, method TEXT NOT NULL, auto INTEGER NOT NULL, created_at INTEGER NOT NULL, mode TEXT NOT NULL, UNIQUE(provider, id))"
+        "CREATE TABLE IF NOT EXISTS events_in(ord INTEGER PRIMARY KEY AUTOINCREMENT, fmt INTEGER NOT NULL, provider TEXT NOT NULL, mode TEXT NOT NULL, event_id TEXT NOT NULL, received_at INTEGER NOT NULL, occurred_at INTEGER NOT NULL, kind TEXT NOT NULL, payment_id TEXT NOT NULL, ev TEXT NOT NULL, body BLOB NOT NULL, body_sha BLOB NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL, UNIQUE(provider, mode, event_id))"
+        "CREATE TABLE IF NOT EXISTS steps(id INTEGER PRIMARY KEY AUTOINCREMENT, fmt INTEGER NOT NULL, kind TEXT NOT NULL, ref INTEGER NOT NULL, at INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS event_outcomes(id INTEGER PRIMARY KEY AUTOINCREMENT, step INTEGER NOT NULL, ord INTEGER NOT NULL, at INTEGER NOT NULL, outcome TEXT NOT NULL, posting_key TEXT NOT NULL, posting_amount INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS reviews(id INTEGER PRIMARY KEY AUTOINCREMENT, opened_at INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, body TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS review_resolutions(id INTEGER PRIMARY KEY AUTOINCREMENT, review_id INTEGER NOT NULL, at INTEGER NOT NULL, how TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT NOT NULL, mode TEXT NOT NULL, enabled INTEGER NOT NULL, paused_until INTEGER NOT NULL, fails INTEGER NOT NULL, filter TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, fmt INTEGER NOT NULL, event_id TEXT NOT NULL, endpoint TEXT NOT NULL, type TEXT NOT NULL, payload BLOB NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL, series INTEGER NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL, last_error TEXT NOT NULL, UNIQUE(event_id, endpoint))"
+        "CREATE TABLE IF NOT EXISTS outbox_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, outbox_id INTEGER NOT NULL, series INTEGER NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, status INTEGER NOT NULL, error TEXT NOT NULL)"
+    ].to_vec()
+}
+
+priv fn create_v2(mut d: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
+    for sql in schema_v2() { bsqlite.Database.exec(mut d, sql)? }
+    ()
+}
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    match try { one_int(mut db, "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = '${name}'")? } {
+        .Ok(n) => n > 0
+        .Err(_) => false
+    }
+}
+
 priv fn init_schema(mut db: bsqlite.Database, m: mode.Mode) -> () needs { std.sys.Fs } fails { StoreError } {
+    let fresh = !table_exists(mut db, "meta")
     // BEGIN IMMEDIATE takes the write lock now (and, with exclusive locking, keeps it): a second
-    // process that gets here later is refused.
+    // process that gets here later is refused. A NEW file is created directly in the current format.
     try {
         bsqlite.Database.transaction_immediate(mut db, { mut d =>
             bsqlite.Database.exec(mut d, "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v)")?
             bsqlite.Database.exec(mut d, "CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY, cmd INTEGER NOT NULL, idx INTEGER NOT NULL, n INTEGER NOT NULL, payload BLOB NOT NULL, chain BLOB NOT NULL)")?
             bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('magic', 'bloodpay-ledger')")?
-            bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('format', ${FILE_FORMAT})")?
+            if fresh {
+                bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('format', ${FILE_FORMAT})")?
+                create_v2(mut d)?
+            }
             // a file created before modes existed holds test data: the first open under Test records that
             bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('mode', '${mode.Mode.name(m)}')")?
             ()
         })?
     } catch { e => fail map_db(e) }
+}
+
+/// Copy the (checkpointed) database file to `<path>.format1.bak` (or `.1`, `.2`... if that exists),
+/// flush it, and read it back to make sure the copy is complete. Returns the backup's path.
+priv fn backup_file(mut db: bsqlite.Database, path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    // fold the write-ahead log into the main file so the copy is the whole database
+    let _cp = try { bsqlite.Database.query(mut db, "PRAGMA wal_checkpoint(TRUNCATE)")? }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail .MigrationFailed }
+    let target = "${path}.format1.bak"
+    let n: u64 = 0
+    while (std.sys.Fs.exists(target) ?? true) && n < 1000 {
+        n += 1
+        target = "${path}.format1.bak.${n}"
+    }
+    if n >= 1000 { fail .MigrationFailed }
+    try { std.sys.Fs.write(target, bytes)? } catch { _ => fail .MigrationFailed }
+    // flush the copy to disk, then check it reads back identical
+    let fd = try { std.sys.Fs.open(target, std.sys.OpenHow.ReadWrite)? } catch { _ => fail .MigrationFailed }
+    let synced = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? }
+    std.sys.Fs.close_quiet(move fd)
+    if synced is .Err(_) { fail .MigrationFailed }
+    let back = try { std.sys.Fs.read(target)? } catch { _ => fail .MigrationFailed }
+    if back != bytes { fail .MigrationFailed }
+    target
+}
+
+/// Bring an older file to the current format. Format 1 -> 2: BACK UP the file first, then create the
+/// new tables and set the format in ONE transaction (so a crash leaves the old file or the new one,
+/// never half; the ledger journal is not touched either way). A format newer than this code knows is refused.
+priv fn prepare_format(mut db: bsqlite.Database, path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let f = one_int(mut db, "SELECT v FROM meta WHERE k = 'format'")?.to_u64()
+    if f == FILE_FORMAT { return }
+    if f < OLDEST_FORMAT || f > FILE_FORMAT { fail .BadFormat }
+    backup_file(mut db, path)?
+    try {
+        bsqlite.Database.transaction_immediate(mut db, { mut d =>
+            create_v2(mut d)?
+            bsqlite.Database.exec(mut d, "UPDATE meta SET v = ${FILE_FORMAT} WHERE k = 'format'")?
+            ()
+        })?
+    } catch { _ => fail .MigrationFailed }
 }
 
 priv fn check_meta(mut db: bsqlite.Database, m: mode.Mode) -> () needs { std.sys.Fs } fails { StoreError } {
@@ -257,17 +350,18 @@ pub fn Store.open_unsafe_fast(path: str, hash_key: [u8; 16]) -> Store needs { st
 priv fn Store.open_inner(path: str, hash_key: [u8; 16], fast: bool, m: mode.Mode) -> Store needs { std.sys.Fs } fails { StoreError } {
     try { mode.Mode.require_unlocked(m)? } catch { mode.ModeError.LiveLocked => fail .LiveLocked }
     let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail map_db(e) }
-    let ok = try { Store.start(mut db, hash_key, fast, m)? } catch { e => {
+    let ok = try { Store.start(mut db, path, hash_key, fast, m)? } catch { e => {
         bsqlite.Database.close(move db)
         fail e
     } }
-    Store { db: move db, l: move ok.0, next_seq: ok.1, next_cmd: ok.2, chain: ok.3, failed: false }
+    Store { db: move db, l: move ok.0, next_seq: ok.1, next_cmd: ok.2, chain: ok.3, failed: false, in_unit: false, path: path.clone() }
 }
 
-priv fn Store.start(mut db: bsqlite.Database, hash_key: [u8; 16], fast: bool, m: mode.Mode) -> (ledger.Ledger, u64, u64, [u8; 32]) needs { std.sys.Fs } fails { StoreError } {
+priv fn Store.start(mut db: bsqlite.Database, path: str, hash_key: [u8; 16], fast: bool, m: mode.Mode) -> (ledger.Ledger, u64, u64, [u8; 32]) needs { std.sys.Fs } fails { StoreError } {
     bsqlite.Database.set_busy_timeout(mut db, std.time.millis(0))
     configure(mut db, fast)?
     init_schema(mut db, m)?
+    prepare_format(mut db, path)?
     check_meta(mut db, m)?
     if one_text(mut db, "PRAGMA integrity_check")? != "ok" { fail .DbCorrupt }
     let l = try { ledger.Ledger.new_streaming_with_mode(hash_key, m)? } catch { mode.ModeError.LiveLocked => fail .LiveLocked }
@@ -299,9 +393,43 @@ priv fn guard(s: Store) -> () fails { StoreError } {
 
 /// Save every record the ledger has pending, as ONE command group in ONE transaction. Returns
 /// only after the commit succeeded. On any failure the store marks itself failed.
-priv fn settle(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
+/// A value for a SQL parameter or a column read back.
+@derive(Eq, Show)
+pub enum Param {
+    Int { v: i64 }
+    Text { v: str }
+    Blob { v: Vec<u8> }
+    Null
+}
+
+/// One extra statement to run in the same transaction as the ledger records (an INSERT or UPDATE).
+@derive(Eq, Show)
+pub struct Stmt { sql: str, params: Vec<Param> }
+
+priv fn to_val(p: Param) -> bsqlite.OwnedVal {
+    match p {
+        .Int { v } => bsqlite.OwnedVal.Int(v)
+        .Text { v } => bsqlite.OwnedVal.text(v)
+        .Blob { v } => bsqlite.OwnedVal.blob(v.view_of())
+        .Null => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn from_val(v: bsqlite.OwnedVal) -> Param {
+    if bsqlite.OwnedVal.as_i64(v) is .Some(i) { return Param.Int { v: i } }
+    match v {
+        .Text(t) => Param.Text { v: std.bytes.Bytes.from_vec(t.clone()).to_str() ?? "" }
+        .Blob(b) => Param.Blob { v: b.clone() }
+        _ => Param.Null
+    }
+}
+
+/// Save the ledger's pending records AND `extras` in ONE transaction. A command group is written only
+/// if there are records; the extras run after the journal rows, inside the same transaction. On any
+/// failure nothing is saved and the store marks itself failed (memory is ahead of disk).
+priv fn settle_with(mut s: Store, extras: [Stmt]) -> () needs { std.sys.Fs } fails { StoreError } {
     let recs = ledger.Ledger.pending(s.l)
-    if recs.len() == 0 { return }
+    if recs.len() == 0 && extras.len() == 0 { return }
     let n = recs.len()
     let seq = s.next_seq
     let cmd = s.next_cmd
@@ -327,6 +455,11 @@ priv fn settle(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
                     bsqlite.OwnedVal.blob(chains[i])
                 ])?
             }
+            for x in extras {
+                let ps: Vec<bsqlite.OwnedVal> = []
+                for p in x.params { ps.push(to_val(p)) }
+                bsqlite.Database.exec_params(mut d, x.sql, ps.view_of())?
+            }
             ()
         })?
     } catch { _ => {
@@ -334,10 +467,17 @@ priv fn settle(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
         fail .Disk
     } }
     res
-    s.next_seq = seq + n
-    s.next_cmd = cmd + 1
-    s.chain = chain
+    if n > 0 {
+        s.next_seq = seq + n
+        s.next_cmd = cmd + 1
+        s.chain = chain
+    }
     ledger.Ledger.mark_saved(mut s.l)
+}
+
+priv fn settle(mut s: Store) -> () needs { std.sys.Fs } fails { StoreError } {
+    if s.in_unit { return }
+    settle_with(mut s, [])?
 }
 
 /// Turn the ledger's answer into the store's: save what it produced first (a refused command can
@@ -407,6 +547,63 @@ pub fn Store.void_hold(mut s: Store, key: str, hold_id: u64, now: u64) -> ledger
     guard(s)?
     let r = try { ledger.Ledger.void_hold(mut s.l, key, hold_id, now)? }
     finish(mut s, r)?
+}
+
+// ── units of work ────────────────────────────────────────────────────────────
+//
+// Between `unit_begin` and `unit_commit` the ledger commands run in memory and save NOTHING; the commit
+// writes their records AND the given extra statements (stored events, outcomes, reviews, outbox rows...)
+// in one transaction, and only then may the caller acknowledge anything. If the commit fails the store
+// is marked failed (D25) and the caller must reopen it. A command the ledger REFUSES inside a unit
+// changes nothing (except hold expiries it caused, which are saved at the commit).
+
+pub fn Store.unit_begin(mut s: Store) -> () fails { StoreError } {
+    guard(s)?
+    if s.in_unit { fail .NestedUnit }
+    s.in_unit = true
+}
+
+pub fn Store.unit_commit(mut s: Store, extras: [Stmt]) -> () needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    if !s.in_unit { fail .NestedUnit }
+    s.in_unit = false
+    settle_with(mut s, extras)?
+}
+
+/// Give up an open unit WITHOUT saving: the in-memory ledger may be ahead of disk, so the store is
+/// marked failed and must be reopened. (Use only when the caller cannot continue.)
+pub fn Store.unit_abort(mut s: Store) {
+    s.in_unit = false
+    s.failed = true
+}
+
+/// A read-only query (a SELECT) returning typed rows.
+pub fn Store.query(mut s: Store, sql: str, params: [Param]) -> Vec<Vec<Param>> needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    let ps: Vec<bsqlite.OwnedVal> = []
+    for p in params { ps.push(to_val(p)) }
+    let rs = try { bsqlite.Database.query_params(mut s.db, sql, ps.view_of())? } catch { e => fail map_db(e) }
+    let out: Vec<Vec<Param>> = []
+    for r in rs.rows {
+        let row: Vec<Param> = []
+        for v in r.vals { row.push(from_val(v)) }
+        out.push(move row)
+    }
+    out
+}
+
+/// Statements that change data run through a unit (`unit_commit`), never directly, so every change is
+/// atomic with the ledger. This runs ONE statement as its own transaction for callers with no ledger
+/// change (for example recording a delivery attempt).
+pub fn Store.exec_now(mut s: Store, extras: [Stmt]) -> () needs { std.sys.Fs } fails { StoreError } {
+    guard(s)?
+    if s.in_unit { fail .NestedUnit }
+    settle_with(mut s, extras)?
+}
+
+/// The file format in force (2 after migration).
+pub fn Store.format(mut s: Store) -> u64 needs { std.sys.Fs } fails { StoreError } {
+    one_int(mut s.db, "SELECT v FROM meta WHERE k = 'format'")?.to_u64()
 }
 
 /// Expire every due hold and save the expiries. Returns how many expired. (The server will call

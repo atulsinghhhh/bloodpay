@@ -1,0 +1,4 @@
+evt_100|razorpay|payment.captured|order_X|||250000|INR|1700000100||pay_Y|ORD-1|test
+evt_101|stripe|refund.succeeded|pi_3Abc|re_9||5000|USD|1700000200||ch_1|ref%7Cwith%7Cpipes%25|test
+evt_102|razorpay|dispute.lost|pay_Z||dp_7|1000|INR|1700000300||||test
+evt_103|stripe|payment.failed|pi_1|||999|INR|1700000400|card%0Adeclined|||test

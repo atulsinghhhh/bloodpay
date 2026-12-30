@@ -87,3 +87,39 @@ pub fn finish(status: u16, headers: Vec<providers.Header>, body: Vec<u8>) -> Htt
     }
     HttpResponse { status, headers: headers.clone(), body: body.clone() }
 }
+
+// ── the outbound transport (webhooks we SEND) ────────────────────────────────
+
+/// Delivery to endpoints other people registered. Every request is checked with `outbound_url_problem`
+/// first; there are no redirects, no credentials, a time limit and a response size limit. Provide it
+/// above a `SafeLookup` so resolved addresses are checked too.
+pub layer Outbound(policy: OutboundPolicy): Http needs { http.Client } {
+    fn send(req: HttpRequest) -> HttpResponse fails { TransportError } {
+        if outbound_url_problem(req.url, policy) is .Some(why) { fail TransportError.NotSent { why } }
+        if req.auth is .Some(_) { fail TransportError.NotSent { why: "outbound requests carry no credentials" } }
+        let m = method_of(req.method) ?? http.Method.Post
+        if req.method != "POST" { fail TransportError.NotSent { why: "outbound requests are POST only" } }
+        let hs = http.ClientHeaders.new()
+        for h in req.headers {
+            try { http.ClientHeaders.append(mut hs, h.name, h.value)? } catch { _ => fail TransportError.NotSent { why: "invalid header" } }
+        }
+        let body = if req.body.len() == 0 { http.ClientBody.Empty } else { http.ClientBody.Bytes { data: req.body.clone() } }
+        let secs = policy.timeout_ms
+        let cr = http.ClientRequest {
+            method: m, url: req.url.clone(), headers: hs, body
+            timeout: http.ClientTimeout { connect_ms: if secs > 5000 { 5000 } else { secs }, headers_ms: secs, total_ms: secs, idle_ms: secs }
+            max_response_bytes: policy.max_response
+        }
+        let r = try { http.Client.execute(cr)? }
+        match r {
+            .Ok(resp) => finish(resp.status, to_headers(resp.headers), resp.body.clone())?
+            .Err(e) => match e {
+                .Response { status, headers, body, kind, .. } => {
+                    if kind is .BodyTooLarge { .. } { fail TransportError.TooLarge }
+                    finish(status, to_headers(headers), body.clone())?
+                }
+                _ => fail classify_error(e)
+            }
+        }
+    }
+}

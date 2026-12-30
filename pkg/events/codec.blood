@@ -1,0 +1,76 @@
+namespace events
+
+// The saved form of an event. Every saved row carries a FORMAT number (`EVENT_FMT`), so a later code
+// change can still read old rows, and a row from a newer format is refused instead of guessed at.
+// Fields are joined with `|`; `%`, `|` and line breaks inside a field are written as %25, %7C, %0A, %0D.
+// tests/golden_events.txt holds rows written by this code; a test decodes them, so changing the
+// format without bumping `EVENT_FMT` fails a test.
+
+pub const EVENT_FMT: i64 = 1
+
+@derive(Copy, Eq, Show)
+pub enum CodecError { UnknownFormat, Malformed }
+
+priv fn esc(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 37 { o.push_str("%25") } else if b == 124 { o.push_str("%7C") } else if b == 10 { o.push_str("%0A") } else if b == 13 { o.push_str("%0D") } else { o.push_byte(b) }
+    }
+    o.to_str() ?? ""
+}
+
+priv fn unesc(s: str) -> str fails { CodecError } {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 {
+            if i + 2 >= s.len() { fail .Malformed }
+            let hi = std.enc.hex_nibble(s.byte(i + 1))
+            let lo = std.enc.hex_nibble(s.byte(i + 2))
+            if hi is .None || lo is .None { fail .Malformed }
+            o.push_byte(((hi ?? 0) << 4) | (lo ?? 0))
+            i += 3
+        } else {
+            o.push_byte(b)
+            i += 1
+        }
+    }
+    o.to_str() ?? ""
+}
+
+/// The saved text of an event (format `EVENT_FMT`).
+pub fn encode_event(e: providers.Event) -> str {
+    let f: Vec<str> = [
+        esc(e.id), esc(e.provider), providers.EventKind.name(e.kind), esc(e.payment_id), esc(e.refund_id), esc(e.dispute_id)
+        "${e.amount}", money.Currency.code(e.currency), "${e.occurred_at}", esc(e.code), esc(e.attempt_id), esc(e.reference), mode.Mode.name(e.mode)
+    ].to_vec()
+    let o = std.bytes.Bytes.with_capacity(128)
+    let first = true
+    for x in f {
+        if !first { o.push_str("|") }
+        first = false
+        o.push_str(x)
+    }
+    o.to_str() ?? ""
+}
+
+priv fn num(s: str) -> u64 fails { CodecError } {
+    try { std.text.parse_u64(s)? } catch { _ => fail .Malformed }
+}
+
+/// Read a saved event. A format other than the ones this code knows is `UnknownFormat`.
+pub fn decode_event(fmt: i64, text: str) -> providers.Event fails { CodecError } {
+    if fmt != 1 { fail .UnknownFormat }
+    let p = std.text.split(text, "|")
+    if p.len() != 13 { fail .Malformed }
+    let kind = providers.EventKind.parse(p[2]) ?? fail .Malformed
+    let cur = try { money.Currency.from_code(p[7])? } catch { _ => fail .Malformed }
+    let m = mode.Mode.parse(p[12]) ?? fail .Malformed
+    let amount = if p[6].starts_with("-") { 0 - num(p[6][1..p[6].len()])?.to_i64() } else { num(p[6])?.to_i64() }
+    providers.Event {
+        id: unesc(p[0])?, provider: unesc(p[1])?, kind, payment_id: unesc(p[3])?, refund_id: unesc(p[4])?, dispute_id: unesc(p[5])?
+        amount, currency: cur, occurred_at: num(p[8])?, code: unesc(p[9])?, attempt_id: unesc(p[10])?, reference: unesc(p[11])?, mode: m
+    }
+}

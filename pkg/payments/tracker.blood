@@ -9,9 +9,64 @@ pub struct Tracker {
     priv waiting: Vec<providers.Event>
     /// provider object ids that mean one of our payments: (provider, their id, our payment id).
     priv aliases: Vec<(str, str, str)>
+    /// Most events that may wait at once. A full queue never drops an event: `would_wait` lets the
+    /// caller refuse the one that would not fit, so the provider sends it again.
+    priv cap: u64
+    /// Set if an event had to wait while the queue was full (a caller that did not check `would_wait`).
+    priv overflowed: bool
 }
 
-pub fn Tracker.new() -> Tracker { Tracker { payments: [], waiting: [], aliases: [] } }
+/// The default limit on waiting events.
+pub const WAITING_CAP: u64 = 10000
+
+pub fn Tracker.new() -> Tracker { Tracker { payments: [], waiting: [], aliases: [], cap: WAITING_CAP, overflowed: false } }
+
+pub fn Tracker.with_cap(cap: u64) -> Tracker { Tracker { payments: [], waiting: [], aliases: [], cap, overflowed: false } }
+
+pub fn Tracker.is_full(t: Tracker) -> bool { t.waiting.len() >= t.cap }
+
+pub fn Tracker.overflowed(t: Tracker) -> bool { t.overflowed }
+
+pub fn Tracker.payment_count(t: Tracker) -> u64 { t.payments.len() }
+
+/// Our payments, in registration order.
+pub fn Tracker.all(t: Tracker) -> Vec<providers.Payment> { t.payments.clone() }
+
+/// The events now waiting, oldest first.
+pub fn Tracker.waiting_events(t: Tracker) -> Vec<providers.Event> { t.waiting.clone() }
+
+/// Learn that the provider's object `their_id` is our payment `ours` (found by asking the provider).
+pub fn Tracker.add_alias(mut t: Tracker, provider: str, their_id: str, ours: str) {
+    for a in t.aliases { if a.0 == provider && a.1 == their_id { return } }
+    t.aliases.push((provider.clone(), their_id.clone(), ours.clone()))
+}
+
+/// Stop holding an event (it was marked stuck or ignored). True if it was waiting.
+pub fn Tracker.drop_waiting(mut t: Tracker, provider: str, event_id: str) -> bool {
+    let keep: Vec<providers.Event> = []
+    let found = false
+    for w in t.waiting {
+        if w.provider == provider && w.id == event_id { found = true } else { keep.push(w.clone()) }
+    }
+    t.waiting = keep
+    found
+}
+
+/// Is this event about a payment we know (directly, by alias, by attempt or by reference)?
+pub fn Tracker.knows(mut t: Tracker, ev: providers.Event) -> bool {
+    let e = Tracker.resolve(mut t, ev)
+    index_of(t, e.provider, e.payment_id) is .Some(_)
+}
+
+/// Would this event have to wait (its payment is unknown, or it needs an earlier event)? Changes nothing
+/// but what we learn about names.
+pub fn Tracker.would_wait(mut t: Tracker, ev: providers.Event) -> bool {
+    let e = Tracker.resolve(mut t, ev)
+    let at = index_of(t, e.provider, e.payment_id)
+    if at is .None { return true }
+    let copy = t.payments[at ?? 0].clone()
+    handle(mut copy, e).outcome == providers.Outcome.NeedsEarlier
+}
 
 /// Register a payment from a provider response (create_payment, get_payment or find_payment).
 /// Registering the same id again is ignored.
@@ -48,7 +103,15 @@ pub fn Tracker.receive(mut t: Tracker, ev: providers.Event) -> Vec<Handled> {
     let first = Tracker.one(mut t, ev)
     let progressed = first.outcome == providers.Outcome.Applied || first.outcome == providers.Outcome.LateSuccess
     out.push(first)
-    // keep retrying the waiting events while something new gets applied
+    if progressed { for h in Tracker.retry_waiting(mut t) { out.push(h.clone()) } }
+    out
+}
+
+/// Try every waiting event again, repeating while one of them gets applied. Returns what happened to
+/// the ones that were no longer waiting.
+pub fn Tracker.retry_waiting(mut t: Tracker) -> Vec<Handled> {
+    let out: Vec<Handled> = []
+    let progressed = true
     while progressed {
         progressed = false
         let still: Vec<providers.Event> = []
@@ -112,5 +175,12 @@ priv fn Tracker.resolve(mut t: Tracker, ev: providers.Event) -> providers.Event 
 
 priv fn Tracker.park(mut t: Tracker, ev: providers.Event) {
     for w in t.waiting { if w.id == ev.id { return } }
+    if t.waiting.len() >= t.cap { t.overflowed = true; return }
     t.waiting.push(ev.clone())
+}
+
+/// Our payment an event is about (directly, by alias, by attempt or by reference), if we know it.
+pub fn Tracker.payment_of(mut t: Tracker, ev: providers.Event) -> Option<providers.Payment> {
+    let e = Tracker.resolve(mut t, ev)
+    Tracker.get(t, e.provider, e.payment_id)
 }

@@ -1,0 +1,328 @@
+namespace events
+
+// Hub tests on real files in a temporary directory.
+
+priv fn hk() -> [u8; 16] { [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4] }
+priv fn inr() -> money.Currency { money.Currency.INR }
+
+priv fn ev(id: str, kind: providers.EventKind, pid: str, amount: i64, at: u64) -> providers.Event {
+    providers.Event { id: id.clone(), provider: "sim", kind, payment_id: pid.clone(), refund_id: "", dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
+}
+
+priv fn rev(id: str, pid: str, rid: str, amount: i64, at: u64) -> providers.Event {
+    let e = ev(id, .RefundSucceeded, pid, amount, at)
+    e.refund_id = rid.clone()
+    e
+}
+
+priv fn pay(id: str, reference: str) -> providers.Payment {
+    providers.Payment.new(id, "sim", reference, inr(), 1000, .Upi, true, 1)
+}
+
+priv fn raw(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// Open a hub; a new file gets the chart of accounts.
+priv fn start(path: str, cfg: HubConfig) -> Hub needs { std.sys.Fs } fails { HubError } {
+    let h = Hub.open(path, hk(), cfg)?
+    let r = try { chart(mut h)? }
+    match r {
+        .Ok(_) => h
+        .Err(e) => {
+            Hub.close(move h)
+            fail e
+        }
+    }
+}
+
+priv fn chart(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    if ledger.Ledger.account_count(Hub.ledger(h)) == 0 {
+        for a in payments.accounts_for("sim", inr()) {
+            Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+        }
+    }
+    ()
+}
+
+priv fn count(mut h: Hub, sql: str) -> i64 needs { std.sys.Fs } fails { HubError } {
+    match Hub.query(mut h, sql, [])?[0][0] {
+        .Int { v } => v
+        _ => -1
+    }
+}
+
+priv fn bal(h: Hub, code: str) -> i64 {
+    match try { ledger.Ledger.account_by_code(Hub.ledger(h), code)? } {
+        .Ok(a) => ledger.Ledger.raw_balance(Hub.ledger(h), a.id) ?? -999999
+        .Err(_) => -999999
+    }
+}
+
+priv fn std_cfg() -> HubConfig { HubConfig.standard() }
+
+/// Run `body` on a hub over a fresh file in a temporary directory, closing the hub on every path.
+priv fn tmp_path(d: std.test.TempDir) -> str { "${std.test.TempDir.path(d)}/hub.db" }
+
+// ── the basic flow, restart, duplicates ──────────────────────────────────────
+
+priv fn t_flow(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { flow_body(mut h)? }
+    let before = Hub.payment(h, "sim", "pay_1")
+    Hub.close(move h)
+    r?
+    // restart: the same state, rebuilt from the saved steps
+    let h2 = start(path, std_cfg())?
+    let r2 = try { after_restart(mut h2, before ?? pay("x", "x"))? }
+    Hub.close(move h2)
+    r2?
+}
+
+priv fn flow_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    // registering again changes nothing
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 6)?
+    assert count(mut h, "SELECT count(*) FROM payments_reg")? == 1
+    let c = Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("body-1"), 100)?
+    assert c.kind == ReceiveKind.New && c.handled.len() == 1 && c.handled[0].outcome == providers.Outcome.Applied
+    assert bal(h, "asset:provider_receivable:sim:INR") == 1000 && bal(h, "income:sales:INR") == 0 - 1000
+    let r = Hub.receive(mut h, rev("e2", "pay_1", "rf_1", 300, 110), raw("body-2"), 120)?
+    assert r.handled[0].outcome == providers.Outcome.Applied
+    assert bal(h, "asset:provider_receivable:sim:INR") == 700 && bal(h, "contra:refunds:INR") == 300
+    // the same event again, same body: nothing changes
+    let d = Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("body-1"), 130)?
+    assert d.kind == ReceiveKind.Duplicate && d.handled.len() == 0
+    assert count(mut h, "SELECT count(*) FROM events_in")? == 2 && count(mut h, "SELECT count(*) FROM steps")? == 3
+    // the same id with a DIFFERENT body is flagged, never applied and never silently ignored
+    let x = Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 9999, 90), raw("body-1-tampered"), 140)?
+    assert x.kind == ReceiveKind.ConflictingBody
+    assert bal(h, "asset:provider_receivable:sim:INR") == 700
+    let again = Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 9999, 90), raw("body-1-tampered"), 150)?
+    assert again.kind == ReceiveKind.ConflictingBody
+    let rs = Hub.open_reviews(mut h)?
+    assert rs.len() == 1 && rs[0].kind == "event_id_reused" && rs[0].body.contains("DIFFERENT body")
+    // every saved event keeps its raw body
+    assert count(mut h, "SELECT count(*) FROM events_in WHERE length(body) > 0")? == 2
+    assert Hub.missing_postings(mut h)?.len() == 0
+    Hub.audit(mut h)?
+    ()
+}
+
+priv fn after_restart(mut h: Hub, before: providers.Payment) -> () needs { std.sys.Fs } fails { HubError } {
+    assert Hub.payment(h, "sim", "pay_1") == .Some(before.clone())
+    assert bal(h, "asset:provider_receivable:sim:INR") == 700
+    // saved events are remembered across the restart: a redelivery is a duplicate, a changed body is flagged
+    let d = Hub.receive(mut h, rev("e2", "pay_1", "rf_1", 300, 110), raw("body-2"), 200)?
+    assert d.kind == ReceiveKind.Duplicate
+    let x = Hub.receive(mut h, rev("e2", "pay_1", "rf_1", 300, 110), raw("other"), 210)?
+    assert x.kind == ReceiveKind.ConflictingBody
+    assert Hub.open_reviews(mut h)?.len() == 2
+    assert Hub.missing_postings(mut h)?.len() == 0
+    Hub.audit(mut h)?
+    // a review can be resolved (kept, never deleted)
+    let rs = Hub.open_reviews(mut h)?
+    Hub.resolve_review(mut h, rs[0].id, "checked with the provider", 300)?
+    Hub.resolve_review(mut h, rs[0].id, "again", 301)?
+    assert Hub.open_reviews(mut h)?.len() == 1 && count(mut h, "SELECT count(*) FROM reviews")? == 2
+    assert try { Hub.resolve_review(mut h, 999, "x", 302)? } is .Err(HubError.NotFound)
+    ()
+}
+
+test "hub: an event is saved, applied and posted together; duplicates and reused ids are caught; everything survives a restart" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_flow(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── out of order, restart in the middle, late events ─────────────────────────
+
+priv fn t_order(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { order_a(mut h)? }
+    Hub.close(move h)
+    r?
+    // the refund that waited is still waiting after the restart, and still applies when the capture arrives
+    let h2 = start(path, std_cfg())?
+    let r2 = try { order_b(mut h2)? }
+    Hub.close(move h2)
+    r2?
+}
+
+priv fn order_a(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    let r = Hub.receive(mut h, rev("e2", "pay_1", "rf_1", 300, 110), raw("b2"), 120)?
+    assert r.handled[0].outcome == providers.Outcome.NeedsEarlier
+    assert Hub.waiting_count(h) == 1 && bal(h, "contra:refunds:INR") == 0
+    assert count(mut h, "SELECT count(*) FROM events_in WHERE status = 'waiting'")? == 1
+    ()
+}
+
+priv fn order_b(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    assert Hub.waiting_count(h) == 1
+    let c = Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 130)?
+    // the capture applies, and the refund that waited applies as a result, in the same transaction
+    assert c.handled.len() == 2 && c.handled[0].outcome == providers.Outcome.Applied && c.handled[1].outcome == providers.Outcome.Applied
+    assert Hub.waiting_count(h) == 0
+    assert bal(h, "asset:provider_receivable:sim:INR") == 700
+    assert count(mut h, "SELECT count(*) FROM events_in WHERE status = 'waiting'")? == 0
+    assert Hub.missing_postings(mut h)?.len() == 0
+    Hub.audit(mut h)?
+    ()
+}
+
+test "hub: an event that waits for an earlier one is saved, stays waiting across a restart, and applies when the earlier one arrives" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_order(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_late(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { late_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn last_time(h: Hub) -> u64 { ledger.Ledger.last_time(Hub.ledger(h)) }
+
+priv fn late_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    Hub.register_payment(mut h, pay("pay_2", "ORD-2"), 5)?
+    // a capture handled at time 5000 ...
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 4990), raw("b1"), 5000)?
+    assert last_time(h) == 5000
+    // ... then an OLDER event (it happened at 100) and a server clock that is behind: both still post, never fail
+    let c = Hub.receive(mut h, ev("e2", .PaymentCaptured, "pay_2", 1000, 100), raw("b2"), 4000)?
+    assert c.handled[0].outcome == providers.Outcome.Applied
+    assert last_time(h) == 5000
+    assert bal(h, "asset:provider_receivable:sim:INR") == 2000
+    // the event's own time is kept
+    let rows = Hub.query(mut h, "SELECT occurred_at FROM events_in WHERE event_id = 'e2'", [])?
+    assert rows[0][0] == (ledger_store.Param.Int { v: 100 })
+    let found = false
+    for id in 1..ledger.Ledger.tx_count(Hub.ledger(h)) + 1 {
+        let tx = ledger.Ledger.get_transaction(Hub.ledger(h), id) ?? fail HubError.NotFound
+        if tx.memo.contains("[event time 100]") && tx.at == 5000 { found = true }
+    }
+    assert found
+    // a refund that arrives long after, then a dispute, in reverse order of their own times
+    let r = Hub.receive(mut h, rev("e3", "pay_1", "rf_1", 100, 6000), raw("b3"), 6001)?
+    assert r.handled[0].outcome == providers.Outcome.Applied
+    let r2 = Hub.receive(mut h, rev("e4", "pay_2", "rf_2", 50, 10), raw("b4"), 6002)?
+    assert r2.handled[0].outcome == providers.Outcome.Applied
+    assert last_time(h) == 6002
+    assert Hub.missing_postings(mut h)?.len() == 0
+    Hub.audit(mut h)?
+    ()
+}
+
+test "hub: a late or out-of-order event never fails because the ledger clock cannot go back" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_late(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── the waiting queue is bounded and never drops ─────────────────────────────
+
+priv fn t_cap(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let cfg = HubConfig { max_age: 604800, max_attempts: 50, grace: 86400, body_limit: 262144, queue_cap: 2 }
+    let h = start(path, cfg)?
+    let r = try { cap_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn cap_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    Hub.receive(mut h, ev("u1", .PaymentCaptured, "unknown_a", 1, 1), raw("u1"), 10)?
+    Hub.receive(mut h, ev("u2", .PaymentCaptured, "unknown_b", 1, 1), raw("u2"), 11)?
+    assert Hub.waiting_count(h) == 2
+    // the queue is full: an event that would have to wait is REFUSED (the provider sends it again), nothing is saved
+    let full = try { Hub.receive(mut h, ev("u3", .PaymentCaptured, "unknown_c", 1, 1), raw("u3"), 12)? }
+    assert full is .Err(HubError.QueueFull)
+    let early = try { Hub.receive(mut h, rev("u4", "pay_1", "rf_1", 10, 1), raw("u4"), 13)? }
+    assert early is .Err(HubError.QueueFull)
+    assert count(mut h, "SELECT count(*) FROM events_in")? == 2 && Hub.waiting_count(h) == 2
+    assert !Hub.is_failed(h)
+    // an event that does NOT have to wait still goes through while the queue is full
+    let ok = Hub.receive(mut h, ev("c1", .PaymentCaptured, "pay_1", 1000, 14), raw("c1"), 14)?
+    assert ok.handled[0].outcome == providers.Outcome.Applied
+    // now the refund fits (its capture is there), and the same event that was refused is accepted on its retry
+    let again = Hub.receive(mut h, rev("u4", "pay_1", "rf_1", 10, 1), raw("u4"), 15)?
+    assert again.handled[0].outcome == providers.Outcome.Applied
+    assert count(mut h, "SELECT count(*) FROM events_in")? == 4
+    ()
+}
+
+test "hub: a full waiting queue refuses the event that would have to wait, saves nothing for it, and drops nothing" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_cap(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── events we do not apply ───────────────────────────────────────────────────
+
+priv fn t_other(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { other_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn other_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    let ign = providers.Parsed.Ignored { what: "customer.created" }
+    assert Hub.record_other(mut h, "sim", ign, raw("{customer}"), 10)? == ReceiveKind.New
+    assert Hub.record_other(mut h, "sim", ign, raw("{customer}"), 11)? == ReceiveKind.Duplicate
+    assert Hub.open_reviews(mut h)?.len() == 0
+    let un = providers.Parsed.Unrecognized { u: providers.Unrecognized { provider: "sim", what: "event type", value: "weird.thing", object_id: "obj_1" } }
+    assert Hub.record_other(mut h, "sim", un, raw("{weird}"), 12)? == ReceiveKind.New
+    let rs = Hub.open_reviews(mut h)?
+    assert rs.len() == 1 && rs[0].kind == "unrecognized" && rs[0].body.contains("weird.thing")
+    assert count(mut h, "SELECT count(*) FROM events_in")? == 2 && count(mut h, "SELECT count(*) FROM steps")? == 0
+    // a body over the limit is refused, not truncated
+    let big: Vec<u8> = []
+    for i in 0..262145 { big.push(97) }
+    assert try { Hub.record_other(mut h, "sim", ign, big.view_of(), 13)? } is .Err(HubError.BodyTooLarge)
+    assert try { Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1, 1), big.view_of(), 13)? } is .Err(HubError.BodyTooLarge)
+    ()
+}
+
+test "hub: ignored kinds are saved quietly, unrecognized ones open a review, oversize bodies are refused" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_other(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "hub: an event of the other mode is refused (SPEC rule 9: live is locked)" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_mode(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_mode(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let live = ev("l1", .PaymentCaptured, "pay_1", 1, 1)
+    live.mode = mode.Mode.Live
+    let r = try { Hub.receive(mut h, live, raw("x"), 5)? }
+    assert r is .Err(HubError.Mode { e: mode.ModeError.LiveLocked })
+    let n = try { count(mut h, "SELECT count(*) FROM events_in")? }
+    Hub.close(move h)
+    assert n is .Ok(0)
+}

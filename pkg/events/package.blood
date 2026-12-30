@@ -1,0 +1,23 @@
+/// Inbound events and outgoing webhooks, durably: every inbound provider event is saved, applied and
+/// posted in ONE storage transaction with its payment state, review notes and outbox rows, and only
+/// then acknowledged. Payment state is rebuilt on start-up by replaying the saved steps.
+Package {
+    name: "events"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "providers", source: .Path { path: "../providers" }, caps: [] }
+        Dep { name: "payments", source: .Path { path: "../payments" }, caps: [] }
+        Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
+        Dep { name: "ledger_store", source: .Path { path: "../ledger_store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "money", source: .Path { path: "../money" }, caps: [] }
+        Dep { name: "mode", source: .Path { path: "../mode" }, caps: [] }
+        Dep { name: "webhooks", source: .Path { path: "../webhooks" }, caps: [] }
+        Dep { name: "provider_http", source: .Path { path: "../provider_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "sim", source: .Path { path: "../sim" }, caps: [] }
+        Dep { name: "verify", source: .Blood }
+    ]
+}

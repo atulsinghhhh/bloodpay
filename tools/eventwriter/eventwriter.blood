@@ -1,0 +1,191 @@
+namespace eventwriter
+
+// Usage (see tools/eventtest.sh):
+//   eventwriter write <db> <port> <start_i> <count>   receive events start_i.. (count 0 = forever), delivering as it goes
+//   eventwriter flush <db> <port>                     deliver everything still queued
+//   eventwriter check <db> <acks> <receiverlog> <refdb>   recover and verify
+//   eventwriter ref   <db> <n>                        build the reference: events 0..n-1 with no crash
+//
+// Event i is a pure function of i, so after a crash it can be regenerated and sent again (the way a
+// provider retries a webhook that was never acknowledged). Output lines:
+//   A <i> <event id>      the Hub returned from `receive` for event i (printed AFTER the commit)
+//   D <delivered> <retried> <dead>   a delivery pass
+
+priv fn say(s: str) -> () needs { std.sys.Stdio, std.sys.Process } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("eventwriter: cannot write output")
+        std.sys.Process.exit(9)
+    } }
+}
+
+priv fn hk() -> [u8; 16] { [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8] }
+priv fn inr() -> money.Currency { money.Currency.INR }
+priv fn secret() -> str { "whsec_crashtest_0123456789" }
+
+priv fn num(s: str) -> u64 needs { std.sys.Stdio, std.sys.Process } {
+    try { std.text.parse_u64(s)? } catch {
+        std.Malformed { .. } => bad(s)
+        std.Overflow { .. } => bad(s)
+    }
+}
+
+priv fn bad(s: str) -> u64 needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("eventwriter: not a number: '${s}'")
+    std.sys.Process.exit(6)
+    0
+}
+
+/// Event i: six events per payment, deliberately out of order and repeated.
+priv fn gen(i: u64) -> providers.Event {
+    let k = i / 6
+    let step = i % 6
+    let pid = "pay_${k}"
+    let e = providers.Event { id: "e${i}", provider: "sim", kind: .PaymentCaptured, payment_id: pid, refund_id: "", dispute_id: "", amount: 1000 + k.to_i64(), currency: inr(), occurred_at: 900000 + i, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
+    if step == 0 { e.kind = .RefundSucceeded; e.refund_id = "rf_${k}_1"; e.amount = 300 }
+    if step == 2 { e.kind = .RefundSucceeded; e.refund_id = "rf_${k}_2"; e.amount = 200 }
+    if step == 4 { e.kind = .RefundSucceeded; e.refund_id = "rf_${k}_2"; e.amount = 200 }
+    if step == 5 { e.kind = .PaymentPending; e.amount = 0 }
+    e
+}
+
+priv fn body_of(i: u64) -> Vec<u8> { std.bytes.of_str("body-${i}") }
+priv fn now_of(i: u64) -> u64 { 1000000 + i * 2 }
+
+priv fn pay_of(i: u64) -> providers.Payment {
+    providers.Payment.new("pay_${i / 6}", "sim", "ORD-${i / 6}", inr(), 1000 + (i / 6).to_i64(), .Upi, true, 1)
+}
+
+priv fn dev_policy() -> provider_http.OutboundPolicy needs { std.sys.Stdio, std.sys.Process } {
+    match try { provider_http.OutboundPolicy.dev_local(mode.Mode.Test)? } {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Stdio.eprintln("eventwriter: dev policy refused")
+            std.sys.Process.exit(7)
+            provider_http.OutboundPolicy.standard()
+        }
+    }
+}
+
+priv fn open_hub(db: str, port: str) -> events.Hub needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { events.HubError } {
+    let h = events.Hub.open(db, hk(), events.HubConfig.standard())?
+    let r = try { setup(mut h, port)? }
+    match r {
+        .Ok(_) => h
+        .Err(e) => {
+            events.Hub.close(move h)
+            fail e
+        }
+    }
+}
+
+priv fn setup(mut h: events.Hub, port: str) -> () needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { events.HubError } {
+    for a in payments.accounts_for("sim", inr()) {
+        events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+    }
+    let n = events.Hub.query(mut h, "SELECT count(*) FROM endpoints", [])?
+    if n[0][0] == (ledger_store.Param.Int { v: 0 }) && port != "0" {
+        events.Hub.add_endpoint(mut h, events.EndpointSpec { id: "main", url: "http://127.0.0.1:${port}/hook", secret: secret(), filter: "" }, dev_policy())?
+    }
+}
+
+priv fn deliver(mut h: events.Hub, now: u64) -> () needs { std.sys.Fs, provider_http.Http, crypto.Crypto, std.sys.Stdio, std.sys.Process } fails { events.HubError } {
+    let r = events.Hub.deliver_due(mut h, now, dev_policy())?
+    say("D ${r.delivered} ${r.retried} ${r.dead}\n")
+}
+
+priv fn write_loop(mut h: events.Hub, start: u64, count: u64) -> () needs { std.sys.Fs, provider_http.Http, crypto.Crypto, std.sys.Stdio, std.sys.Process } fails { events.HubError } {
+    let i = start
+    while count == 0 || i < start + count {
+        events.Hub.register_payment(mut h, pay_of(i), 5)?
+        let e = gen(i)
+        events.Hub.receive(mut h, e, body_of(i).view_of(), now_of(i))?
+        say("A ${i} ${e.id}\n")
+        if i % 2 == 1 { deliver(mut h, now_of(i) + 1)? }
+        i += 1
+    }
+}
+
+priv fn fail_run(e: events.HubError) -> () needs { std.sys.Stdio, std.sys.Process } {
+    say("# ERROR ${e}\n")
+    let locked = e == (events.HubError.Store { e: ledger_store.StoreError.Locked })
+    std.sys.Process.exit(if locked { 4 } else { 3 })
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 3 { std.sys.Process.exit(2) }
+        let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+            provide { http.ClientFetch(cfg) } {
+                provide { provider_http.Outbound(dev_policy()), crypto.Unaudited } {
+                    run(a)
+                }
+            }
+        }
+    }
+}
+
+priv fn run(a: Vec<str>) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, provider_http.Http, crypto.Crypto } {
+    let mode_name = a[0].clone()
+    if mode_name == "write" {
+        let port = a[2].clone()
+        let start = num(a[3])
+        let count = num(a[4])
+        match try { open_hub(a[1].clone(), port)? } {
+            .Err(e) => fail_run(e)
+            .Ok(h) => {
+                let r = try { write_loop(mut h, start, count)? }
+                events.Hub.close(move h)
+                if r is .Err(e) { fail_run(e) }
+            }
+        }
+        return
+    }
+    if mode_name == "flush" {
+        match try { open_hub(a[1].clone(), a[2].clone())? } {
+            .Err(e) => fail_run(e)
+            .Ok(h) => {
+                let r = try { flush(mut h)? }
+                events.Hub.close(move h)
+                if r is .Err(e) { fail_run(e) }
+            }
+        }
+        return
+    }
+    if mode_name == "ref" {
+        match try { open_hub(a[1].clone(), "0")? } {
+            .Err(e) => fail_run(e)
+            .Ok(h) => {
+                let r = try { build_ref(mut h, num(a[2]))? }
+                events.Hub.close(move h)
+                if r is .Err(e) { fail_run(e) }
+            }
+        }
+        return
+    }
+    if mode_name == "check" {
+        check(a)
+        return
+    }
+    std.sys.Process.exit(2)
+}
+
+priv fn flush(mut h: events.Hub) -> () needs { std.sys.Fs, provider_http.Http, crypto.Crypto, std.sys.Stdio, std.sys.Process } fails { events.HubError } {
+    let now: u64 = 1010000
+    let n: u64 = 0
+    while n < 120 {
+        deliver(mut h, now)?
+        if events.Hub.outbox(mut h, "pending")?.len() == 0 { break }
+        now += 400
+        n += 1
+    }
+    say("# FLUSH pending=${events.Hub.outbox(mut h, "pending")?.len()} dead=${events.Hub.outbox(mut h, "dead")?.len()}\n")
+}
+
+priv fn build_ref(mut h: events.Hub, n: u64) -> () needs { std.sys.Fs } fails { events.HubError } {
+    for i in 0..n {
+        events.Hub.register_payment(mut h, pay_of(i), 5)?
+        events.Hub.receive(mut h, gen(i), body_of(i).view_of(), now_of(i))?
+    }
+}

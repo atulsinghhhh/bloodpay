@@ -1,0 +1,379 @@
+namespace events
+
+// Outgoing webhooks: saved with the event that causes them, signed, retried with backoff, dead-lettered, replayable.
+
+priv fn url() -> str { "https://hooks.example.com/bloodpay" }
+priv fn secret() -> str { "whsec_test_0123456789abcdef" }
+
+priv struct Run { report: DeliveryReport, sent: Vec<provider_http.Sent> }
+
+priv fn deliver(mut h: Hub, now: u64, script: Vec<provider_http.Exchange>) -> Run needs { std.sys.Fs } fails { HubError } {
+    provide { provider_http.Replay(script), crypto.Unaudited } {
+        let report = Hub.deliver_due(mut h, now, provider_http.OutboundPolicy.standard())?
+        Run { report, sent: provider_http.HttpTap.sent() }
+    }
+}
+
+priv fn ok200() -> provider_http.Exchange { provider_http.Exchange.ok("POST", url(), 200, "ok") }
+priv fn code(n: u16) -> provider_http.Exchange { provider_http.Exchange.ok("POST", url(), n, "no") }
+
+priv fn header(s: provider_http.Sent, name: str) -> str {
+    for hd in s.headers { if hd.name == name { return hd.value.clone() } }
+    ""
+}
+
+/// A hub with one captured payment's worth of setup and one endpoint registered.
+priv fn with_endpoint(path: str) -> Hub needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { setup(mut h)? }
+    match r {
+        .Ok(_) => h
+        .Err(e) => {
+            Hub.close(move h)
+            fail e
+        }
+    }
+}
+
+priv fn setup(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    Hub.add_endpoint(mut h, EndpointSpec { id: "main", url: url(), secret: secret(), filter: "" }, provider_http.OutboundPolicy.standard())?
+}
+
+priv fn state_count(mut h: Hub, state: str) -> u64 needs { std.sys.Fs } fails { HubError } {
+    Hub.outbox(mut h, state)?.len()
+}
+
+priv fn t_register(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { register_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn refused(mut h: Hub, u: str) -> bool needs { std.sys.Fs } {
+    let r = try { Hub.add_endpoint(mut h, EndpointSpec { id: "x", url: u.clone(), secret: secret(), filter: "" }, provider_http.OutboundPolicy.standard())? }
+    r is .Err(HubError.BadEndpoint { .. })
+}
+
+priv fn register_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    // outgoing webhooks cannot be pointed at internal addresses
+    for u in ["http://hooks.example.com/x", "https://127.0.0.1/x", "https://localhost/x", "https://[::1]/x", "https://10.0.0.1/x", "https://192.168.1.1/x", "https://169.254.169.254/latest/meta-data", "https://2130706433/x", "https://0x7f.0.0.1/x", "https://hooks.example.com:8443/x", "https://user:pw@hooks.example.com/x", "https://metadata.google.internal/x", "https://printer.local/x", "https://hooks.example.com/a b"] {
+        if !refused(mut h, u) { fail HubError.BadEndpoint { why: "was accepted: ${u}" } }
+    }
+    assert count(mut h, "SELECT count(*) FROM endpoints")? == 0
+    // a weak secret is refused too
+    assert try { Hub.add_endpoint(mut h, EndpointSpec { id: "x", url: url(), secret: "short", filter: "" }, provider_http.OutboundPolicy.standard())? } is .Err(HubError.BadEndpoint { .. })
+    Hub.add_endpoint(mut h, EndpointSpec { id: "ok", url: url(), secret: secret(), filter: "" }, provider_http.OutboundPolicy.standard())?
+    assert count(mut h, "SELECT count(*) FROM endpoints")? == 1
+    // the local-development exception exists only through its named constructor, which Live cannot use
+    let dev = try { provider_http.OutboundPolicy.dev_local(mode.Mode.Test)? }
+    match dev {
+        .Ok(p) => Hub.add_endpoint(mut h, EndpointSpec { id: "dev", url: "http://127.0.0.1:9911/hook", secret: secret(), filter: "" }, p)?
+        .Err(_) => fail HubError.NotFound
+    }
+    assert try { provider_http.OutboundPolicy.dev_local(mode.Mode.Live)? } is .Err(mode.ModeError.LiveLocked)
+    ()
+}
+
+test "outbox: endpoints that point at internal addresses are refused; only the named local-dev policy allows localhost" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_register(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_atomic(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = with_endpoint(path)?
+    let r = try { atomic_body(mut h)? }
+    Hub.close(move h)
+    r?
+    // after a restart the message is still queued, with the same id
+    let h2 = start(path, std_cfg())?
+    let r2 = try { atomic_after(mut h2)? }
+    Hub.close(move h2)
+    r2?
+}
+
+priv fn atomic_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.add_endpoint(mut h, EndpointSpec { id: "refunds_only", url: url(), secret: secret(), filter: "refund.succeeded" }, provider_http.OutboundPolicy.standard())?
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 100)?
+    // one message for the endpoint that wants everything; none for the one that wants refunds only
+    let q = Hub.outbox(mut h, "pending")?
+    assert q.len() == 1 && q[0].endpoint == "main" && q[0].attempts == 0
+    assert q[0].event_id == "bp:sim:e1"
+    Hub.receive(mut h, rev("e2", "pay_1", "rf_1", 300, 110), raw("b2"), 120)?
+    assert state_count(mut h, "pending")? == 3
+    // an event that is refused or a duplicate queues nothing
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 130)?
+    assert state_count(mut h, "pending")? == 3
+    ()
+}
+
+priv fn atomic_after(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    assert state_count(mut h, "pending")? == 3
+    // an endpoint added LATER does not get old events
+    Hub.add_endpoint(mut h, EndpointSpec { id: "late", url: url(), secret: secret(), filter: "" }, provider_http.OutboundPolicy.standard())?
+    assert state_count(mut h, "pending")? == 3
+    ()
+}
+
+test "outbox: the message is saved in the same transaction as the event, one per interested endpoint, with a stable id" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_atomic(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_deliver(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = with_endpoint(path)?
+    let r = try { deliver_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn parse_sig(sig: str) -> (u64, str) {
+    let t: u64 = 0
+    let v = ""
+    for part in std.text.split(sig, ",") {
+        if part.starts_with("t=") { t = std.text.parse_u64(part[2..part.len()]) ?? 0 }
+        if part.starts_with("v1=") { v = part[3..part.len()].clone() }
+    }
+    (t, v)
+}
+
+priv fn deliver_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 100)?
+    // nothing is due before its time; at its time it is delivered once
+    let run = deliver(mut h, 100, [code(500), ok200()].to_vec())?
+    assert run.report.retried == 1 && run.sent.len() == 1
+    let s1 = run.sent[0].clone()
+    assert s1.method == "POST" && s1.url == url() && s1.auth == ""
+    assert header(s1, "Content-Type") == "application/json" && header(s1, "BloodPay-Event-Id") == "bp:sim:e1" && header(s1, "BloodPay-Event-Type") == "payment.captured"
+    assert s1.body.contains("\"id\":\"bp:sim:e1\"") && s1.body.contains("\"state\":\"captured\"") && s1.body.contains("\"reference\":\"ORD-1\"") && s1.body.contains("\"amount\":1000")
+    // the signature is an HMAC-SHA256 over "<t>.<body>" with the endpoint's secret: checked here by recomputing it
+    let sig1 = parse_sig(header(s1, "BloodPay-Signature"))
+    assert sig1.0 == 100
+    provide { crypto.Unaudited } {
+        let signed = "100.${s1.body}"
+        let mac = webhooks.hmac_sha256(std.bytes.of_str(secret()), std.bytes.of_str(signed)) ?? fail HubError.NotFound
+        assert std.enc.hex_32(mac) == sig1.1
+    }
+    // it failed (500): it waits with backoff; calling again soon sends nothing
+    let q = Hub.outbox(mut h, "pending")?
+    assert q.len() == 1 && q[0].attempts == 1 && q[0].last_error == "HTTP 500"
+    let soon = deliver(mut h, 130, [ok200()].to_vec())?
+    assert soon.sent.len() == 0 && soon.report.delivered == 0
+    // after the wait it is sent again: SAME event id and body, a FRESH timestamp and signature
+    let run2 = deliver(mut h, 100 + 70, [ok200()].to_vec())?
+    assert run2.report.delivered == 1 && run2.sent.len() == 1
+    let s2 = run2.sent[0].clone()
+    assert header(s2, "BloodPay-Event-Id") == "bp:sim:e1" && s2.body == s1.body
+    let sig2 = parse_sig(header(s2, "BloodPay-Signature"))
+    assert sig2.0 == 170 && sig2.1 != sig1.1
+    assert state_count(mut h, "delivered")? == 1 && state_count(mut h, "pending")? == 0
+    // delivered means done: nothing more is sent
+    assert deliver(mut h, 100000, [ok200()].to_vec())?.sent.len() == 0
+    // every attempt is kept
+    assert count(mut h, "SELECT count(*) FROM outbox_attempts")? == 2
+    ()
+}
+
+test "outbox: delivered with a signed, freshly timestamped request; a failure waits with backoff; every attempt is logged" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_deliver(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+test "outbox: the wait grows (1 min, 5, 30, 2 h, 6 h, 12 h, 24 h) with a deterministic jitter of at most 10%" {
+    assert backoff_secs(1) == 60 && backoff_secs(2) == 300 && backoff_secs(3) == 1800 && backoff_secs(4) == 7200
+    assert backoff_secs(5) == 21600 && backoff_secs(6) == 43200 && backoff_secs(7) == 86400 && backoff_secs(8) == 86400
+    for n in 1..9 {
+        let d = retry_delay(7, n)
+        assert d >= backoff_secs(n) && d <= backoff_secs(n) + backoff_secs(n) / 10
+        assert d == retry_delay(7, n)
+    }
+    // different messages do not all come back at the same second
+    let same = true
+    for id in 1..20i64 { if retry_delay(id, 3) != retry_delay(1, 3) { same = false } }
+    assert !same
+}
+
+priv fn t_dead(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = with_endpoint(path)?
+    let r = try { dead_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn dead_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 100)?
+    // 5xx forever: eight attempts, then a dead letter with a review. (time jumps far enough for every wait)
+    let now: u64 = 100
+    for i in 0..7 {
+        let r = deliver(mut h, now, [code(503)].to_vec())?
+        assert r.sent.len() == 1 && r.report.dead == 0
+        now += backoff_secs(i + 1) * 11 / 10 + 1
+    }
+    // the endpoint's own breaker may have paused it: time has moved on enough
+    let last = deliver(mut h, now, [code(503)].to_vec())?
+    assert last.report.dead == 1
+    assert state_count(mut h, "dead")? == 1 && state_count(mut h, "pending")? == 0
+    let rs = Hub.open_reviews(mut h)?
+    assert rs.len() == 1 && rs[0].kind == "dead_letter" && rs[0].body.contains("8 attempts")
+    // a dead letter is never dropped and never sent by itself
+    assert deliver(mut h, now + 1000000, [ok200()].to_vec())?.sent.len() == 0
+    // replay: the same event id, a new series; the review is resolved by it
+    assert try { Hub.replay(mut h, "bp:sim:nope", now)? } is .Err(HubError.NotFound)
+    assert Hub.replay(mut h, "bp:sim:e1", now + 10)? == 1
+    assert Hub.open_reviews(mut h)?.len() == 0
+    let again = deliver(mut h, now + 20, [ok200()].to_vec())?
+    assert again.report.delivered == 1 && header(again.sent[0], "BloodPay-Event-Id") == "bp:sim:e1"
+    assert Hub.outbox(mut h, "delivered")?[0].series == 2
+    // a delivered message can be replayed too (the receiver lost it)
+    assert Hub.replay(mut h, "bp:sim:e1", now + 30)? == 1
+    assert deliver(mut h, now + 40, [ok200()].to_vec())?.report.delivered == 1
+    assert count(mut h, "SELECT count(*) FROM outbox")? == 1
+    ()
+}
+
+test "outbox: a message that keeps failing becomes a dead letter with a review, and can be replayed with the same event id" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_dead(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_client(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = with_endpoint(path)?
+    let r = try { client_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn client_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 100)?
+    // 404: it will not get better by itself: three tries, then dead
+    let now: u64 = 100
+    for i in 0..2 {
+        deliver(mut h, now, [code(404)].to_vec())?
+        now += 70000
+    }
+    assert state_count(mut h, "dead")? == 0
+    assert deliver(mut h, now, [code(404)].to_vec())?.report.dead == 1
+    // 429 and 408 are the receiver asking us to slow down: they keep retrying like a 5xx
+    Hub.receive(mut h, rev("e2", "pay_1", "rf_1", 10, 91), raw("b2"), now)?
+    for i in 0..3 {
+        now += 70000
+        deliver(mut h, now, [code(429)].to_vec())?
+    }
+    assert state_count(mut h, "pending")? == 1 && state_count(mut h, "dead")? == 1
+    ()
+}
+
+test "outbox: a 4xx answer (not 408 or 429) dead-letters after three tries; 429 keeps retrying" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_client(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_breaker(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = with_endpoint(path)?
+    let r = try { breaker_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn breaker_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    // seven messages; the endpoint answers 500 to every one
+    Hub.receive(mut h, ev("e0", .PaymentCaptured, "pay_1", 1000, 90), raw("b0"), 100)?
+    for i in 1..7 { Hub.receive(mut h, rev("r${i}", "pay_1", "rf_${i}", 10, 91), raw("b${i}"), 100)? }
+    assert state_count(mut h, "pending")? == 7
+    let first = deliver(mut h, 200, [code(500), code(500), code(500), code(500), code(500), code(500), code(500)].to_vec())?
+    // after five failures in a row the endpoint is paused: the rest are not even tried
+    assert first.sent.len() == 5 && first.report.skipped == 2 && first.report.retried == 5
+    // while paused nothing is sent; after the pause it is tried again
+    assert deliver(mut h, 300, [ok200()].to_vec())?.sent.len() == 0
+    let later = deliver(mut h, 200 + BREAKER_PAUSE_SECS + 1000, [ok200(), ok200(), ok200(), ok200(), ok200(), ok200(), ok200()].to_vec())?
+    assert later.sent.len() >= 1
+    ()
+}
+
+test "outbox: five failures in a row pause the endpoint (messages stay queued), then it is tried again" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_breaker(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_net(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = with_endpoint(path)?
+    let r = try { net_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn net_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 100)?
+    // a timeout and an oversized answer are failures that retry; a redirect is never followed
+    let a = deliver(mut h, 100, [provider_http.Exchange.fails("POST", url(), provider_http.TransportError.Unknown { why: "timed out" })].to_vec())?
+    assert a.report.retried == 1
+    assert Hub.outbox(mut h, "pending")?[0].last_error == "no answer: timed out"
+    let b = deliver(mut h, 100 + 100000, [provider_http.Exchange.fails("POST", url(), provider_http.TransportError.TooLarge)].to_vec())?
+    assert b.report.retried == 1 && Hub.outbox(mut h, "pending")?[0].last_error == "response too large"
+    let c = deliver(mut h, 100 + 200000, [provider_http.Exchange.fails("POST", url(), provider_http.TransportError.Redirect { to: "https://evil.example/x" })].to_vec())?
+    assert c.report.retried == 1 && Hub.outbox(mut h, "pending")?[0].last_error == "redirect refused"
+    // a URL that was fine when registered but is internal NOW is never called (checked again at send time)
+    let none: Vec<ledger_store.Param> = []
+    assert Hub.query(mut h, "SELECT count(*) FROM endpoints", none.view_of())?.len() == 1
+    ()
+}
+
+test "outbox: timeouts, oversized answers and redirects are failures that retry, and are recorded" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_net(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_ssrf(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = with_endpoint(path)?
+    let r = try { ssrf_body(path, mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn ssrf_body(path: str, mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 100)?
+    // someone edits the saved endpoint to an internal address: the delivery refuses to call it
+    assert Hub.set_endpoint_url(mut h, "main", "https://169.254.169.254/latest/meta-data")? == 1
+    let run = deliver(mut h, 100, [ok200()].to_vec())?
+    assert run.sent.len() == 0 && run.report.retried == 1
+    assert Hub.outbox(mut h, "pending")?[0].last_error.starts_with("refused:")
+    ()
+}
+
+test "outbox: an endpoint changed to an internal address afterwards is still never called" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_ssrf(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

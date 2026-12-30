@@ -234,9 +234,9 @@ priv fn t_record_does_not_fit(path: str) -> () needs { std.sys.Fs } fails { Stor
 
 priv fn t_wrong_format(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
     make_file(path)?
-    raw_exec(path, "UPDATE meta SET v = 2 WHERE k = 'format'")?
+    raw_exec(path, "UPDATE meta SET v = 99 WHERE k = 'format'")?
     expect_open_error(path, StoreError.BadFormat)
-    raw_exec(path, "UPDATE meta SET v = 1 WHERE k = 'format'")?
+    raw_exec(path, "UPDATE meta SET v = 2 WHERE k = 'format'")?
     raw_exec(path, "UPDATE meta SET v = 'other' WHERE k = 'magic'")?
     expect_open_error(path, StoreError.BadFormat)
 }

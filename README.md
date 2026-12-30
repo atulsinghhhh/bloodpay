@@ -15,7 +15,7 @@ BloodPay is a payments toolkit for the [Blood](https://github.com/anomalyco/bloo
 
 ## What works today
 
-Stage 1 (Foundation), phases 0 to 5, each built as a separate package under `pkg/`:
+Stage 1 (Foundation), phases 0 to 5, and the events package (Stage 2, step 6), each built as a separate package under `pkg/`:
 
 | Package | What it does |
 |---|---|
@@ -29,6 +29,7 @@ Stage 1 (Foundation), phases 0 to 5, each built as a separate package under `pkg
 | `webhooks` | Stripe and Razorpay webhook signature checks: raw body, constant time, timestamp tolerance where the provider sends one. |
 | `provider_http` | HTTPS transport for provider clients (verified TLS, host allow-list, no redirects, safe retries) and a replay transport for tests. |
 | `provider_stripe`, `provider_razorpay` | Test-mode clients for each provider. **Verified offline only** (see the note above). |
+| `events` | Saves every inbound provider event, applies it to its payment and posts it to the ledger in ONE storage transaction (acknowledge the provider only after it returns); waiting events are bounded (ignored or stuck, never dropped); a review list; payment state is rebuilt on start-up from the saved steps; an outbox of signed outgoing webhooks with retries, backoff, dead letters and replay. Outgoing webhooks cannot reach internal addresses (see D58). **No HTTP server yet**: nothing calls it on a timer. |
 | `payments` | Applies provider events to payments and posts them to the ledger, idempotently, even when events arrive duplicated or out of order. Suspicious events are flagged for review, never silently applied. |
 
 Design choices and their reasons are in [docs/decisions.md](docs/decisions.md). Each phase has a plan in [docs/phases/](docs/phases/).
@@ -36,7 +37,7 @@ Design choices and their reasons are in [docs/decisions.md](docs/decisions.md). 
 ## What does NOT work yet
 
 - **The Razorpay and Stripe clients exist but are verified offline only** (documented-shape samples; never run against a provider's test mode).
-- No events/outbox, billing, invoices, reconciliation, marketplace splits, risk rules, HTTP server, dashboard or CLI.
+- No HTTP server, billing, invoices, reconciliation, marketplace splits, risk rules, dashboard or CLI.
 - TLS certificate verification is proven by a local gate (`tools/tlsgate.sh`: rejects self-signed, wrong-host, expired and unknown-CA certificates), but Blood's TLS and crypto are still unaudited.
 - Developed on macOS (Darwin, Blood 0.0.27). The phase 4 code was also run on Linux by the owner (195 tests, the demo and a 20-round crash test passed); the full Linux check of everything (including the durability settings) is still planned before phase 9. See [NOTES.md](NOTES.md).
 - Known gaps in Blood itself (no audited crypto on macOS, no PDF writer) are logged in [NOTES.md](NOTES.md).
@@ -72,6 +73,8 @@ Other checks:
 ```sh
 blood check      # type check
 blood lint       # style and safety lints
+tools/crashtest.sh 60            # kill -9 the ledger writer at random moments
+tools/eventtest.sh               # kill -9 the event writer and the outbox delivery (short run; pass a number of rounds for a longer one; needs python3)
 ```
 
 Unit tests use no network and no real clock (SPEC rule 8).
