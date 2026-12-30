@@ -7,15 +7,25 @@ namespace payments
 pub struct Tracker {
     priv payments: Vec<providers.Payment>
     priv waiting: Vec<providers.Event>
+    /// provider object ids that mean one of our payments: (provider, their id, our payment id).
+    priv aliases: Vec<(str, str, str)>
 }
 
-pub fn Tracker.new() -> Tracker { Tracker { payments: [], waiting: [] } }
+pub fn Tracker.new() -> Tracker { Tracker { payments: [], waiting: [], aliases: [] } }
 
 /// Register a payment from a provider response (create_payment, get_payment or find_payment).
 /// Registering the same id again is ignored.
 pub fn Tracker.add(mut t: Tracker, p: providers.Payment) {
     for q in t.payments { if q.provider == p.provider && q.id == p.id { return } }
     t.payments.push(p.clone())
+}
+
+/// Register a hosted checkout (a Stripe Checkout Session, a Razorpay payment link) as a payment of
+/// ours in state `created`, under OUR reference. When the customer pays, the provider's events name
+/// a different object (a PaymentIntent, an order and payment); `receive` maps them back through the
+/// reference the event carries.
+pub fn Tracker.add_checkout(mut t: Tracker, provider: str, c: providers.Checkout) {
+    Tracker.add(mut t, providers.Payment.new(c.id, provider, c.reference, c.currency, c.amount, .Other, true, 0))
 }
 
 pub fn Tracker.get(t: Tracker, provider: str, id: str) -> Option<providers.Payment> {
@@ -59,7 +69,8 @@ pub fn Tracker.receive(mut t: Tracker, ev: providers.Event) -> Vec<Handled> {
 }
 
 /// One attempt at one event. `NeedsEarlier` events are queued (once).
-priv fn Tracker.one(mut t: Tracker, ev: providers.Event) -> Handled {
+priv fn Tracker.one(mut t: Tracker, ev0: providers.Event) -> Handled {
+    let ev = Tracker.resolve(mut t, ev0)
     let at = index_of(t, ev.provider, ev.payment_id)
     if at is .None {
         Tracker.park(mut t, ev)
@@ -68,6 +79,35 @@ priv fn Tracker.one(mut t: Tracker, ev: providers.Event) -> Handled {
     let h = handle(mut t.payments[at ?? 0], ev)
     if h.outcome == providers.Outcome.NeedsEarlier { Tracker.park(mut t, ev) }
     h
+}
+
+/// Map an event about a provider object we did not create (a payment made through a checkout) back
+/// to our Payment: first by an alias we already learned, then by the reference the event carries.
+/// The provider's own id becomes the attempt if the event did not name one.
+priv fn Tracker.resolve(mut t: Tracker, ev: providers.Event) -> providers.Event {
+    if index_of(t, ev.provider, ev.payment_id) is .Some(_) { return ev.clone() }
+    let ours = ""
+    for a in t.aliases { if a.0 == ev.provider && a.1 == ev.payment_id { ours = a.2.clone() } }
+    // an event that names the customer ATTEMPT (a Razorpay pay_ id) instead of the order: find the payment that attempt belongs to
+    if ours == "" {
+        for p in t.payments {
+            if p.provider == ev.provider && p.attempt_id != "" && p.attempt_id == ev.payment_id { ours = p.id.clone() }
+            for d in p.duplicates { if p.provider == ev.provider && d.attempt_id == ev.payment_id { ours = p.id.clone() } }
+        }
+    }
+    if ours == "" && ev.reference != "" {
+        for p in t.payments {
+            if p.provider == ev.provider && p.reference == ev.reference {
+                ours = p.id.clone()
+                t.aliases.push((ev.provider.clone(), ev.payment_id.clone(), p.id.clone()))
+            }
+        }
+    }
+    if ours == "" { return ev.clone() }
+    let e2 = ev.clone()
+    if e2.attempt_id == "" { e2.attempt_id = ev.payment_id.clone() }
+    e2.payment_id = ours
+    e2
 }
 
 priv fn Tracker.park(mut t: Tracker, ev: providers.Event) {

@@ -3,6 +3,8 @@ namespace payments
 /// One balanced ledger posting, as data: debit `debit`, credit `credit`, `amount` (always positive).
 @derive(Eq, Show)
 pub struct Posting {
+    /// Test or live: a posting is refused by a ledger of the other mode (SPEC rule 9).
+    mode: mode.Mode
     key: str
     debit: str
     credit: str
@@ -21,6 +23,7 @@ pub fn Posting.entries(p: Posting, l: ledger.Ledger) -> Vec<ledger.Entry> fails 
 /// Apply it to an in-memory ledger. The key makes a second application a no-op that returns
 /// `replayed: true`. (To use a durable store, build the entries with `entries` and call `Store.post`.)
 pub fn Posting.apply(p: Posting, mut l: ledger.Ledger, now: u64) -> ledger.Receipt fails { ledger.Error } {
+    if p.mode != ledger.Ledger.mode(l) { fail .WrongMode }
     let es = Posting.entries(p, l)?
     ledger.Ledger.post(mut l, p.key, es.view_of(), p.memo, now)?
 }
@@ -37,34 +40,62 @@ pub struct Handled {
 
 priv fn capture_posting(p: providers.Payment) -> Posting {
     Posting {
+        mode: p.mode
         key: capture_key(p.provider, p.id)
         debit: receivable_code(p.provider, p.currency)
         credit: sales_code(p.currency)
         amount: p.captured
         currency: p.currency
-        memo: "captured ${p.id} (${p.reference})"
+        memo: fit_memo("captured ${p.id} (${p.reference})")
     }
 }
 
 priv fn refund_posting(p: providers.Payment, refund_id: str, amount: i64) -> Posting {
     Posting {
+        mode: p.mode
         key: refund_key(p.provider, p.id, refund_id)
         debit: refunds_code(p.currency)
         credit: receivable_code(p.provider, p.currency)
         amount
         currency: p.currency
-        memo: "refund ${refund_id} of ${p.id}"
+        memo: fit_memo("refund ${refund_id} of ${p.id}")
     }
 }
 
 priv fn dispute_lost_posting(p: providers.Payment, dispute_id: str, amount: i64) -> Posting {
     Posting {
+        mode: p.mode
         key: dispute_lost_key(p.provider, p.id, dispute_id)
         debit: chargebacks_code(p.currency)
         credit: receivable_code(p.provider, p.currency)
         amount
         currency: p.currency
-        memo: "dispute ${dispute_id} lost on ${p.id}"
+        memo: fit_memo("dispute ${dispute_id} lost on ${p.id}")
+    }
+}
+
+/// The customer paid TWICE: the second attempt's money is owed to the provider's account but not to us.
+priv fn dup_capture_posting(p: providers.Payment, attempt_id: str, amount: i64) -> Posting {
+    Posting {
+        mode: p.mode
+        key: attempt_capture_key(p.provider, p.id, attempt_id)
+        debit: receivable_code(p.provider, p.currency)
+        credit: unapplied_code(p.currency)
+        amount
+        currency: p.currency
+        memo: fit_memo("DUPLICATE payment ${attempt_id} on ${p.id} (${p.reference}): customer paid twice")
+    }
+}
+
+priv fn dup_refund_posting(p: providers.Payment, attempt_id: str, refund_id: str, amount: i64) -> Posting {
+    Posting {
+        mode: p.mode
+        key: attempt_refund_key(AttemptRef { provider: p.provider.clone(), payment_id: p.id.clone(), attempt_id: attempt_id.clone(), refund_id: refund_id.clone() })
+        debit: unapplied_code(p.currency)
+        credit: receivable_code(p.provider, p.currency)
+        amount
+        currency: p.currency
+        memo: fit_memo("refund ${refund_id} of duplicate payment ${attempt_id} on ${p.id}")
     }
 }
 
@@ -79,10 +110,20 @@ pub fn handle(mut p: providers.Payment, ev: providers.Event) -> Handled {
     if o == providers.Outcome.Applied || o == providers.Outcome.LateSuccess {
         match ev.kind {
             .PaymentCaptured => { posting = .Some(capture_posting(p)) }
-            .RefundSucceeded => { posting = .Some(refund_posting(p, ev.refund_id, ev.amount)) }
+            .RefundSucceeded => {
+                if ev.attempt_id != "" && p.attempt_id != "" && ev.attempt_id != p.attempt_id {
+                    posting = .Some(dup_refund_posting(p, ev.attempt_id, ev.refund_id, ev.amount))
+                } else {
+                    posting = .Some(refund_posting(p, ev.refund_id, ev.amount))
+                }
+            }
             .DisputeLost => { posting = .Some(dispute_lost_posting(p, ev.dispute_id, ev.amount)) }
             _ => ()
         }
+    }
+    if o == providers.Outcome.DuplicateSuccess {
+        if ev.kind == .PaymentCaptured { posting = .Some(dup_capture_posting(p, ev.attempt_id, ev.amount)) }
+        review = .Some("PAID TWICE: payment ${p.id} (${p.reference}) was already paid by attempt ${p.attempt_id}; attempt ${ev.attempt_id} (event ${ev.id}) also succeeded; the second payment is recorded as unapplied and one of them must be refunded")
     }
     if o == providers.Outcome.LateSuccess {
         review = .Some("LATE SUCCESS: payment ${p.id} (${p.reference}) was marked failed and the provider later confirmed it (event ${ev.id}); check the customer was not charged twice or asked to pay again")
@@ -100,7 +141,14 @@ pub fn handle(mut p: providers.Payment, ev: providers.Event) -> Handled {
 pub fn postings_for_state(p: providers.Payment) -> Vec<Posting> {
     let out: Vec<Posting> = []
     if p.captured > 0 { out.push(capture_posting(p)) }
-    for r in p.refunds { out.push(refund_posting(p, r.id, r.amount)) }
+    for r in p.refunds {
+        if r.attempt_id == "" || r.attempt_id == p.attempt_id {
+            out.push(refund_posting(p, r.id, r.amount))
+        } else {
+            out.push(dup_refund_posting(p, r.attempt_id, r.id, r.amount))
+        }
+    }
+    for d in p.duplicates { if d.captured { out.push(dup_capture_posting(p, d.attempt_id, d.amount)) } }
     for d in p.disputes { if d.state == .Lost { out.push(dispute_lost_posting(p, d.id, d.amount)) } }
     out
 }

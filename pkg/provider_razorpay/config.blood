@@ -1,0 +1,66 @@
+namespace provider_razorpay
+
+// Configuration. TEST MODE ONLY: a live key id (rzp_live_...) or any id that is not positively a
+// test key is refused when the config is built, and live mode is locked (mode.LIVE_UNLOCKED).
+
+pub const HOST: str = "api.razorpay.com"
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError { LiveLocked, LiveKey, NotATestKey, Malformed, BadWebhookSecret }
+
+pub struct Config {
+    mode: mode.Mode
+    /// The key id (not secret by itself, but never printed either).
+    priv key_id: std.Redacted<str>
+    priv key_secret: std.Redacted<str>
+    priv webhook_secret: Option<webhooks.Secret>
+    /// How far back `find_payment` scans orders (seconds). Default 2 days.
+    lookback_secs: u64
+}
+
+priv fn map_key(e: provider_http.KeyError) -> ConfigError {
+    match e {
+        .LiveKey => ConfigError.LiveKey
+        .LiveLocked => ConfigError.LiveLocked
+        .NotATestKey => ConfigError.NotATestKey
+        .Malformed => ConfigError.Malformed
+    }
+}
+
+/// A Razorpay config in Test mode. The id must start with `rzp_test_`.
+pub fn Config.test(key_id: str, key_secret: str) -> Config fails { ConfigError } {
+    try { provider_http.check_test_key(key_id, ["rzp_test_"])? } catch { e => fail map_key(e) }
+    if key_secret.len() < 8 || key_secret.len() > 256 { fail .Malformed }
+    for i in 0..key_secret.len() { if key_secret.byte(i) <= 32 || key_secret.byte(i) == 127 { fail .Malformed } }
+    // a secret that itself looks like a live key id is a mix-up: refuse
+    if key_secret.lower().contains("_live_") { fail .LiveKey }
+    Config { mode: .Test, key_id: std.Redacted.new(key_id.clone()), key_secret: std.Redacted.new(key_secret.clone()), webhook_secret: .None, lookback_secs: 172800 }
+}
+
+pub fn Config.for_mode(key_id: str, key_secret: str, m: mode.Mode) -> Config fails { ConfigError } {
+    try { mode.Mode.require_unlocked(m)? } catch { mode.ModeError.LiveLocked => fail .LiveLocked }
+    Config.test(key_id, key_secret)?
+}
+
+pub fn Config.with_webhook_secret(c: Config, secret: str) -> Config fails { ConfigError } {
+    let s = try { webhooks.Secret.razorpay(secret)? } catch { _ => fail .BadWebhookSecret }
+    Config { mode: c.mode, key_id: std.Redacted.new(std.Redacted.expose(c.key_id).to_owned()), key_secret: std.Redacted.new(std.Redacted.expose(c.key_secret).to_owned()), webhook_secret: .Some(s), lookback_secs: c.lookback_secs }
+}
+
+/// The Authorization header value: Basic base64(key_id:key_secret). Built only at the transport.
+pub fn Config.basic_auth(c: Config) -> std.Redacted<str> {
+    let raw = "${std.Redacted.expose(c.key_id)}:${std.Redacted.expose(c.key_secret)}"
+    std.Redacted.new("Basic ${std.enc.base64_str(std.bytes.of_str(raw).view_of(), std.enc.Base64.Standard)}")
+}
+
+/// `RAZORPAY_TEST_KEY_ID`, `RAZORPAY_TEST_KEY_SECRET` and (optional) `RAZORPAY_TEST_WEBHOOK_SECRET`.
+/// None if the key id is not set (live tests then skip). A set but unacceptable key is an error.
+pub fn Config.from_env() -> Option<Config> needs { std.sys.Env } fails { ConfigError } {
+    let id = std.sys.Env.var("RAZORPAY_TEST_KEY_ID")
+    let .Some(kid) = id else { return .None }
+    let sec = std.sys.Env.var("RAZORPAY_TEST_KEY_SECRET")
+    let .Some(ksec) = sec else { fail .Malformed }
+    let c = Config.test(kid, ksec)?
+    if std.sys.Env.var("RAZORPAY_TEST_WEBHOOK_SECRET") is .Some(w) { return .Some(Config.with_webhook_secret(c, w)?) }
+    .Some(c)
+}

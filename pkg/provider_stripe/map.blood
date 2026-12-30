@@ -1,0 +1,162 @@
+namespace provider_stripe
+
+// Stripe objects -> our shared types. Everything here READS; nothing guesses: a status or currency
+// we do not recognise is an error (`Unparseable`, with the value in the code), never a silent default.
+//
+// Mapping of one PaymentIntent (pi_...) to one Payment:
+//   requires_payment_method / requires_confirmation / requires_action -> created
+//        (but requires_payment_method WITH a last_payment_error -> failed: the attempt failed, a retry is allowed)
+//   processing -> pending      requires_capture -> authorized      succeeded -> captured      canceled -> cancelled
+
+priv fn bad(write: bool, code: str, msg: str) -> providers.ProviderError {
+    providers.ProviderError.new(.Unparseable, if write { providers.Certainty.Unknown } else { providers.Certainty.NothingCreated }, code, msg)
+}
+
+pub const NS: u64 = 1000000000
+
+/// Our two currencies. Anything else is refused, not converted.
+pub fn currency_of(code: str, write: bool) -> money.Currency fails { providers.ProviderError } {
+    let up = code.upper()
+    if up == "INR" { return money.Currency.INR }
+    if up == "USD" { return money.Currency.USD }
+    fail bad(write, "unsupported_currency", "currency ${code} is not supported (INR and USD only)")
+}
+
+pub fn currency_param(c: money.Currency) -> str fails { providers.ProviderError } {
+    if c == money.Currency.INR { return "inr" }
+    if c == money.Currency.USD { return "usd" }
+    fail providers.ProviderError.new(.Unsupported, .NothingCreated, "unsupported_currency", "only INR and USD are supported")
+}
+
+/// A string field if it is one, else "": for fields where an odd shape must not turn a good answer into an error.
+priv fn soft(c: std.json.Cursor, key: str) -> str {
+    match try { provider_http.jstr(c, key, false)? } {
+        .Ok(v) => v ?? ""
+        .Err(_) => ""
+    }
+}
+
+priv fn has_obj(c: std.json.Cursor, key: str) -> bool {
+    match try { provider_http.jobj(c, key, false)? } {
+        .Ok(v) => v is .Some(_)
+        .Err(_) => false
+    }
+}
+
+priv fn str_or(c: std.json.Cursor, key: str, write: bool) -> str fails { providers.ProviderError } {
+    provider_http.jstr(c, key, write)? ?? ""
+}
+
+priv fn meta_reference(c: std.json.Cursor, write: bool) -> str fails { providers.ProviderError } {
+    let m = provider_http.jobj(c, "metadata", write)?
+    let .Some(x) = m else { return "" }
+    str_or(x, "bp_reference", write)?
+}
+
+/// A PaymentIntent object as a Payment. `write` says whether the call that produced it changed
+/// anything (so an unreadable field means "outcome unknown" rather than "nothing happened").
+pub fn payment_of(c: std.json.Cursor, cfg: Config, write: bool) -> providers.Payment fails { providers.ProviderError } {
+    let id = provider_http.jstr(c, "id", write)? ?? ""
+    if id.len() == 0 { fail bad(write, "missing_id", "PaymentIntent without an id") }
+    let live = provider_http.jbool(c, "livemode", write)? ?? false
+    let want_live = cfg.mode == mode.Mode.Live
+    if live != want_live { fail providers.ProviderError.new(.WrongMode, .Unknown, "wrong_mode", "the object's mode does not match the configured mode") }
+    let amount = provider_http.ji64(c, "amount", write)?
+    let .Some(amt) = amount else { fail bad(write, "missing_amount", "PaymentIntent without an amount") }
+    let cur = currency_of(provider_http.jstr(c, "currency", write)? ?? "", write)?
+    let status = provider_http.jstr(c, "status", write)? ?? ""
+    let created = (provider_http.ji64(c, "created", write)? ?? 0).to_u64()
+    let auto = (provider_http.jstr(c, "capture_method", write)? ?? "automatic") != "manual"
+    let p = providers.Payment.new(id, "stripe", meta_reference(c, write)?, cur, amt, .Other, auto, created * NS)
+    p.mode = cfg.mode
+    let err = provider_http.jobj(c, "last_payment_error", write)?
+    p.attempt_id = ""
+    p.attempt_id = soft(c, "latest_charge")
+    if status == "requires_payment_method" || status == "requires_confirmation" || status == "requires_action" {
+        if status == "requires_payment_method" && err is .Some(_) {
+            p.state = .Failed
+            if err is .Some(e) { p.failure = str_or(e, "code", write)? }
+            p.failed_attempt = p.attempt_id.clone()
+        }
+    } else if status == "processing" {
+        p.state = .Pending
+    } else if status == "requires_capture" {
+        p.state = .Authorized
+        p.authorized = provider_http.ji64(c, "amount_capturable", write)? ?? amt
+    } else if status == "succeeded" {
+        p.state = .Captured
+        p.captured = provider_http.ji64(c, "amount_received", write)? ?? amt
+        p.authorized = p.captured
+    } else if status == "canceled" {
+        p.state = .Cancelled
+    } else {
+        fail bad(write, "unrecognized_status", "unrecognized PaymentIntent status '${status}'")
+    }
+    p.updated_at = p.created_at
+    p
+}
+
+/// Refund status -> ours. Unknown statuses are errors, not guesses.
+pub fn refund_state(status: str, write: bool) -> providers.RefundState fails { providers.ProviderError } {
+    if status == "succeeded" { return .Succeeded }
+    if status == "pending" || status == "requires_action" { return .Pending }
+    if status == "failed" || status == "canceled" { return .Failed }
+    fail bad(write, "unrecognized_status", "unrecognized refund status '${status}'")
+}
+
+pub fn refund_of(c: std.json.Cursor, cfg: Config, write: bool) -> providers.Refund fails { providers.ProviderError } {
+    let id = provider_http.jstr(c, "id", write)? ?? ""
+    if id.len() == 0 { fail bad(write, "missing_id", "refund without an id") }
+    let live = provider_http.jbool(c, "livemode", write)? ?? false
+    if live != (cfg.mode == mode.Mode.Live) { fail providers.ProviderError.new(.WrongMode, .Unknown, "wrong_mode", "the object's mode does not match the configured mode") }
+    let amt = provider_http.ji64(c, "amount", write)? ?? 0
+    let state = refund_state(provider_http.jstr(c, "status", write)? ?? "", write)?
+    providers.Refund {
+        id: id, payment_id: provider_http.jstr(c, "payment_intent", write)? ?? "", reference: meta_reference(c, write)?
+        amount: amt, state, created_at: (provider_http.ji64(c, "created", write)? ?? 0).to_u64() * NS
+    }
+}
+
+pub fn checkout_of(c: std.json.Cursor, cfg: Config, write: bool) -> providers.Checkout fails { providers.ProviderError } {
+    let id = provider_http.jstr(c, "id", write)? ?? ""
+    let url = provider_http.jstr(c, "url", write)? ?? ""
+    if id.len() == 0 || url.len() == 0 { fail bad(write, "missing_field", "Checkout Session without an id or url") }
+    let live = provider_http.jbool(c, "livemode", write)? ?? false
+    if live != (cfg.mode == mode.Mode.Live) { fail providers.ProviderError.new(.WrongMode, .Unknown, "wrong_mode", "the object's mode does not match the configured mode") }
+    providers.Checkout {
+        id: id, url, reference: str_or(c, "client_reference_id", write)?
+        amount: provider_http.ji64(c, "amount_total", write)? ?? 0
+        currency: currency_of(provider_http.jstr(c, "currency", write)? ?? "", write)?
+        expires_at: (provider_http.ji64(c, "expires_at", write)? ?? 0).to_u64() * NS
+    }
+}
+
+/// A Stripe error response -> our error. `status` is the HTTP status. The message is Stripe's own
+/// text (no secrets), cut to 200 bytes.
+pub fn error_of(status: u16, body: [u8], write: bool) -> providers.ProviderError {
+    let fallback = providers.ProviderError.new(.InvalidRequest, .NothingCreated, "http_${status}", "the provider refused the request")
+    let root = try { provider_http.json_object(body, write)? }
+    let r = match root { .Ok(x) => x, .Err(_) => return fallback }
+    let eo = try { provider_http.jobj(r, "error", write)? }
+    let e = match eo { .Ok(x) => x, .Err(_) => return fallback }
+    let .Some(err) = e else { return fallback }
+    let typ = soft(err, "type")
+    let code = soft(err, "code")
+    let decline = soft(err, "decline_code")
+    let msg = if soft(err, "message").len() > 0 { soft(err, "message") } else { "the provider refused the request" }
+    let short = if msg.len() > 200 { msg[0..200].clone() } else { msg.clone() }
+    let has_pi = has_obj(err, "payment_intent")
+    if typ == "idempotency_error" { return providers.ProviderError.new(.DuplicateKeyDifferentInput, .NothingCreated, "idempotency_error", short) }
+    if code == "resource_missing" { return providers.ProviderError.new(.NotFound, .NothingCreated, code, short) }
+    if code == "payment_intent_unexpected_state" || code == "charge_already_refunded" || code == "charge_already_captured" || code == "payment_intent_unexpected_state" {
+        return providers.ProviderError.new(.InvalidState, .NothingCreated, code, short)
+    }
+    if typ == "card_error" {
+        let cert = if has_pi { providers.Certainty.ObjectCreated } else { providers.Certainty.NothingCreated }
+        if decline == "insufficient_funds" || code == "insufficient_funds" { return providers.ProviderError.new(.InsufficientFunds, cert, "insufficient_funds", short) }
+        return providers.ProviderError.new(.Declined, cert, if code.len() > 0 { code } else { "card_declined" }, short)
+    }
+    if typ == "authentication_error" { return providers.ProviderError.new(.AuthFailed, .NothingCreated, code, short) }
+    if typ == "rate_limit_error" { return providers.ProviderError.new(.RateLimited, .NothingCreated, code, short) }
+    providers.ProviderError.new(.InvalidRequest, .NothingCreated, if code.len() > 0 { code } else { "invalid_request" }, short)
+}

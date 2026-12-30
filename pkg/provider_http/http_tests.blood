@@ -1,0 +1,218 @@
+namespace provider_http
+
+priv fn req(method: str, url: str) -> HttpRequest {
+    HttpRequest { method: method.clone(), url: url.clone(), headers: [], body: [], auth: .None }
+}
+
+test "url allow-list: only https, only the allowed host, no user-info, port 443 only" {
+    let hosts = ["api.stripe.com"]
+    assert url_problem("https://api.stripe.com/v1/payment_intents", hosts) is .None
+    assert url_problem("https://API.Stripe.com/v1/x?a=b", hosts) is .None
+    assert url_problem("https://api.stripe.com:443/v1/x", hosts) is .None
+    assert url_problem("http://api.stripe.com/v1/x", hosts) is .Some(_)
+    assert url_problem("https://api.stripe.com.evil.example/v1/x", hosts) is .Some(_)
+    assert url_problem("https://evil.example/api.stripe.com/", hosts) is .Some(_)
+    assert url_problem("https://api.stripe.com@evil.example/v1", hosts) is .Some(_)
+    assert url_problem("https://evil.example@api.stripe.com/v1", hosts) is .Some(_)
+    assert url_problem("https://api.stripe.com:8443/v1", hosts) is .Some(_)
+    assert url_problem("https://api.stripe.com", hosts) is .Some(_)
+    assert url_problem("https://api.stripe.com/v1/x y", hosts) is .Some(_)
+    assert url_problem("https://api.stripe.com/v1/x\n", hosts) is .Some(_)
+    assert url_problem("https://localhost/v1", hosts) is .Some(_)
+    assert url_problem("", hosts) is .Some(_)
+    assert url_problem("ftp://api.stripe.com/", hosts) is .Some(_)
+}
+
+test "status mapping: 5xx on a WRITE is Unknown, on a read NothingCreated; 429 is a refusal; 409 is InProgress" {
+    let w500 = classify_status(500, true) ?? providers.ProviderError.new(.Declined, .NothingCreated, "", "")
+    assert w500.kind == .Unavailable && w500.certainty == .Unknown
+    assert (classify_status(503, true) ?? w500).certainty == .Unknown
+    let r500 = classify_status(500, false) ?? w500
+    assert r500.certainty == .NothingCreated
+    let rl = classify_status(429, true) ?? w500
+    assert rl.kind == .RateLimited && rl.certainty == .NothingCreated
+    let c = classify_status(409, true) ?? w500
+    assert c.kind == .InProgress && c.certainty == .Unknown
+    assert (classify_status(401, true) ?? w500).kind == .AuthFailed
+    assert (classify_status(404, false) ?? w500).kind == .NotFound
+    assert classify_status(200, true) is .None && classify_status(201, true) is .None
+    // an ordinary 4xx is the provider's own business: not classified here
+    assert classify_status(400, true) is .None && classify_status(402, true) is .None
+}
+
+test "transport errors: not sent is NothingCreated, a lost answer on a write is Unknown" {
+    let a = transport_error(TransportError.NotSent { why: "TLS" }, true)
+    assert a.certainty == .NothingCreated
+    let b = transport_error(TransportError.Unknown { why: "timeout" }, true)
+    assert b.kind == .Timeout && b.certainty == .Unknown
+    assert transport_error(TransportError.TooLarge, true).certainty == .Unknown
+    assert transport_error(TransportError.Redirect { to: "https://evil.example/" }, true).code == "redirect_refused"
+}
+
+test "backoff: exponential, capped, Retry-After honoured and capped" {
+    let r = Retry { max_attempts: 4, base_ms: 500, cap_ms: 30000 }
+    assert backoff_ms(r, 1, .None) == 500
+    assert backoff_ms(r, 2, .None) == 1000
+    assert backoff_ms(r, 3, .None) == 2000
+    assert backoff_ms(r, 20, .None) == 30000
+    assert backoff_ms(r, 1, .Some(5)) == 5000
+    assert backoff_ms(r, 1, .Some(0)) == 500
+    assert backoff_ms(r, 1, .Some(100000)) == 30000
+}
+
+test "redirects are NEVER followed: a 302 is refused and no second request is made" {
+    provide { Replay([Exchange.with_header(Exchange.ok("GET", "https://api.stripe.com/v1/x", 302, ""), "Location", "https://evil.example/steal")]) } {
+        let r = try { Http.send(req("GET", "https://api.stripe.com/v1/x"))? }
+        match r {
+            .Ok(_) => assert false
+            .Err(e) => assert e == TransportError.Redirect { to: "https://evil.example/steal" }
+        }
+        assert HttpTap.sent().len() == 1
+        assert HttpTap.remaining() == 0
+    }
+    for status in [301u16, 303, 307, 308] {
+        let r2 = provide { Replay([Exchange.ok("GET", "https://api.stripe.com/v1/x", status, "")]) } { try { Http.send(req("GET", "https://api.stripe.com/v1/x"))? } }
+        assert r2 is .Err(TransportError.Redirect { .. })
+    }
+}
+
+test "replay: the credential is attached and visible only to the test; requests out of order are caught" {
+    provide { Replay([Exchange.ok("POST", "https://api.stripe.com/v1/a", 200, "{}"), Exchange.ok("GET", "https://api.stripe.com/v1/b", 200, "{}")]) } {
+        let r = HttpRequest { method: "POST", url: "https://api.stripe.com/v1/a", headers: [providers.Header { name: "idempotency-key", value: "k1" }], body: std.bytes.of_str("a=1"), auth: .Some(std.Redacted.new("Bearer sk_test_canary123")) }
+        let ok = Http.send(r)?
+        assert ok.status == 200
+        // formatting a request prints nothing secret
+        assert !HttpRequest.describe(r).contains("canary") && !HttpRequest.describe(r).contains("sk_test")
+        // an unplanned request is refused and not consumed
+        let bad = try { Http.send(req("GET", "https://api.stripe.com/v1/other"))? }
+        assert bad is .Err(TransportError.NotSent { .. })
+        let sent = HttpTap.sent()
+        assert sent.len() == 2 && sent[0].auth == "Bearer sk_test_canary123" && sent[0].body == "a=1"
+        assert HttpTap.remaining() == 1
+    }
+}
+
+test "retries: 429 is retried with the same request; a 5xx or lost answer only when the key makes it safe" {
+    provide { std.sys.Clock.Test } {
+        // 429, 429, then success: three identical requests
+        let script: Vec<Exchange> = [Exchange.with_header(Exchange.ok("POST", "https://api.stripe.com/v1/a", 429, ""), "Retry-After", "2"), Exchange.ok("POST", "https://api.stripe.com/v1/a", 429, ""), Exchange.ok("POST", "https://api.stripe.com/v1/a", 200, "{}")].to_vec()
+        let r = provide { Replay(script.clone()) } {
+            let x = send_retrying(req("POST", "https://api.stripe.com/v1/a"), Retry.standard(), false)?
+            assert HttpTap.sent().len() == 3
+            x
+        }
+        assert r.status == 200
+        // 500 on a write WITHOUT a safe key: not retried, returned as is (the caller says Unknown)
+        let r2 = provide { Replay([Exchange.ok("POST", "https://api.stripe.com/v1/a", 500, "boom"), Exchange.ok("POST", "https://api.stripe.com/v1/a", 200, "{}")]) } {
+            let x = send_retrying(req("POST", "https://api.stripe.com/v1/a"), Retry.standard(), false)?
+            assert HttpTap.sent().len() == 1
+            x
+        }
+        assert r2.status == 500
+        // the same 500 WITH a key the provider honours: retried
+        let r3 = provide { Replay([Exchange.ok("POST", "https://api.stripe.com/v1/a", 500, "boom"), Exchange.ok("POST", "https://api.stripe.com/v1/a", 200, "{}")]) } {
+            let x = send_retrying(req("POST", "https://api.stripe.com/v1/a"), Retry.standard(), true)?
+            assert HttpTap.sent().len() == 2
+            x
+        }
+        assert r3.status == 200
+        // a lost answer: retried only when safe, and never when the request never left
+        let lost = provide { Replay([Exchange.fails("POST", "https://api.stripe.com/v1/a", TransportError.Unknown { why: "timeout" })]) } {
+            try { send_retrying(req("POST", "https://api.stripe.com/v1/a"), Retry.standard(), false)? }
+        }
+        assert lost is .Err(TransportError.Unknown { .. })
+        let notsent = provide { Replay([Exchange.fails("POST", "https://api.stripe.com/v1/a", TransportError.NotSent { why: "TLS" }), Exchange.ok("POST", "https://api.stripe.com/v1/a", 200, "{}")]) } {
+            let x = try { send_retrying(req("POST", "https://api.stripe.com/v1/a"), Retry.standard(), true)? }
+            assert HttpTap.sent().len() == 1
+            x
+        }
+        assert notsent is .Err(TransportError.NotSent { .. })
+        // attempts are bounded
+        let always = provide { Replay([Exchange.ok("GET", "https://api.stripe.com/v1/a", 429, ""), Exchange.ok("GET", "https://api.stripe.com/v1/a", 429, ""), Exchange.ok("GET", "https://api.stripe.com/v1/a", 429, ""), Exchange.ok("GET", "https://api.stripe.com/v1/a", 429, ""), Exchange.ok("GET", "https://api.stripe.com/v1/a", 200, "")]) } {
+            let x = send_retrying(req("GET", "https://api.stripe.com/v1/a"), Retry.standard(), true)?
+            assert HttpTap.sent().len() == 4
+            x
+        }
+        assert always.status == 429
+    }
+}
+
+// ── keys, form encoding, JSON ────────────────────────────────────────────────
+
+priv fn key_err(k: str) -> Option<KeyError> {
+    match try { check_test_key(k, ["sk_test_", "rk_test_", "rzp_test_"])? } {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "keys: live keys are refused BY NAME, only recognised test keys pass, everything else fails closed" {
+    assert key_err("sk_test_51Habcdefghijklmnop") is .None
+    assert key_err("rk_test_51Habcdefghijklmnop") is .None
+    assert key_err("rzp_test_AbCdEfGhIjKlMn") is .None
+    assert key_err("sk_live_51Habcdefghijklmnop") == .Some(KeyError.LiveKey)
+    assert key_err("rk_live_51Habcdefghijklmnop") == .Some(KeyError.LiveKey)
+    assert key_err("rzp_live_AbCdEfGhIjKlMn") == .Some(KeyError.LiveKey)
+    assert key_err("pk_live_51Habcdefghijklmnop") == .Some(KeyError.LiveKey)
+    assert key_err("SK_LIVE_51Habcdefghijklmnop") == .Some(KeyError.LiveKey)
+    assert key_err("sk_test_51Habc_live_defghijkl") == .Some(KeyError.LiveKey)
+    // not recognisable: refused, not guessed
+    assert key_err("pk_test_51Habcdefghijklmnop") == .Some(KeyError.NotATestKey)
+    assert key_err("whsec_abcdefghijklmnop") == .Some(KeyError.NotATestKey)
+    assert key_err("abcdefghijklmnopqrstuv") == .Some(KeyError.NotATestKey)
+    assert key_err("test_sk_test_51Habcdefghijk") == .Some(KeyError.NotATestKey)
+    assert key_err("") == .Some(KeyError.Malformed)
+    assert key_err("sk_test_") == .Some(KeyError.Malformed)
+    assert key_err("sk_test_51Habc defghijklmnop") == .Some(KeyError.Malformed)
+    assert key_err("sk_test_51Habcdefghijk\nlmnop") == .Some(KeyError.Malformed)
+    assert key_err("sk_test_${"a".repeat(300)}") == .Some(KeyError.Malformed)
+}
+
+test "form encoding: reserved characters, brackets, spaces and non-ASCII are percent-encoded" {
+    assert pct("abcXYZ019-._~") == "abcXYZ019-._~"
+    assert pct("a b&c=d/e?f#g") == "a%20b%26c%3Dd%2Fe%3Ff%23g"
+    assert pct("metadata[bp_reference]") == "metadata%5Bbp_reference%5D"
+    assert pct("é") == "%C3%A9"
+    assert pct("") == ""
+    assert form([("amount", "1000"), ("metadata[ref]", "A B&C")]) == "amount=1000&metadata%5Bref%5D=A%20B%26C"
+    assert form(Vec.new<(str, str)>()) == ""
+}
+
+test "json: strict readers report, never guess" {
+    let body = std.bytes.of_str("{\"id\":\"pi_1\",\"amount\":1000,\"ok\":true,\"meta\":{\"k\":\"v\"},\"items\":[{\"a\":1},{\"a\":2}],\"nothing\":null,\"s\":5}")
+    let c = json_object(body.view_of(), false)?
+    assert jstr(c, "id", false)? == .Some("pi_1")
+    assert ji64(c, "amount", false)? == .Some(1000)
+    assert jbool(c, "ok", false)? == .Some(true)
+    assert jstr(c, "missing", false)? is .None
+    assert jobj(c, "nothing", false)? is .None
+    assert jobj(c, "missing", false)? is .None
+    let m = jobj(c, "meta", false)?
+    match m {
+        .Some(x) => assert jstr(x, "k", false)? == .Some("v")
+        .None => assert false
+    }
+    let items = jarr(c, "items", false)?
+    assert items.len() == 2
+    assert ji64(json_object(items[1].view_of(), false)?, "a", false)? == .Some(2)
+    assert jarr(c, "missing", false)?.len() == 0
+    // wrong types are Unparseable
+    assert (try { jstr(c, "amount", false)? }) is .Err(_)
+    assert (try { ji64(c, "id", false)? }) is .Err(_)
+    assert (try { jarr(c, "id", false)? }) is .Err(_)
+    // bodies that are not objects
+    assert (try { json_object(std.bytes.of_str("[1,2]").view_of(), false)? }) is .Err(_)
+    assert (try { json_object(std.bytes.of_str("not json").view_of(), false)? }) is .Err(_)
+    assert (try { json_object(std.bytes.of_str("").view_of(), false)? }) is .Err(_)
+    // truncated or corrupt JSON is caught the moment a field is read; for a WRITE that is Unknown
+    // (the provider probably acted), for a read NothingCreated
+    let bad = json_object(std.bytes.of_str("{\"id\":\"pi_1\",\"amou").view_of(), true)?
+    match try { ji64(bad, "amount", true)? } {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .Unparseable && e.certainty == .Unknown
+    }
+    match try { ji64(bad, "amount", false)? } {
+        .Ok(_) => assert false
+        .Err(e) => assert e.certainty == .NothingCreated
+    }
+}

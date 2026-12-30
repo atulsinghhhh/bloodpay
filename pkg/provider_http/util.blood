@@ -1,0 +1,147 @@
+namespace provider_http
+
+// Shared helpers for provider clients: strict JSON reading that reports instead of guessing, form
+// encoding, and credential checks that refuse live keys.
+
+// ── credentials: test mode only, fail closed ────────────────────────────────
+
+@derive(Copy, Eq, Show)
+pub enum KeyError {
+    /// A LIVE key (rzp_live_, sk_live_, rk_live_, pk_live_ ...): refused by name.
+    LiveKey
+    /// Live mode is locked (mode.LIVE_UNLOCKED).
+    LiveLocked
+    /// Not recognisably a test key for this provider: refused (fail closed).
+    NotATestKey
+    /// Empty, too short or too long, or containing spaces or control characters.
+    Malformed
+}
+
+/// Accept `text` only if it POSITIVELY starts with one of `test_prefixes`. Anything that looks like
+/// a live key, or that we cannot recognise, is refused. The error never contains the key.
+pub fn check_test_key(text: str, test_prefixes: [str]) -> () fails { KeyError } {
+    if text.len() < 12 || text.len() > 256 { fail .Malformed }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b == 127 { fail .Malformed }
+    }
+    let l = text.lower()
+    // refused by NAME first, so a live key is never mistaken for "unrecognised"
+    if l.starts_with("sk_live_") || l.starts_with("rk_live_") || l.starts_with("pk_live_") || l.starts_with("rzp_live_") || l.contains("_live_") {
+        fail .LiveKey
+    }
+    for p in test_prefixes { if text.starts_with(p) { return } }
+    fail .NotATestKey
+}
+
+// ── JSON ─────────────────────────────────────────────────────────────────────
+
+priv fn unreadable(write: bool, what: str) -> providers.ProviderError {
+    providers.ProviderError.new(.Unparseable, if write { providers.Certainty.Unknown } else { providers.Certainty.NothingCreated }, "unparseable", what)
+}
+
+/// The top-level object of a response body, or `Unparseable` (certainty Unknown for a write: the
+/// provider answered, so it probably acted, but we cannot read what it did).
+pub fn json_object(body: [u8], write: bool) -> std.json.Cursor fails { providers.ProviderError } {
+    if body.len() == 0 || body.len() > MAX_RESPONSE { fail unreadable(write, "empty or oversized body") }
+    let c = std.json.Cursor.new(body)
+    let k = try { std.json.Cursor.kind(c)? } catch { _ => fail unreadable(write, "not JSON") }
+    if k != std.json.Kind.Object { fail unreadable(write, "not a JSON object") }
+    c
+}
+
+pub fn jstr(c: std.json.Cursor, key: str, write: bool) -> Option<str> fails { providers.ProviderError } {
+    try { std.json.Cursor.opt_str(c, key)? } catch { _ => fail unreadable(write, "field ${key} is not a string") }
+}
+
+pub fn ji64(c: std.json.Cursor, key: str, write: bool) -> Option<i64> fails { providers.ProviderError } {
+    try { std.json.Cursor.opt_i64(c, key)? } catch { _ => fail unreadable(write, "field ${key} is not an integer") }
+}
+
+pub fn jbool(c: std.json.Cursor, key: str, write: bool) -> Option<bool> fails { providers.ProviderError } {
+    try { std.json.Cursor.opt_bool(c, key)? } catch { _ => fail unreadable(write, "field ${key} is not a boolean") }
+}
+
+/// A nested object, None if the field is absent or null.
+pub fn jobj(c: std.json.Cursor, key: str, write: bool) -> Option<std.json.Cursor> fails { providers.ProviderError } {
+    let f = try { std.json.Cursor.opt_field(c, key)? } catch { _ => fail unreadable(write, "field ${key} unreadable") }
+    match f {
+        .None => .None
+        .Some(x) => {
+            let k = try { std.json.Cursor.kind(x)? } catch { _ => fail unreadable(write, "field ${key} unreadable") }
+            if k == std.json.Kind.Null { return .None }
+            if k != std.json.Kind.Object { fail unreadable(write, "field ${key} is not an object") }
+            .Some(x)
+        }
+    }
+}
+
+/// The elements of an array field (empty if absent), each as its OWN raw JSON text; read one with `json_object`.
+pub fn jarr(c: std.json.Cursor, key: str, write: bool) -> Vec<Vec<u8>> fails { providers.ProviderError } {
+    let out: Vec<Vec<u8>> = []
+    let f = try { std.json.Cursor.opt_field(c, key)? } catch { _ => fail unreadable(write, "field ${key} unreadable") }
+    let .Some(arr) = f else { return out }
+    let k = try { std.json.Cursor.kind(arr)? } catch { _ => fail unreadable(write, "field ${key} unreadable") }
+    if k != std.json.Kind.Array { fail unreadable(write, "field ${key} is not an array") }
+    let it = arr
+    while true {
+        let n = try { std.json.Cursor.next_elem(mut it)? } catch { _ => fail unreadable(write, "array ${key} unreadable") }
+        let .Some(e) = n else { break }
+        let raw = try { std.json.Cursor.raw(e)? } catch { _ => fail unreadable(write, "array ${key} unreadable") }
+        out.push(raw.to_vec())
+        if out.len() > 1000 { fail unreadable(write, "array ${key} too long") }
+    }
+    out
+}
+
+// ── form encoding (Stripe) ───────────────────────────────────────────────────
+
+/// Percent-encode for `application/x-www-form-urlencoded`: letters, digits and `-._~` stay, everything
+/// else (including brackets, spaces and non-ASCII bytes) becomes %XX.
+pub fn pct(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() * 3)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let keep = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+        if keep {
+            o.push_byte(b)
+        } else {
+            o.push_byte(37)
+            o.push_byte(std.enc.hex_digit_upper(b.to_u64() >> 4))
+            o.push_byte(std.enc.hex_digit_upper(b.to_u64() & 15))
+        }
+    }
+    o.to_str() ?? ""
+}
+
+/// `a=1&b=2` from pairs, both sides encoded.
+pub fn form(pairs: Vec<(str, str)>) -> str {
+    let o = std.bytes.Bytes.with_capacity(64)
+    for i in 0..pairs.len() {
+        if i > 0 { o.push_byte(38) }
+        o.push_str(pct(pairs[i].0))
+        o.push_byte(61)
+        o.push_str(pct(pairs[i].1))
+    }
+    o.to_str() ?? ""
+}
+
+// ── JSON request bodies ──────────────────────────────────────────────────────
+
+/// A JSON string literal for `s`: quotes, backslashes and control characters escaped.
+pub fn jq(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 2)
+    o.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { o.push_str("\\\"") }
+        else if b == 92 { o.push_str("\\\\") }
+        else if b < 32 {
+            o.push_str("\\u00")
+            o.push_byte(std.enc.hex_digit_lower(b.to_u64() >> 4))
+            o.push_byte(std.enc.hex_digit_lower(b.to_u64() & 15))
+        } else { o.push_byte(b) }
+    }
+    o.push_byte(34)
+    o.to_str() ?? "\"\""
+}

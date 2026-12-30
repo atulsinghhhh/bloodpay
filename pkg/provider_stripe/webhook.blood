@@ -1,0 +1,141 @@
+namespace provider_stripe
+
+// Stripe webhooks: verify the signature over the RAW body first (timestamp tolerance 5 minutes), check
+// the mode, and only then parse. Event type -> our events:
+//   payment_intent.processing -> payment.pending        payment_intent.amount_capturable_updated (requires_capture) -> payment.authorized
+//   payment_intent.succeeded -> payment.captured        payment_intent.payment_failed -> payment.failed
+//   payment_intent.canceled -> payment.cancelled        refund.created / refund.updated: succeeded -> refund.succeeded, failed or canceled -> refund.failed (pending: ignored)
+//   charge.dispute.created -> dispute.opened            charge.dispute.closed: won -> dispute.won, lost -> dispute.lost (any other status: reported, not guessed)
+// Event types we know are irrelevant are `Ignored`; any other type is `Unrecognized` (reported, never guessed).
+
+/// Event types (and prefixes) we deliberately do not use.
+priv fn ignored_type(t: str) -> bool {
+    let exact = ["charge.succeeded", "charge.updated", "charge.captured", "charge.failed", "charge.pending", "charge.refunded", "charge.refund.updated", "charge.expired", "payment_intent.created", "payment_intent.requires_action", "payment_intent.partially_funded", "refund.created.pending"]
+    for e in exact { if t == e { return true } }
+    let prefixes = ["customer.", "invoice.", "payout.", "balance.", "payment_method.", "setup_intent.", "checkout.session.", "price.", "product.", "plan.", "coupon.", "file.", "review.", "radar.", "source.", "tax_rate.", "transfer.", "application_fee.", "account.", "capability.", "person.", "mandate."]
+    for p in prefixes { if t.starts_with(p) { return true } }
+    false
+}
+
+priv fn unrec(what: str, value: str, object_id: str) -> providers.Parsed {
+    providers.Parsed.Unrecognized { u: providers.Unrecognized { provider: "stripe", what: what.clone(), value: value.clone(), object_id: object_id.clone() } }
+}
+
+priv fn bad_webhook(code: str, msg: str) -> providers.ProviderError {
+    providers.ProviderError.new(.BadWebhook, .NothingCreated, code, msg)
+}
+
+priv fn header_of(req: providers.WebhookRequest, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    let n: u64 = 0
+    for h in req.headers {
+        if h.name.lower() == name {
+            n += 1
+            found = .Some(h.value.clone())
+        }
+    }
+    // two signature headers: ambiguous, refuse rather than pick one
+    if n > 1 { return .None }
+    found
+}
+
+priv fn sc(c: std.json.Cursor, key: str) -> str fails { providers.ProviderError } {
+    provider_http.jstr(c, key, false)? ?? ""
+}
+
+/// The event's payment id: PaymentIntent events carry it as `id`; charge/dispute/refund objects as `payment_intent`.
+pub fn parse_stripe_webhook(cfg: Config, req: providers.WebhookRequest) -> providers.Parsed needs { crypto.Crypto } fails { providers.ProviderError } {
+    // 1. the signature, over the raw body, before ANY parsing
+    let .Some(secret) = cfg.webhook_secret else { fail bad_webhook("no_webhook_secret", "no webhook secret is configured: every webhook is refused") }
+    let header = header_of(req, "stripe-signature")
+    let .Some(h) = header else { fail bad_webhook("no_signature", "missing or duplicate Stripe-Signature header") }
+    try { webhooks.stripe_verify(secret, h, req.body.view_of(), req.now, 300)? } catch {
+        webhooks.WebhookError.OutsideTolerance => fail bad_webhook("stale_timestamp", "the webhook timestamp is outside the tolerance")
+        _ => fail bad_webhook("bad_signature", "the webhook signature is not valid")
+    }
+    // 2. only now read it
+    let root = try { provider_http.json_object(req.body.view_of(), false)? } catch { _ => fail bad_webhook("bad_body", "the webhook body is not a JSON object") }
+    let live = provider_http.jbool(root, "livemode", false)?
+    let .Some(is_live) = live else { fail bad_webhook("no_livemode", "the event does not say which mode it is from") }
+    if is_live != (cfg.mode == mode.Mode.Live) { fail bad_webhook("wrong_mode", "the webhook belongs to another mode") }
+    let id = sc(root, "id")?
+    let typ = sc(root, "type")?
+    if id.len() == 0 || typ.len() == 0 { fail bad_webhook("bad_event", "the event has no id or type") }
+    let created = (provider_http.ji64(root, "created", false)? ?? 0).to_u64() * NS
+    let data = provider_http.jobj(root, "data", false)?
+    let .Some(d) = data else { fail bad_webhook("bad_event", "the event has no data") }
+    let objo = provider_http.jobj(d, "object", false)?
+    let .Some(obj) = objo else { fail bad_webhook("bad_event", "the event has no object") }
+    if ignored_type(typ) { return providers.Parsed.Ignored { what: typ.clone() } }
+    let ev = providers.Event {
+        id: id.clone(), provider: "stripe", kind: .PaymentPending, payment_id: "", refund_id: "", dispute_id: ""
+        amount: 0, currency: money.Currency.INR, occurred_at: created, code: "", attempt_id: "", reference: "", mode: cfg.mode
+    }
+    if typ.starts_with("payment_intent.") {
+        let pi = sc(obj, "id")?
+        let status = sc(obj, "status")?
+        ev.payment_id = pi.clone()
+        ev.reference = meta_ref(obj)?
+        ev.attempt_id = soft_charge(obj)
+        ev.currency = currency_of(sc(obj, "currency")?, false)?
+        if typ == "payment_intent.processing" { ev.kind = .PaymentPending; return providers.Parsed.Event { e: ev } }
+        if typ == "payment_intent.amount_capturable_updated" {
+            if status != "requires_capture" { return unrec("PaymentIntent status", status, pi) }
+            ev.kind = .PaymentAuthorized
+            ev.amount = provider_http.ji64(obj, "amount_capturable", false)? ?? 0
+            return providers.Parsed.Event { e: ev }
+        }
+        if typ == "payment_intent.succeeded" {
+            ev.kind = .PaymentCaptured
+            ev.amount = provider_http.ji64(obj, "amount_received", false)? ?? (provider_http.ji64(obj, "amount", false)? ?? 0)
+            return providers.Parsed.Event { e: ev }
+        }
+        if typ == "payment_intent.payment_failed" {
+            ev.kind = .PaymentFailed
+            let le = provider_http.jobj(obj, "last_payment_error", false)?
+            if le is .Some(x) { ev.code = sc(x, "code")? }
+            return providers.Parsed.Event { e: ev }
+        }
+        if typ == "payment_intent.canceled" { ev.kind = .PaymentCancelled; return providers.Parsed.Event { e: ev } }
+        return unrec("event type", typ, pi)
+    }
+    if typ == "refund.created" || typ == "refund.updated" {
+        let status = sc(obj, "status")?
+        ev.payment_id = sc(obj, "payment_intent")?
+        ev.refund_id = sc(obj, "id")?
+        ev.amount = provider_http.ji64(obj, "amount", false)? ?? 0
+        ev.currency = currency_of(sc(obj, "currency")?, false)?
+        ev.reference = meta_ref(obj)?
+        if status == "succeeded" { ev.kind = .RefundSucceeded; return providers.Parsed.Event { e: ev } }
+        if status == "failed" || status == "canceled" { ev.kind = .RefundFailed; return providers.Parsed.Event { e: ev } }
+        if status == "pending" || status == "requires_action" { return providers.Parsed.Ignored { what: "refund ${status}" } }
+        return unrec("refund status", status, ev.refund_id)
+    }
+    if typ == "charge.dispute.created" || typ == "charge.dispute.closed" {
+        let status = sc(obj, "status")?
+        ev.payment_id = sc(obj, "payment_intent")?
+        ev.dispute_id = sc(obj, "id")?
+        ev.amount = provider_http.ji64(obj, "amount", false)? ?? 0
+        ev.currency = currency_of(sc(obj, "currency")?, false)?
+        if typ == "charge.dispute.created" { ev.kind = .DisputeOpened; return providers.Parsed.Event { e: ev } }
+        if status == "won" { ev.kind = .DisputeWon; return providers.Parsed.Event { e: ev } }
+        if status == "lost" { ev.kind = .DisputeLost; return providers.Parsed.Event { e: ev } }
+        // warning_closed, prevented, and any status Stripe adds later: reported, never guessed
+        return unrec("dispute status", status, ev.dispute_id)
+    }
+    if typ.starts_with("charge.dispute.") { return providers.Parsed.Ignored { what: typ.clone() } }
+    unrec("event type", typ, id)
+}
+
+priv fn meta_ref(obj: std.json.Cursor) -> str fails { providers.ProviderError } {
+    let m = provider_http.jobj(obj, "metadata", false)?
+    let .Some(x) = m else { return "" }
+    provider_http.jstr(x, "bp_reference", false)? ?? ""
+}
+
+priv fn soft_charge(obj: std.json.Cursor) -> str {
+    match try { provider_http.jstr(obj, "latest_charge", false)? } {
+        .Ok(v) => v ?? ""
+        .Err(_) => ""
+    }
+}

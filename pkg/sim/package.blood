@@ -8,6 +8,7 @@ Package {
     deps: [
         Dep { name: "providers", source: .Path { path: "../providers" }, caps: [] }
         Dep { name: "money", source: .Path { path: "../money" }, caps: [] }
+        Dep { name: "mode", source: .Path { path: "../mode" }, caps: [] }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

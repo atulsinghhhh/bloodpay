@@ -7,10 +7,12 @@ namespace payments
 //   income:sales:<CUR>                           Credit-normal  what the customer paid for
 //   contra:refunds:<CUR>                         Debit-normal   money refunded to customers (reduces sales)
 //   expense:chargebacks:<CUR>                    Debit-normal   disputes we lost
+//   liability:unapplied_payments:<CUR>           Credit-normal  money paid TWICE (duplicate attempt), owed back until refunded
 //
 //   captured:        Dr provider_receivable   Cr sales
 //   refund:          Dr refunds               Cr provider_receivable
 //   dispute lost:    Dr chargebacks           Cr provider_receivable
+//   duplicate paid:  Dr provider_receivable   Cr unapplied_payments   (and its refund the reverse)
 //   everything else (authorized, pending, failed, cancelled, dispute opened/won): nothing posts.
 // Fees, settlements and payouts are NOT modelled yet.
 
@@ -18,6 +20,8 @@ pub fn receivable_code(provider: str, c: money.Currency) -> str { "asset:provide
 pub fn sales_code(c: money.Currency) -> str { "income:sales:${money.Currency.code(c)}" }
 pub fn refunds_code(c: money.Currency) -> str { "contra:refunds:${money.Currency.code(c)}" }
 pub fn chargebacks_code(c: money.Currency) -> str { "expense:chargebacks:${money.Currency.code(c)}" }
+/// Money a customer paid TWICE (a second successful attempt on one order): owed back to the customer until refunded.
+pub fn unapplied_code(c: money.Currency) -> str { "liability:unapplied_payments:${money.Currency.code(c)}" }
 
 /// An account the caller must open before posting.
 @derive(Eq, Show)
@@ -32,6 +36,7 @@ pub fn accounts_for(provider: str, c: money.Currency) -> Vec<AccountSpec> {
         AccountSpec { code: sales_code(c), currency: c, normal: ledger.Side.Credit, no_negative: false }
         AccountSpec { code: refunds_code(c), currency: c, normal: ledger.Side.Debit, no_negative: false }
         AccountSpec { code: chargebacks_code(c), currency: c, normal: ledger.Side.Debit, no_negative: false }
+        AccountSpec { code: unapplied_code(c), currency: c, normal: ledger.Side.Credit, no_negative: false }
     ].to_vec()
 }
 
@@ -40,6 +45,46 @@ pub fn accounts_for(provider: str, c: money.Currency) -> Vec<AccountSpec> {
 // never from the event id: two different events about the same capture or refund produce the same
 // key, so the ledger cannot post it twice (SPEC rule 3).
 
-pub fn capture_key(provider: str, payment_id: str) -> str { "pay:${provider}:${payment_id}:capture" }
-pub fn refund_key(provider: str, payment_id: str, refund_id: str) -> str { "pay:${provider}:${payment_id}:refund:${refund_id}" }
-pub fn dispute_lost_key(provider: str, payment_id: str, dispute_id: str) -> str { "pay:${provider}:${payment_id}:dispute:${dispute_id}:lost" }
+/// Ledger keys must be at most 128 plain bytes (D12). Real provider ids have no documented maximum
+/// length, so a readable key that is too long (or not plain text) becomes `pay:h:<sha256 hex>` of the
+/// readable text: always 70 bytes, deterministic, never truncated (so two different ids can never
+/// share a key). The readable form stays in the posting's memo.
+pub fn fit_key(readable: str) -> str {
+    let ok = readable.len() >= 1 && readable.len() <= 128
+    if ok {
+        for i in 0..readable.len() {
+            let b = readable.byte(i)
+            if b < 32 || b == 127 { ok = false }
+        }
+    }
+    if ok { return readable.clone() }
+    "pay:h:${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(readable)))}"
+}
+
+pub fn capture_key(provider: str, payment_id: str) -> str { fit_key("pay:${provider}:${payment_id}:capture") }
+pub fn refund_key(provider: str, payment_id: str, refund_id: str) -> str { fit_key("pay:${provider}:${payment_id}:refund:${refund_id}") }
+pub fn dispute_lost_key(provider: str, payment_id: str, dispute_id: str) -> str { fit_key("pay:${provider}:${payment_id}:dispute:${dispute_id}:lost") }
+/// A second successful attempt's capture, and its refund.
+pub fn attempt_capture_key(provider: str, payment_id: str, attempt_id: str) -> str { fit_key("pay:${provider}:${payment_id}:attempt:${attempt_id}:capture") }
+/// The pieces of a duplicate attempt's refund key, grouped so the four strings cannot be swapped.
+pub struct AttemptRef { provider: str, payment_id: str, attempt_id: str, refund_id: str }
+
+pub fn attempt_refund_key(a: AttemptRef) -> str { fit_key("pay:${a.provider}:${a.payment_id}:attempt:${a.attempt_id}:refund:${a.refund_id}") }
+
+/// The ledger limits a memo to 256 plain bytes. Provider ids and references can be long, so a memo
+/// longer than 240 bytes is cut (on a character boundary) and ends in "...". The KEY, not the memo,
+/// is what makes a posting unique, so a shortened memo loses nothing that matters.
+pub fn fit_memo(text: str) -> str {
+    if text.len() <= 240 { return text.clone() }
+    let n: u64 = 237
+    // never cut in the middle of a multi-byte character
+    while n > 0 && (text.byte(n) & 192) == 128 { n -= 1 }
+    let o = std.bytes.Bytes.with_capacity(n + 3)
+    for i in 0..n {
+        let b = text.byte(i)
+        // control characters are not allowed in a memo
+        o.push_byte(if b < 32 || b == 127 { 63 } else { b })
+    }
+    o.push_str("...")
+    o.to_str() ?? "..."
+}

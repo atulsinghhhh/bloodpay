@@ -77,7 +77,7 @@ pub fn PaymentState.has_money(s: PaymentState) -> bool {
 
 /// A refund that succeeded. Only succeeded refunds count toward `refunded`.
 @derive(Eq, Show)
-pub struct RefundRec { id: str, reference: str, amount: i64, at: u64 }
+pub struct RefundRec { id: str, reference: str, amount: i64, at: u64, attempt_id: str }
 
 @derive(Copy, Eq, Show)
 pub enum DisputeState { Open, Won, Lost }
@@ -85,6 +85,12 @@ pub enum DisputeState { Open, Won, Lost }
 /// Minimal dispute record (the full flow is a later phase): an amount at stake and how it ended.
 @derive(Eq, Show)
 pub struct Dispute { id: str, amount: i64, state: DisputeState, opened_at: u64, resolved_at: u64 }
+
+/// A SECOND successful attempt on a payment that already succeeded (two customer attempts on one
+/// Razorpay order both went through). Recorded, never dropped, and always flagged for review: the
+/// customer has paid twice and one of the payments must be refunded.
+@derive(Eq, Show)
+pub struct DupSuccess { attempt_id: str, amount: i64, captured: bool, refunded: i64, at: u64 }
 
 /// One payment, as a provider reports it or as we track it from events.
 /// `refunded`, `lost` and `open_disputed` are computed from the lists so they cannot disagree.
@@ -113,11 +119,19 @@ pub struct Payment {
     late_success: bool
     /// Provider's failure code while failed ("" otherwise).
     failure: str
+    /// Test or live (SPEC rule 9): events of the other mode are refused.
+    mode: mode.Mode
+    /// The attempt (a customer's try: a Razorpay `pay_`, a Stripe charge) that authorized/captured it ("" = unknown).
+    attempt_id: str
+    /// The attempt that last failed ("" = unknown). A success from the SAME attempt is a late success; from a NEW attempt it is a normal retry.
+    failed_attempt: str
+    /// Further successful attempts after the first (paid twice).
+    duplicates: Vec<DupSuccess>
 }
 
 pub fn Payment.refunded(p: Payment) -> i64 {
     let n: i64 = 0
-    for r in p.refunds { n += r.amount }
+    for r in p.refunds { if r.attempt_id == "" || r.attempt_id == p.attempt_id { n += r.amount } }
     n
 }
 
@@ -156,7 +170,27 @@ pub fn Payment.new(id: str, provider: str, reference: str, currency: money.Curre
         updated_at: at
         late_success: false
         failure: ""
+        mode: .Test
+        attempt_id: ""
+        failed_attempt: ""
+        duplicates: []
     }
+}
+
+/// The same payment, in a given mode (Live fails with LiveLocked).
+pub fn Payment.in_mode(p: Payment, m: mode.Mode) -> Payment fails { mode.ModeError } {
+    mode.Mode.require_unlocked(m)?
+    let q = p.clone()
+    q.mode = m
+    q
+}
+
+/// Everything paid on the payment that could still be refunded or is held: the first success's
+/// refundable amount is unchanged; duplicates are tracked separately.
+pub fn Payment.duplicate_total(p: Payment) -> i64 {
+    let n: i64 = 0
+    for d in p.duplicates { if d.captured { n += d.amount - d.refunded } }
+    n
 }
 
 // ── requests and results ─────────────────────────────────────────────────────
@@ -258,6 +292,15 @@ pub struct Event {
     occurred_at: u64
     /// Provider failure code, for payment.failed.
     code: str
+    /// The customer attempt this event is about ("" = not reported).
+    attempt_id: str
+    /// OUR reference for the payment, when the provider's event carries it (Stripe metadata, Razorpay
+    /// receipt or payment-link reference). It is how an event about a provider object we did not
+    /// create ourselves (a payment made through a Checkout Session or a payment link) is mapped back
+    /// to our Payment. "" = not reported.
+    reference: str
+    /// Test or live: a webhook of the other mode is refused before it gets this far.
+    mode: mode.Mode
 }
 
 // ── errors ───────────────────────────────────────────────────────────────────
@@ -277,8 +320,19 @@ pub enum ErrorKind {
     DuplicateKeyDifferentInput
     /// No answer arrived. The provider may or may not have acted: see `Certainty`.
     Timeout
-    /// A webhook body or signature could not be trusted.
+    /// A webhook body or signature could not be trusted (including: it belongs to the other mode).
     BadWebhook
+    /// Another request with the same idempotency key is still running (Stripe's 409). Retry the SAME key later.
+    InProgress
+    /// This provider cannot do that (see `capabilities`); nothing was attempted.
+    Unsupported
+    /// The provider answered but we could not read it (malformed, wrong types, oversized). Never guessed.
+    Unparseable
+    /// The idempotency key is too old for the provider to replay (Stripe keeps keys at least 24 h),
+    /// and the outcome of the first call is still unknown. Do NOT retry and do NOT create a new payment: reconcile and review by hand.
+    KeyExpired
+    /// The mode of the key, config or object does not match (test vs live).
+    WrongMode
 }
 
 /// Did the call create or change anything? This is what a later failover rule needs.
@@ -303,4 +357,90 @@ pub struct ProviderError {
 
 pub fn ProviderError.new(kind: ErrorKind, certainty: Certainty, code: str, message: str) -> ProviderError {
     ProviderError { kind, certainty, code: code.clone(), message: message.clone() }
+}
+
+// ── lookup, capabilities, webhooks ───────────────────────────────────────────
+
+/// How a lookup was done. `NotFound` after an `Eventual` lookup says nothing; even after an
+/// `Authoritative` one it only means "not seen yet" (a request may still be in flight).
+@derive(Copy, Eq, Show)
+pub enum Exactness { Authoritative, Eventual }
+
+/// `NotFound` is "not seen yet", NEVER proof that nothing was created. Only `Found` is evidence.
+@derive(Eq, Show)
+pub enum Lookup {
+    Found { p: Payment }
+    NotFound { exactness: Exactness }
+}
+
+pub fn Lookup.payment(l: Lookup) -> Option<Payment> {
+    match l {
+        .Found { p } => .Some(p.clone())
+        .NotFound { .. } => .None
+    }
+}
+
+/// What a provider does for retries of one operation.
+@derive(Copy, Eq, Show)
+pub enum Idem {
+    /// The provider replays the saved answer for the same idempotency key.
+    Native
+    /// No key, but a unique reference makes a duplicate FAIL; the client turns that into "fetch the existing one".
+    NaturalKey
+    /// Nothing protects a retry: the caller must look at the object's state before retrying.
+    NoProtection
+    /// The provider cannot do this at all.
+    Unsupported
+}
+
+@derive(Copy, Eq, Show)
+pub struct Capabilities {
+    create: Idem
+    capture: Idem
+    cancel: Idem
+    refund: Idem
+    checkout: Idem
+    /// Capture of less than the authorized amount.
+    partial_capture: bool
+    /// Can a payment be made entirely from the server (false: the customer pays on their device).
+    server_side_payments: bool
+}
+
+@derive(Eq, Show)
+pub struct Header { name: str, value: str }
+
+/// A webhook exactly as it arrived: raw body BEFORE any parsing, headers, and our clock.
+@derive(Eq, Show)
+pub struct WebhookRequest { headers: Vec<Header>, body: Vec<u8>, now: u64 }
+
+/// A provider value we do not recognize. Returned as data: nothing is applied or guessed, and a
+/// human is told (the Phase 5 report lists every one seen).
+@derive(Eq, Show)
+pub struct Unrecognized { provider: str, what: str, value: str, object_id: str }
+
+@derive(Eq, Show)
+pub enum Parsed {
+    Event { e: Event }
+    /// A real, signed event of a kind we deliberately do not use (customers, payouts...).
+    Ignored { what: str }
+    Unrecognized { u: Unrecognized }
+}
+
+// ── idempotency keys that carry their age ────────────────────────────────────
+
+/// A key of the form `bp1.<unix seconds>.<nonce>`; providers that expire keys (Stripe: 24 h) can
+/// then be refused a too-old retry without a database. `nonce` must be unique per operation.
+pub fn new_key(now_secs: u64, nonce: str) -> str { "bp1.${now_secs}.${nonce}" }
+
+/// How old a `new_key` key is, or None if it is not in that form.
+pub fn key_age(key: str, now_secs: u64) -> Option<u64> {
+    if !key.starts_with("bp1.") { return .None }
+    let parts = std.text.split(key, ".")
+    if parts.len() < 3 { return .None }
+    let t = try { std.text.parse_u64(parts[1])? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    if now_secs < t { return .Some(0) }
+    .Some(now_secs - t)
 }

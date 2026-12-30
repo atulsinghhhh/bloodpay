@@ -1,0 +1,61 @@
+namespace tlsgate
+
+// Usage: tlsgate <url> system            trust only the system roots
+//        tlsgate <url> pem <ca.pem>      trust only the certificates in that file
+// Prints ONE line: "RESULT ok status=<n>" or "RESULT error <class> <detail>".
+// Private addresses are allowed (the test servers are on 127.0.0.1); this tool is never a client of BloodPay data.
+
+/// Trust roots from a PEM file instead of the system store.
+priv layer PemRoots(path: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let b = std.sys.Fs.read(path)?
+        std.sys.RootSource.Pem { bytes: std.bytes.Bytes.from_vec(b) }
+    }
+}
+
+priv fn say(s: str) -> () needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write") }
+}
+
+priv fn classify(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Tls { kind: k, detail } => "tls ${k}"
+            .Insecure => "insecure"
+            .Connect { detail } => "connect ${detail}"
+            .Dns { .. } => "dns"
+            .Timeout { .. } => "timeout"
+            .PrivateAddress { .. } => "private_address"
+            _ => "request_other"
+        }
+        .Response { status, .. } => "response status=${status}"
+    }
+}
+
+priv fn fetch(url: str) -> str needs { http.Client } {
+    let r = try { http.Client.get(url)? }
+    match r {
+        .Ok(resp) => "RESULT ok status=${resp.status}"
+        .Err(e) => "RESULT error ${classify(e)}"
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 2 {
+            std.sys.Stdio.eprintln("usage: tlsgate <url> system | pem <ca.pem>")
+            return
+        }
+        let url = a[0].clone()
+        let cfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: true }
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited } {
+            if a[1] == "system" {
+                provide { http.ClientFetch(cfg) } { say("${fetch(url)}\n") }
+            } else if a.len() > 2 {
+                let pem = a[2].clone()
+                provide { PemRoots(pem), http.ClientFetch(cfg) } { say("${fetch(url)}\n") }
+            }
+        }
+    }
+}

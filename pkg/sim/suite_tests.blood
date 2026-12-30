@@ -3,19 +3,25 @@ namespace sim
 // The shared provider suite (providers.run_all), run against the simulator. Razorpay and Stripe
 // will run the very same suite with their own Fixtures.
 
-priv fn sample_hooks() -> Vec<providers.SampleHook> {
-    let a = providers.Event {
+priv fn ev9() -> providers.Event {
+    providers.Event {
         id: "evt_9", provider: "sim-a", kind: .PaymentCaptured, payment_id: "pay_9"
-        refund_id: "", dispute_id: "", amount: 1500, currency: money.Currency.INR, occurred_at: 42, code: ""
+        refund_id: "", dispute_id: "", amount: 1500, currency: money.Currency.INR, occurred_at: 42, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test
     }
-    let b = providers.Event {
-        id: "evt_10", provider: "sim-a", kind: .RefundSucceeded, payment_id: "pay_9"
-        refund_id: "rf_3", dispute_id: "", amount: 500, currency: money.Currency.INR, occurred_at: 43, code: ""
+}
+
+priv fn hook_for(e: providers.Event, body: str) -> providers.SampleHook {
+    providers.SampleHook {
+        headers: [providers.Header { name: SIGNATURE_HEADER, value: SIGNATURE }].to_vec()
+        forged_headers: [providers.Header { name: SIGNATURE_HEADER, value: "forged" }].to_vec()
+        body: body.clone(), expect: e.clone()
     }
-    [providers.SampleHook { body: encode_event(a), expect: a.clone() }, providers.SampleHook { body: encode_event(b), expect: b.clone() }].to_vec()
 }
 
 pub fn sim_fixtures(run_id: str) -> providers.Fixtures {
+    let e = ev9()
+    let live = encode_event(e).replace("mode=test", "mode=live")
+    let unknown = encode_event(e).replace("kind=payment.captured", "kind=payment.exploded")
     providers.Fixtures {
         run_id: run_id.clone()
         currency: money.Currency.INR
@@ -24,10 +30,12 @@ pub fn sim_fixtures(run_id: str) -> providers.Fixtures {
         decline_amount: .Some(MAGIC_DECLINE)
         timeout_unprocessed_amount: .Some(MAGIC_TIMEOUT_NOT_PROCESSED)
         timeout_processed_amount: .Some(MAGIC_TIMEOUT_PROCESSED)
+        in_flight_amount: .Some(MAGIC_IN_FLIGHT)
         refunds_immediate: true
-        good_signature: SIGNATURE.clone()
-        bad_signature: "forged"
-        sample_webhooks: sample_hooks()
+        webhook_now: 0
+        sample_webhooks: [hook_for(e, encode_event(e))].to_vec()
+        wrong_mode_hook: .Some(hook_for(e, live))
+        unknown_hook: .Some(hook_for(e, unknown))
     }
 }
 
@@ -61,12 +69,12 @@ test "the shared suite also passes on a second simulated provider in the same pr
         }
         // the first one is untouched by the second, and still answers
         provide { Sim("sim-a") } {
-            assert providers.Provider.find_payment("a1-create")? is .Some(_)
-            assert providers.Provider.find_payment("b1-create")? is .None
+            assert providers.Lookup.payment(providers.Provider.find_payment("a1-create")?) is .Some(_)
+            assert providers.Lookup.payment(providers.Provider.find_payment("b1-create")?) is .None
         }
         provide { Sim("sim-b") } {
-            assert providers.Provider.find_payment("b1-create")? is .Some(_)
-            assert providers.Provider.find_payment("a1-create")? is .None
+            assert providers.Lookup.payment(providers.Provider.find_payment("b1-create")?) is .Some(_)
+            assert providers.Lookup.payment(providers.Provider.find_payment("a1-create")?) is .None
         }
     }
 }

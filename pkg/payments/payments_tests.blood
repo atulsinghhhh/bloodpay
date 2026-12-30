@@ -31,28 +31,29 @@ priv fn bal(l: ledger.Ledger, code: str) -> i64 {
 }
 
 priv fn ev(provider: str, id: str, kind: providers.EventKind, amount: i64, at: u64) -> providers.Event {
-    providers.Event { id: id.clone(), provider: provider.clone(), kind, payment_id: "pay_1", refund_id: "", dispute_id: "", amount, currency: inr(), occurred_at: at, code: "" }
+    providers.Event { id: id.clone(), provider: provider.clone(), kind, payment_id: "pay_1", refund_id: "", dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
 }
 
 priv fn rev(provider: str, id: str, rid: str, amount: i64, at: u64) -> providers.Event {
-    providers.Event { id: id.clone(), provider: provider.clone(), kind: .RefundSucceeded, payment_id: "pay_1", refund_id: rid.clone(), dispute_id: "", amount, currency: inr(), occurred_at: at, code: "" }
+    providers.Event { id: id.clone(), provider: provider.clone(), kind: .RefundSucceeded, payment_id: "pay_1", refund_id: rid.clone(), dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
 }
 
 priv fn dev(provider: str, id: str, kind: providers.EventKind, did: str, amount: i64, at: u64) -> providers.Event {
-    providers.Event { id: id.clone(), provider: provider.clone(), kind, payment_id: "pay_1", refund_id: "", dispute_id: did.clone(), amount, currency: inr(), occurred_at: at, code: "" }
+    providers.Event { id: id.clone(), provider: provider.clone(), kind, payment_id: "pay_1", refund_id: "", dispute_id: did.clone(), amount, currency: inr(), occurred_at: at, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
 }
 
 priv fn pay(provider: str, amount: i64) -> providers.Payment {
     providers.Payment.new("pay_1", provider, "ORD-1", inr(), amount, .Upi, true, 1)
 }
 
-test "chart: four accounts per provider and currency, with the sides the plan fixes" {
+test "chart: five accounts per provider and currency, with the sides the plan fixes" {
     let a = accounts_for("razorpay", inr())
-    assert a.len() == 4
+    assert a.len() == 5
     assert a[0] == AccountSpec { code: "asset:provider_receivable:razorpay:INR", currency: inr(), normal: ledger.Side.Debit, no_negative: false }
     assert a[1].code == "income:sales:INR" && a[1].normal == ledger.Side.Credit
     assert a[2].code == "contra:refunds:INR" && a[2].normal == ledger.Side.Debit
     assert a[3].code == "expense:chargebacks:INR" && a[3].normal == ledger.Side.Debit
+    assert a[4].code == "liability:unapplied_payments:INR" && a[4].normal == ledger.Side.Credit
     // two providers have separate receivables
     assert receivable_code("razorpay", inr()) != receivable_code("stripe", inr())
 }
@@ -85,18 +86,18 @@ test "handle: only captured, refund succeeded and dispute lost post; the posting
     let c = handle(mut p, ev("rz", "e2", .PaymentCaptured, 800, 4))
     assert c.outcome == providers.Outcome.Applied && c.review is .None
     assert c.posting == .Some(Posting {
-        key: "pay:rz:pay_1:capture", debit: "asset:provider_receivable:rz:INR", credit: "income:sales:INR"
+        mode: mode.Mode.Test, key: "pay:rz:pay_1:capture", debit: "asset:provider_receivable:rz:INR", credit: "income:sales:INR"
         amount: 800, currency: inr(), memo: "captured pay_1 (ORD-1)"
     })
     let r = handle(mut p, rev("rz", "e3", "rf_1", 300, 5))
     assert r.posting == .Some(Posting {
-        key: "pay:rz:pay_1:refund:rf_1", debit: "contra:refunds:INR", credit: "asset:provider_receivable:rz:INR"
+        mode: mode.Mode.Test, key: "pay:rz:pay_1:refund:rf_1", debit: "contra:refunds:INR", credit: "asset:provider_receivable:rz:INR"
         amount: 300, currency: inr(), memo: "refund rf_1 of pay_1"
     })
     assert handle(mut p, dev("rz", "e4", .DisputeOpened, "dp_1", 200, 6)).posting is .None
     let w = handle(mut p, dev("rz", "e5", .DisputeLost, "dp_1", 200, 7))
     assert w.posting == .Some(Posting {
-        key: "pay:rz:pay_1:dispute:dp_1:lost", debit: "expense:chargebacks:INR", credit: "asset:provider_receivable:rz:INR"
+        mode: mode.Mode.Test, key: "pay:rz:pay_1:dispute:dp_1:lost", debit: "expense:chargebacks:INR", credit: "asset:provider_receivable:rz:INR"
         amount: 200, currency: inr(), memo: "dispute dp_1 lost on pay_1"
     })
     let d2 = dev("rz", "e6", .DisputeOpened, "dp_2", 100, 8)
@@ -175,7 +176,7 @@ test "ledger: posting the same thing twice moves money once (the key is the guar
     let l = books("rz")?
     let p = pay("rz", 1000)
     let h = handle(mut p, ev("rz", "e2", .PaymentCaptured, 1000, 3))
-    let ps = match h.posting { .Some(x) => x, .None => Posting { key: "", debit: "", credit: "", amount: 0, currency: inr(), memo: "" } }
+    let ps = match h.posting { .Some(x) => x, .None => Posting { mode: mode.Mode.Test, key: "", debit: "", credit: "", amount: 0, currency: inr(), memo: "" } }
     assert !Posting.apply(ps, mut l, 10)?.replayed
     assert Posting.apply(ps, mut l, 11)?.replayed
     assert bal(l, "income:sales:INR") == 1000
@@ -187,7 +188,7 @@ test "ledger: posting the same thing twice moves money once (the key is the guar
     assert Posting.apply(ps2, mut l, 12)?.replayed
     assert bal(l, "income:sales:INR") == 1000
     // but the same key with a different amount is refused by the ledger, not silently accepted
-    let altered = Posting { key: ps.key.clone(), debit: ps.debit.clone(), credit: ps.credit.clone(), amount: 999, currency: ps.currency, memo: ps.memo.clone() }
+    let altered = Posting { mode: mode.Mode.Test, key: ps.key.clone(), debit: ps.debit.clone(), credit: ps.credit.clone(), amount: 999, currency: ps.currency, memo: ps.memo.clone() }
     assert (try { Posting.apply(altered, mut l, 13)? }) is .Err(ledger.Error.IdempotencyConflict)
 }
 
@@ -262,7 +263,7 @@ priv fn drive(name: str, seed: u64, n: u64) -> Vec<providers.Payment> needs { si
         provide { sim.Sim(name) } {
             // whatever the create said (success, decline, an unknown timeout), OUR reference tells the truth
             let _r = try { providers.Provider.create_payment("k${i}", creq("o${i}", 1000, true))? }
-            let p = providers.Provider.find_payment("o${i}")?
+            let p = providers.Lookup.payment(providers.Provider.find_payment("o${i}")?)
             if p is .Some(q) {
                 if q.state == .Captured && std.rand.splitmix_word(seed, i) % 2 == 0 {
                     let _a = try { providers.Provider.refund("r${i}a", q.id, providers.RefundRequest { reference: "ra${i}", amount: 100 + (i % 5).to_i64() * 10 })? }
@@ -279,7 +280,7 @@ priv fn drive(name: str, seed: u64, n: u64) -> Vec<providers.Payment> needs { si
     sim.advance(name, 60 * sim.SECOND)?
     for i in 0..n {
         provide { sim.Sim(name) } {
-            if providers.Provider.find_payment("o${i}")? is .Some(q) { truth.push(q.clone()) }
+            if providers.Lookup.payment(providers.Provider.find_payment("o${i}")?) is .Some(q) { truth.push(q.clone()) }
         }
     }
     truth
@@ -304,7 +305,11 @@ priv fn deliver(name: str, mut t: Tracker, mut l: ledger.Ledger, start: u64) -> 
     let fresh: u64 = 0
     let reviews: u64 = 0
     for h in sim.poll(name)? {
-        let e = provide { sim.Sim(name) } { providers.Provider.parse_webhook(std.bytes.of_str(h.body), h.signature)? }
+        let parsed = provide { sim.Sim(name) } { providers.Provider.parse_webhook(sim.request(h, 0))? }
+        let e = match parsed {
+            .Event { e } => e.clone()
+            _ => return (fresh, reviews)
+        }
         for x in Tracker.receive(mut t, e) {
             if x.review is .Some(_) { reviews += 1 }
             if x.posting is .Some(ps) {
@@ -410,4 +415,170 @@ test "late success end to end: failed, then confirmed: one capture posted, one r
         assert bal(l, "asset:provider_receivable:rz:INR") == 1000
         ledger.Ledger.audit(l)?
     }
+}
+
+// ── duplicate payments, modes, long ids ──────────────────────────────────────
+
+priv fn aev(provider: str, id: str, kind: providers.EventKind, amount: i64, at: u64, attempt: str) -> providers.Event {
+    providers.Event { id: id.clone(), provider: provider.clone(), kind, payment_id: "pay_1", refund_id: "", dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: attempt.clone(), reference: "", mode: mode.Mode.Test }
+}
+
+priv fn arev(provider: str, id: str, rid: str, amount: i64, at: u64, attempt: str) -> providers.Event {
+    providers.Event { id: id.clone(), provider: provider.clone(), kind: .RefundSucceeded, payment_id: "pay_1", refund_id: rid.clone(), dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: attempt.clone(), reference: "", mode: mode.Mode.Test }
+}
+
+test "paid twice: the second success is posted as unapplied money, flagged, and refunding it clears it" {
+    let l = books("rz")?
+    let p = pay("rz", 1000)
+    let t: u64 = 10
+    let reviews: u64 = 0
+    let events = [
+        aev("rz", "e1", .PaymentCaptured, 1000, 3, "att_1")
+        aev("rz", "e2", .PaymentCaptured, 1000, 4, "att_2")
+        aev("rz", "e2again", .PaymentCaptured, 1000, 4, "att_2")
+        arev("rz", "e3", "rf_dup", 1000, 5, "att_2")
+    ]
+    for e in events {
+        let h = handle(mut p, e)
+        if h.review is .Some(_) { reviews += 1 }
+        if h.posting is .Some(ps) {
+            Posting.apply(ps, mut l, t)?
+            t += 1
+        }
+    }
+    assert reviews == 1
+    // sales only counts the FIRST payment; the duplicate was owed back and then refunded
+    assert bal(l, "income:sales:INR") == 1000
+    assert bal(l, "asset:provider_receivable:rz:INR") == 1000
+    assert bal(l, "liability:unapplied_payments:INR") == 0
+    ledger.Ledger.audit(l)?
+    // before the refund the liability showed the extra money
+    let l2 = books("rz")?
+    let q = pay("rz", 1000)
+    for e in [aev("rz", "e1", .PaymentCaptured, 1000, 3, "att_1"), aev("rz", "e2", .PaymentCaptured, 1000, 4, "att_2")] {
+        let h = handle(mut q, e)
+        if h.posting is .Some(ps) { Posting.apply(ps, mut l2, 20)? }
+    }
+    assert bal(l2, "liability:unapplied_payments:INR") == 1000
+    assert bal(l2, "asset:provider_receivable:rz:INR") == 2000
+    // everything is recoverable from the payment's state
+    assert postings_for_state(q).len() == 2
+}
+
+test "retry after a failed attempt posts normally and raises NO review" {
+    let l = books("rz")?
+    let p = pay("rz", 1000)
+    let f = handle(mut p, aev("rz", "e1", .PaymentFailed, 0, 2, "att_1"))
+    assert f.posting is .None && f.review is .None
+    let h = handle(mut p, aev("rz", "e2", .PaymentCaptured, 1000, 5, "att_2"))
+    assert h.outcome == providers.Outcome.Applied && h.review is .None
+    if h.posting is .Some(ps) { Posting.apply(ps, mut l, 10)? }
+    assert bal(l, "income:sales:INR") == 1000
+}
+
+test "mode: a posting of one mode is refused by a ledger of the other, and a live ledger cannot be made" {
+    let l = books("rz")?
+    let p = pay("rz", 1000)
+    let h = handle(mut p, ev("rz", "e1", .PaymentCaptured, 1000, 3))
+    let ps = match h.posting { .Some(x) => x, .None => Posting { mode: mode.Mode.Test, key: "", debit: "", credit: "", amount: 0, currency: inr(), memo: "" } }
+    assert ps.mode == mode.Mode.Test
+    let live = Posting { mode: mode.Mode.Live, key: ps.key.clone(), debit: ps.debit.clone(), credit: ps.credit.clone(), amount: ps.amount, currency: ps.currency, memo: ps.memo.clone() }
+    assert (try { Posting.apply(live, mut l, 10)? }) is .Err(ledger.Error.WrongMode)
+    assert ledger.Ledger.journal_len(l) == 5
+    assert (try { ledger.Ledger.new_with_mode(hk(), .Live)? }) is .Err(mode.ModeError.LiveLocked)
+    assert (try { ledger.Ledger.new_with_mode(hk(), .Test)? }) is .Ok(_)
+}
+
+test "keys: provider ids of any length fit the ledger's 128-byte limit, deterministically and without collisions" {
+    let long = "x".repeat(300)
+    let k1 = refund_key("razorpay", "order_${long}", "rfnd_a")
+    let k2 = refund_key("razorpay", "order_${long}", "rfnd_b")
+    assert k1.len() <= 128 && k2.len() <= 128 && k1 != k2
+    assert k1 == refund_key("razorpay", "order_${long}", "rfnd_a")
+    // short ids stay readable
+    assert refund_key("razorpay", "pay_G3P9vcIhRs3NV4", "rfnd_FP8QHiV938haTz") == "pay:razorpay:pay_G3P9vcIhRs3NV4:refund:rfnd_FP8QHiV938haTz"
+    // a key with a control character is not plain text: hashed too
+    let weird = capture_key("rz", "pay_\u{7}bell")
+    assert weird.starts_with("pay:h:") && weird.len() == 70
+    // and the ledger accepts them
+    let l = books("rz")?
+    let p = providers.Payment.new(long, "rz", "ORD-1", inr(), 1000, .Upi, true, 1)
+    let e = providers.Event { id: "e1", provider: "rz", kind: .PaymentCaptured, payment_id: long.clone(), refund_id: "", dispute_id: "", amount: 1000, currency: inr(), occurred_at: 3, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
+    let h = handle(mut p, e)
+    match h.posting {
+        .Some(ps) => {
+            let r = try { Posting.apply(ps, mut l, 10)? }
+            assert r == Result.Ok(ledger.Receipt { id: 1, replayed: false })
+        }
+        .None => assert false
+    }
+    assert bal(l, "income:sales:INR") == 1000
+}
+
+test "tracker: a payment made through a hosted checkout maps back to OUR payment by the reference in the event" {
+    let l = books("st")?
+    let t = Tracker.new()
+    let c = providers.Checkout { id: "cs_test_1", url: "https://checkout.example/c/1", reference: "ORD-7", amount: 2500, currency: inr(), expires_at: 99 }
+    Tracker.add_checkout(mut t, "st", c)
+    // the provider's events talk about a PaymentIntent we never created; they carry our reference
+    let e = providers.Event { id: "evt_1", provider: "st", kind: .PaymentCaptured, payment_id: "pi_999", refund_id: "", dispute_id: "", amount: 2500, currency: inr(), occurred_at: 5, code: "", attempt_id: "", reference: "ORD-7", mode: mode.Mode.Test }
+    let hs = Tracker.receive(mut t, e)
+    assert hs.len() == 1 && hs[0].outcome == providers.Outcome.Applied
+    if hs[0].posting is .Some(ps) {
+        // the posting is keyed by OUR payment (the checkout id), so a replay cannot double it
+        assert ps.key == "pay:st:cs_test_1:capture"
+        Posting.apply(ps, mut l, 10)?
+    }
+    assert bal(l, "income:sales:INR") == 2500
+    // a refund event that carries only the provider's id now resolves through the alias
+    let r = providers.Event { id: "evt_2", provider: "st", kind: .RefundSucceeded, payment_id: "pi_999", refund_id: "re_1", dispute_id: "", amount: 500, currency: inr(), occurred_at: 6, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
+    let h2 = Tracker.receive(mut t, r)
+    assert h2.len() == 1 && h2[0].outcome == providers.Outcome.Applied
+    match Tracker.get(t, "st", "cs_test_1") {
+        .Some(p) => assert providers.Payment.refunded(p) == 500 && p.attempt_id == "pi_999"
+        .None => assert false
+    }
+    // an event with an unknown id and no reference still waits
+    let u = providers.Event { id: "evt_3", provider: "st", kind: .PaymentCaptured, payment_id: "pi_unknown", refund_id: "", dispute_id: "", amount: 1, currency: inr(), occurred_at: 7, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
+    assert Tracker.receive(mut t, u)[0].outcome == providers.Outcome.NeedsEarlier
+}
+
+priv fn mk(id: str, kind: providers.EventKind, pid: str, att: str, amount: i64, at: u64, rid: str) -> providers.Event {
+    providers.Event { id: id.clone(), provider: "razorpay", kind, payment_id: pid.clone(), refund_id: rid.clone(), dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: att.clone(), reference: "", mode: mode.Mode.Test }
+}
+
+test "tracker: Razorpay-style events (order id for payments, attempt id for refunds) all land on OUR payment" {
+    let l = books("razorpay")?
+    let t = Tracker.new()
+    Tracker.add(mut t, providers.Payment.new("order_1", "razorpay", "ORD-1", inr(), 1000, .Upi, true, 1))
+    let posted: u64 = 0
+    // the payment fails first (attempt 1), then a NEW attempt captures: an ordinary retry, no review
+    assert Tracker.receive(mut t, mk("e1", .PaymentFailed, "order_1", "pay_1", 0, 2, ""))[0].outcome == providers.Outcome.Applied
+    let h = Tracker.receive(mut t, mk("e2", .PaymentCaptured, "order_1", "pay_2", 1000, 3, ""))
+    assert h[0].outcome == providers.Outcome.Applied && h[0].review is .None
+    if h[0].posting is .Some(ps) {
+        Posting.apply(ps, mut l, 10)?
+        posted += 1
+    }
+    // the customer ALSO completes the first attempt: paid twice, flagged, posted as unapplied money
+    let d = Tracker.receive(mut t, mk("e3", .PaymentCaptured, "order_1", "pay_1", 1000, 4, ""))
+    assert d[0].outcome == providers.Outcome.DuplicateSuccess && d[0].review is .Some(_)
+    if d[0].posting is .Some(ps) {
+        Posting.apply(ps, mut l, 11)?
+        posted += 1
+    }
+    assert posted == 2
+    // a refund of the duplicate names the pay_ id, not the order: resolved through the attempt
+    let r = Tracker.receive(mut t, mk("e4", .RefundSucceeded, "pay_1", "", 1000, 5, "rfnd_dup"))
+    assert r.len() == 1 && r[0].outcome == providers.Outcome.Applied
+    if r[0].posting is .Some(ps) { Posting.apply(ps, mut l, 12)? }
+    // and a refund of the first payment
+    let r2 = Tracker.receive(mut t, mk("e5", .RefundSucceeded, "pay_2", "", 400, 6, "rfnd_1"))
+    assert r2[0].outcome == providers.Outcome.Applied
+    if r2[0].posting is .Some(ps) { Posting.apply(ps, mut l, 13)? }
+    assert bal(l, "income:sales:INR") == 1000
+    assert bal(l, "liability:unapplied_payments:INR") == 0
+    assert bal(l, "contra:refunds:INR") == 400
+    assert bal(l, "asset:provider_receivable:razorpay:INR") == 1000 + 1000 - 1000 - 400
+    ledger.Ledger.audit(l)?
 }

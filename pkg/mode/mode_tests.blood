@@ -1,0 +1,15 @@
+namespace mode
+
+test "live mode is locked: the gate refuses Live and allows Test" {
+    assert (try { Mode.require_unlocked(.Live)? }) is .Err(ModeError.LiveLocked)
+    assert (try { Mode.require_unlocked(.Test)? }) is .Ok(_)
+    assert !LIVE_UNLOCKED
+}
+
+test "mode names round-trip and unknown names are refused" {
+    assert Mode.parse(Mode.name(.Test)) == .Some(.Test)
+    assert Mode.parse(Mode.name(.Live)) == .Some(.Live)
+    assert Mode.parse("prod") is .None
+    assert Mode.parse("") is .None
+    assert Mode.parse("LIVE") is .None
+}

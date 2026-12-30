@@ -1,0 +1,406 @@
+namespace provider_stripe
+
+// More Stripe client tests (see stripe_tests.blood for the fixtures' provenance).
+
+priv const KEY2: str = "sk_test_CANARY51HabcdefXYZ0123456789"
+priv const WHSEC2: str = "whsec_testsecret0123456789"
+priv const H2: str = "https://api.stripe.com"
+
+priv fn cfg2() -> Config fails { ConfigError } {
+    Config.with_urls(Config.with_webhook_secret(Config.test(KEY2)?, WHSEC2)?, "https://shop.example/ok", "https://shop.example/cancel")?
+}
+
+priv fn ex2(method: str, path: str, status: u16, body: str) -> provider_http.Exchange {
+    provider_http.Exchange.ok(method, "${H2}${path}", status, body)
+}
+
+priv fn creq2(reference: str, amount: i64, auto: bool) -> providers.CreateRequest {
+    providers.CreateRequest { reference: reference.clone(), amount, currency: money.Currency.INR, method: providers.Method.Card, auto_capture: auto, description: "" }
+}
+
+priv fn hdr(s: provider_http.Sent, name: str) -> str {
+    for h in s.headers { if h.name == name { return h.value.clone() } }
+    "<none>"
+}
+
+priv fn perr(r: Result<providers.Payment, providers.ProviderError>) -> providers.ProviderError {
+    match r {
+        .Ok(_) => providers.ProviderError.new(.Declined, .NothingCreated, "expected an error", "")
+        .Err(e) => e.clone()
+    }
+}
+
+/// The test clock starts near zero: move it to a realistic wall time (about Nov 2023).
+priv fn tick() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(1700000000))
+}
+
+priv fn back_secs() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns.to_u64() / NS
+    now - 172800
+}
+
+test "find_payment: scans the look-back window page by page; Found is evidence, NotFound is only 'not seen yet'" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let back = back_secs()
+        let base = "/v1/payment_intents?limit=100&created%5Bgte%5D=${back}"
+        provide { provider_http.Replay([
+            ex2("GET", base, 200, list_page(pi_manual_created(), true))
+            ex2("GET", "${base}&starting_after=pi_3Documented2", 200, list_page(pi_succeeded(), false))
+        ]) } {
+            provide { Stripe(cfg2()?) } {
+                match providers.Provider.find_payment("ORD-1")? {
+                    .Found { p } => assert p.id == "pi_3Documented1" && p.state == .Captured
+                    .NotFound { .. } => assert false
+                }
+            }
+        }
+        provide { provider_http.Replay([ex2("GET", base, 200, list_page(pi_manual_created(), false))]) } {
+            provide { Stripe(cfg2()?) } {
+                match providers.Provider.find_payment("ORD-404")? {
+                    .NotFound { exactness } => assert exactness == .Authoritative
+                    .Found { .. } => assert false
+                }
+            }
+        }
+        let pages: Vec<provider_http.Exchange> = []
+        pages.push(ex2("GET", base, 200, list_page(pi_manual_created(), true)))
+        for _i in 1..10 { pages.push(ex2("GET", "${base}&starting_after=pi_3Documented2", 200, list_page(pi_manual_created(), true))) }
+        provide { provider_http.Replay(pages.clone()) } {
+            provide { Stripe(cfg2()?) } {
+                match providers.Provider.find_payment("ORD-404")? {
+                    .NotFound { exactness } => assert exactness == .Eventual
+                    .Found { .. } => assert false
+                }
+            }
+            assert provider_http.HttpTap.sent().len() == 10
+        }
+    }
+}
+
+test "a 5xx on a WRITE is Unknown (never NothingCreated); retries reuse the same key; the attempts are bounded" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "k5")
+        provide { provider_http.Replay([ex2("POST", "/v1/payment_intents", 500, "{}"), ex2("POST", "/v1/payment_intents", 502, ""), ex2("POST", "/v1/payment_intents", 503, ""), ex2("POST", "/v1/payment_intents", 500, "")]) } {
+            provide { Stripe(cfg2()?) } {
+                let e = perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })
+                assert e.kind == .Unavailable && e.certainty == .Unknown
+            }
+            let sent = provider_http.HttpTap.sent()
+            assert sent.len() == 4
+            for x in sent { assert hdr(x, "idempotency-key") == key }
+        }
+        provide { provider_http.Replay([ex2("POST", "/v1/payment_intents", 500, "{}"), ex2("POST", "/v1/payment_intents", 200, pi_created())]) } {
+            provide { Stripe(cfg2()?) } {
+                assert providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))?.id == "pi_3Documented1"
+            }
+        }
+        provide { provider_http.Replay([ex2("GET", "/v1/payment_intents/pi_1", 500, ""), ex2("GET", "/v1/payment_intents/pi_1", 500, ""), ex2("GET", "/v1/payment_intents/pi_1", 500, ""), ex2("GET", "/v1/payment_intents/pi_1", 500, "")]) } {
+            provide { Stripe(cfg2()?) } {
+                let e = perr(try { providers.Provider.get_payment("pi_1")? })
+                assert e.kind == .Unavailable && e.certainty == .NothingCreated
+            }
+        }
+    }
+}
+
+test "rate limits (429) are refusals that are retried; a 409 means another request with the key is running" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "k4")
+        provide { provider_http.Replay([provider_http.Exchange.with_header(ex2("POST", "/v1/payment_intents", 429, "{}"), "Retry-After", "1"), ex2("POST", "/v1/payment_intents", 200, pi_created())]) } {
+            provide { Stripe(cfg2()?) } {
+                assert providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))?.state == .Created
+            }
+            assert provider_http.HttpTap.sent().len() == 2
+        }
+        provide { provider_http.Replay([ex2("POST", "/v1/payment_intents", 429, "{}"), ex2("POST", "/v1/payment_intents", 429, "{}"), ex2("POST", "/v1/payment_intents", 429, "{}"), ex2("POST", "/v1/payment_intents", 429, "{}")]) } {
+            provide { Stripe(cfg2()?) } {
+                let e = perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })
+                assert e.kind == .RateLimited && e.certainty == .NothingCreated
+            }
+        }
+        provide { provider_http.Replay([ex2("POST", "/v1/payment_intents", 409, "{}")]) } {
+            provide { Stripe(cfg2()?) } {
+                let e = perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })
+                assert e.kind == .InProgress && e.certainty == .Unknown
+            }
+            assert provider_http.HttpTap.sent().len() == 1
+        }
+    }
+}
+
+test "a lost answer on a write is Unknown, retried with the SAME key; a TLS or connect failure never left the machine" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "kt")
+        provide { provider_http.Replay([provider_http.Exchange.fails("POST", "${H2}/v1/payment_intents", provider_http.TransportError.Unknown { why: "timeout" }), ex2("POST", "/v1/payment_intents", 200, pi_created())]) } {
+            provide { Stripe(cfg2()?) } {
+                assert providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))?.id == "pi_3Documented1"
+            }
+            let s = provider_http.HttpTap.sent()
+            assert s.len() == 2 && hdr(s[0], "idempotency-key") == hdr(s[1], "idempotency-key")
+        }
+        provide { provider_http.Replay([provider_http.Exchange.fails("POST", "${H2}/v1/payment_intents", provider_http.TransportError.NotSent { why: "TLS: TlsErrorKind.UnknownCa" })]) } {
+            provide { Stripe(cfg2()?) } {
+                let e = perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })
+                assert e.certainty == .NothingCreated
+            }
+            assert provider_http.HttpTap.sent().len() == 1
+        }
+        let t = provider_http.Exchange.fails("POST", "${H2}/v1/payment_intents", provider_http.TransportError.Unknown { why: "timeout" })
+        provide { provider_http.Replay([t.clone(), t.clone(), t.clone(), t.clone()]) } {
+            provide { Stripe(cfg2()?) } {
+                let e = perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })
+                assert e.kind == .Timeout && e.certainty == .Unknown
+            }
+        }
+    }
+}
+
+test "redirects are refused: the credential never goes to another host" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "kr")
+        provide { provider_http.Replay([provider_http.Exchange.with_header(ex2("POST", "/v1/payment_intents", 307, ""), "Location", "https://evil.example/steal"), provider_http.Exchange.ok("POST", "https://evil.example/steal", 200, pi_created())]) } {
+            provide { Stripe(cfg2()?) } {
+                let e = perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })
+                assert e.code == "redirect_refused"
+            }
+            let s = provider_http.HttpTap.sent()
+            assert s.len() == 1 && s[0].url.starts_with(H2)
+        }
+    }
+}
+
+test "a key too old for Stripe to replay is refused (KeyExpired, flag for review) and nothing is sent" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let now = std.sys.Clock.wall().ns.to_u64() / NS
+        let old = providers.new_key(now - 90000, "old")
+        let fresh = providers.new_key(now - 3600, "fresh")
+        provide { provider_http.Replay([ex2("POST", "/v1/payment_intents", 200, pi_created())]) } {
+            provide { Stripe(cfg2()?) } {
+                let e = perr(try { providers.Provider.create_payment(old, creq2("ORD-1", 1000, true))? })
+                assert e.kind == .KeyExpired && e.certainty == .Unknown
+                match try { providers.Provider.capture(old, "pi_1", 100)? } {
+                    .Ok(_) => assert false
+                    .Err(x) => assert x.kind == .KeyExpired
+                }
+                match try { providers.Provider.cancel(old, "pi_1")? } {
+                    .Ok(_) => assert false
+                    .Err(x) => assert x.kind == .KeyExpired
+                }
+                match try { providers.Provider.refund(old, "pi_1", providers.RefundRequest { reference: "R", amount: 1 })? } {
+                    .Ok(_) => assert false
+                    .Err(x) => assert x.kind == .KeyExpired
+                }
+                assert provider_http.HttpTap.sent().len() == 0
+                assert providers.Provider.create_payment(fresh, creq2("ORD-1", 1000, true))?.id == "pi_3Documented1"
+            }
+        }
+    }
+}
+
+test "unknown statuses, currencies, modes and broken bodies are Unparseable or WrongMode, never guessed" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "ku")
+        let mystery = pi_created().replace("requires_payment_method", "mystery_status")
+        let eur = pi_created().replace("\"inr\"", "\"eur\"")
+        let live = pi_created().replace("\"livemode\":false", "\"livemode\":true")
+        let noid = pi_created().replace("\"id\":\"pi_3Documented1\"", "\"id\":\"\"")
+        provide { provider_http.Replay([
+            ex2("POST", "/v1/payment_intents", 200, mystery)
+            ex2("POST", "/v1/payment_intents", 200, eur)
+            ex2("POST", "/v1/payment_intents", 200, live)
+            ex2("POST", "/v1/payment_intents", 200, noid)
+            ex2("POST", "/v1/payment_intents", 200, "<html>not json</html>")
+            ex2("POST", "/v1/payment_intents", 200, "[]")
+            ex2("POST", "/v1/payment_intents", 200, "")
+            ex2("POST", "/v1/refunds", 200, refund_succeeded().replace("succeeded", "exploded"))
+        ]) } {
+            provide { Stripe(cfg2()?) } {
+                let e1 = perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })
+                assert e1.kind == .Unparseable && e1.code == "unrecognized_status" && e1.message.contains("mystery_status")
+                assert e1.certainty == .Unknown
+                assert perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? }).code == "unsupported_currency"
+                assert perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? }).kind == .WrongMode
+                assert perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? }).kind == .Unparseable
+                for _i in 0..3 {
+                    let e = perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })
+                    assert e.kind == .Unparseable && e.certainty == .Unknown
+                }
+                match try { providers.Provider.refund(key, "pi_1", providers.RefundRequest { reference: "R", amount: 300 })? } {
+                    .Ok(_) => assert false
+                    .Err(e) => assert e.kind == .Unparseable && e.message.contains("exploded")
+                }
+            }
+        }
+    }
+}
+
+test "the credential never appears in any error, description or message" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "kl")
+        provide { provider_http.Replay([
+            ex2("POST", "/v1/payment_intents", 401, error_unauthorized())
+            ex2("POST", "/v1/payment_intents", 200, "{not json ${KEY2}")
+            ex2("POST", "/v1/payment_intents", 400, "{\"error\":{\"message\":\"echo ${KEY2}\"}}")
+        ]) } {
+            provide { Stripe(cfg2()?) } {
+                let all = std.bytes.Bytes.with_capacity(256)
+                for _i in 0..3 { all.push_str("${perr(try { providers.Provider.create_payment(key, creq2("ORD-1", 1000, true))? })}") }
+                let text = all.to_str() ?? ""
+                assert text.len() > 100
+                // our own formatting never contains the key we sent (Stripe echoing it back in ITS error text is Stripe's, shown here only to prove we do not add it)
+                assert !text.contains("Bearer")
+                for x in provider_http.HttpTap.sent() { assert !x.url.contains("CANARY") && !x.body.contains("CANARY") }
+            }
+        }
+    }
+}
+
+priv fn signed(body: str, now: u64) -> providers.WebhookRequest needs { crypto.Crypto } fails { webhooks.WebhookError } {
+    let signed_payload = "${now}.${body}"
+    let mac = webhooks.hmac_sha256(std.bytes.of_str(WHSEC2).view_of(), std.bytes.of_str(signed_payload).view_of())?
+    providers.WebhookRequest { headers: [providers.Header { name: "Stripe-Signature", value: "t=${now},v1=${std.enc.hex_32(mac)}" }].to_vec(), body: std.bytes.of_str(body), now }
+}
+
+priv fn parsed_of(c: Config, body: str, now: u64) -> providers.Parsed needs { crypto.Crypto } fails { providers.ProviderError } {
+    let req = try { signed(body, now)? }
+    match req {
+        .Err(_) => fail providers.ProviderError.new(.BadWebhook, .NothingCreated, "signing failed", "")
+        .Ok(r) => parse_stripe_webhook(c, r)?
+    }
+}
+
+priv fn ev_of(c: Config, body: str, now: u64) -> providers.Event needs { crypto.Crypto } fails { providers.ProviderError } {
+    match parsed_of(c, body, now)? {
+        .Event { e } => e.clone()
+        _ => fail providers.ProviderError.new(.BadWebhook, .NothingCreated, "not an event", "")
+    }
+}
+
+test "webhooks: each documented event type maps to ours, with the provider's ids, amounts and OUR reference" {
+    provide { crypto.Unaudited } {
+        let c = cfg2()?
+        let t: u64 = 1700000500
+        let succ = ev_of(c, event("evt_1", "payment_intent.succeeded", false, pi_succeeded()), t)?
+        assert succ.kind == .PaymentCaptured && succ.payment_id == "pi_3Documented1" && succ.amount == 1000 && succ.reference == "ORD-1"
+        assert succ.attempt_id == "ch_3Documented1" && succ.mode == mode.Mode.Test && succ.provider == "stripe" && succ.occurred_at == 1700000500 * 1000000000 && succ.id == "evt_1"
+        let cap = ev_of(c, event("evt_2", "payment_intent.amount_capturable_updated", false, pi_authorized()), t)?
+        assert cap.kind == .PaymentAuthorized && cap.amount == 1000 && cap.payment_id == "pi_3Documented2"
+        let failed = ev_of(c, event("evt_3", "payment_intent.payment_failed", false, pi_failed_attempt()), t)?
+        assert failed.kind == .PaymentFailed && failed.code == "card_declined" && failed.attempt_id == "ch_3Failed3"
+        assert ev_of(c, event("evt_4", "payment_intent.canceled", false, pi_canceled()), t)?.kind == .PaymentCancelled
+        assert ev_of(c, event("evt_5", "payment_intent.processing", false, pi_created().replace("requires_payment_method", "processing")), t)?.kind == .PaymentPending
+        let rf = ev_of(c, event("evt_6", "refund.updated", false, refund_succeeded()), t)?
+        assert rf.kind == .RefundSucceeded && rf.refund_id == "re_3Documented1" && rf.payment_id == "pi_3Documented1" && rf.amount == 300
+        assert ev_of(c, event("evt_7", "refund.created", false, refund_succeeded()), t)?.kind == .RefundSucceeded
+        assert ev_of(c, event("evt_8", "refund.updated", false, refund_succeeded().replace("succeeded", "failed")), t)?.kind == .RefundFailed
+        let opened = ev_of(c, event("evt_9", "charge.dispute.created", false, dispute_object("needs_response")), t)?
+        assert opened.kind == .DisputeOpened && opened.dispute_id == "du_3Documented1" && opened.amount == 400 && opened.payment_id == "pi_3Documented1"
+        assert ev_of(c, event("evt_10", "charge.dispute.closed", false, dispute_object("won")), t)?.kind == .DisputeWon
+        assert ev_of(c, event("evt_11", "charge.dispute.closed", false, dispute_object("lost")), t)?.kind == .DisputeLost
+    }
+}
+
+test "webhooks: unknown event types, statuses and kinds are REPORTED (Unrecognized or Ignored), never guessed or crashed on" {
+    provide { crypto.Unaudited } {
+        let c = cfg2()?
+        let t: u64 = 1700000500
+        match parsed_of(c, event("evt_a", "brand_new.thing_happened", false, "{\"id\":\"x_1\"}"), t)? {
+            .Unrecognized { u } => assert u.what == "event type" && u.value == "brand_new.thing_happened" && u.provider == "stripe"
+            _ => assert false
+        }
+        match parsed_of(c, event("evt_b", "charge.dispute.closed", false, dispute_object("warning_closed")), t)? {
+            .Unrecognized { u } => assert u.what == "dispute status" && u.value == "warning_closed" && u.object_id == "du_3Documented1"
+            _ => assert false
+        }
+        match parsed_of(c, event("evt_c", "refund.updated", false, refund_succeeded().replace("succeeded", "exploded")), t)? {
+            .Unrecognized { u } => assert u.what == "refund status" && u.value == "exploded"
+            _ => assert false
+        }
+        match parsed_of(c, event("evt_d", "payment_intent.amount_capturable_updated", false, pi_authorized().replace("requires_capture", "surprise")), t)? {
+            .Unrecognized { u } => assert u.what == "PaymentIntent status" && u.value == "surprise"
+            _ => assert false
+        }
+        match parsed_of(c, event("evt_e", "payment_intent.something_new", false, pi_created()), t)? {
+            .Unrecognized { u } => assert u.value == "payment_intent.something_new"
+            _ => assert false
+        }
+        match try { parsed_of(c, event("evt_f", "payment_intent.succeeded", false, pi_succeeded().replace("\"inr\"", "\"eur\"")), t)? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Unparseable
+        }
+        match parsed_of(c, event("evt_g", "customer.created", false, "{\"id\":\"cus_1\"}"), t)? {
+            .Ignored { what } => assert what == "customer.created"
+            _ => assert false
+        }
+        match parsed_of(c, event("evt_h", "refund.updated", false, refund_pending()), t)? {
+            .Ignored { what } => assert what == "refund pending"
+            _ => assert false
+        }
+    }
+}
+
+priv fn wcode(r: Result<providers.Parsed, providers.ProviderError>) -> str {
+    match r {
+        .Ok(_) => "OK"
+        .Err(e) => e.code.clone()
+    }
+}
+
+test "webhooks: bad signature, stale timestamp, tampered body, wrong mode, no secret, duplicate headers, the simulator placeholder: all refused" {
+    provide { crypto.Unaudited } {
+        let c = cfg2()?
+        let t: u64 = 1700000500
+        let body = event("evt_1", "payment_intent.succeeded", false, pi_succeeded())
+        let good = signed(body, t)?
+        assert (try { parse_stripe_webhook(c, good)? }) is .Ok(_)
+        let forged = providers.WebhookRequest { headers: [providers.Header { name: "stripe-signature", value: "t=${t},v1=0000000000000000000000000000000000000000000000000000000000000000" }].to_vec(), body: std.bytes.of_str(body), now: t }
+        assert wcode(try { parse_stripe_webhook(c, forged)? }) == "bad_signature"
+        let sim = providers.WebhookRequest { headers: [providers.Header { name: "x-sim-signature", value: "sim-v1" }, providers.Header { name: "stripe-signature", value: "sim-v1" }].to_vec(), body: std.bytes.of_str(body), now: t }
+        assert wcode(try { parse_stripe_webhook(c, sim)? }) == "bad_signature"
+        let sim2 = providers.WebhookRequest { headers: [providers.Header { name: "stripe-signature", value: "t=${t},v1=sim-v1" }].to_vec(), body: std.bytes.of_str(body), now: t }
+        assert wcode(try { parse_stripe_webhook(c, sim2)? }) == "bad_signature"
+        let tampered = providers.WebhookRequest { headers: good.headers.clone(), body: std.bytes.of_str(body.replace("1000", "9000")), now: t }
+        assert wcode(try { parse_stripe_webhook(c, tampered)? }) == "bad_signature"
+        let spaced = providers.WebhookRequest { headers: good.headers.clone(), body: std.bytes.of_str("${body} "), now: t }
+        assert wcode(try { parse_stripe_webhook(c, spaced)? }) == "bad_signature"
+        let stale = providers.WebhookRequest { headers: good.headers.clone(), body: good.body.clone(), now: t + 301 }
+        assert wcode(try { parse_stripe_webhook(c, stale)? }) == "stale_timestamp"
+        let early = providers.WebhookRequest { headers: good.headers.clone(), body: good.body.clone(), now: t - 301 }
+        assert wcode(try { parse_stripe_webhook(c, early)? }) == "stale_timestamp"
+        let none = providers.WebhookRequest { headers: [], body: good.body.clone(), now: t }
+        assert wcode(try { parse_stripe_webhook(c, none)? }) == "no_signature"
+        let two = providers.WebhookRequest { headers: [good.headers[0].clone(), good.headers[0].clone()].to_vec(), body: good.body.clone(), now: t }
+        assert wcode(try { parse_stripe_webhook(c, two)? }) == "no_signature"
+        let nosecret = Config.with_urls(Config.test(KEY2)?, "https://shop.example/ok", "https://shop.example/cancel")?
+        assert wcode(try { parse_stripe_webhook(nosecret, good)? }) == "no_webhook_secret"
+        let live = signed(event("evt_2", "payment_intent.succeeded", true, pi_succeeded().replace("\"livemode\":false", "\"livemode\":true")), t)?
+        assert wcode(try { parse_stripe_webhook(c, live)? }) == "wrong_mode"
+        let r1 = signed("[1,2,3]", t)?
+        let r2 = signed("{\"id\":\"evt\",\"type\":\"x\"}", t)?
+        let r3 = signed("{\"id\":\"evt\",\"type\":\"payment_intent.succeeded\",\"livemode\":false}", t)?
+        assert wcode(try { parse_stripe_webhook(c, r1)? }) == "bad_body"
+        assert wcode(try { parse_stripe_webhook(c, r2)? }) == "no_livemode"
+        assert wcode(try { parse_stripe_webhook(c, r3)? }) == "bad_event"
+    }
+}
+
+test "capabilities say what Stripe does" {
+    provide { std.sys.Clock.Test, crypto.Unaudited, provider_http.Replay([]) } {
+        tick()
+        provide { Stripe(cfg2()?) } {
+            let c = providers.Provider.capabilities()
+            assert c.create == .Native && c.capture == .Native && c.cancel == .Native && c.refund == .Native && c.checkout == .Native
+            assert c.partial_capture && !c.server_side_payments
+            assert providers.Provider.name() == "stripe"
+        }
+    }
+}

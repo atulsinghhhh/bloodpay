@@ -33,6 +33,8 @@ pub enum ConflictKind {
     DisputeMismatch
     /// refund or dispute on a payment that never took money
     NotPaid
+    /// an event of the other mode (test vs live)
+    ModeMismatch
 }
 
 @derive(Copy, Eq, Show)
@@ -43,6 +45,9 @@ pub enum Outcome {
     Stale
     NeedsEarlier
     Noted
+    /// A SECOND attempt on an already successful payment also succeeded (the customer paid twice).
+    /// Recorded in `Payment.duplicates` (never dropped); a human must refund one of them.
+    DuplicateSuccess
     Conflict { why: ConflictKind }
 }
 
@@ -50,6 +55,7 @@ pub enum Outcome {
 pub fn Outcome.needs_review(o: Outcome) -> bool {
     match o {
         .LateSuccess => true
+        .DuplicateSuccess => true
         .Conflict { .. } => true
         _ => false
     }
@@ -79,6 +85,7 @@ priv fn find_dispute(p: Payment, id: str) -> Option<u64> {
 
 /// Apply one provider event. See the comment at the top for the meaning of each outcome.
 pub fn Payment.apply(mut p: Payment, ev: Event) -> Outcome {
+    if ev.mode != p.mode { return .Conflict { why: .ModeMismatch } }
     if ev.payment_id != p.id || ev.provider != p.provider { return .Conflict { why: .WrongPayment } }
     if ev.currency != p.currency { return .Conflict { why: .CurrencyMismatch } }
     match ev.kind {
@@ -126,7 +133,34 @@ pub fn Payment.apply(mut p: Payment, ev: Event) -> Outcome {
 priv fn to_failed(mut p: Payment, ev: Event) -> Outcome {
     go(mut p, .Failed, ev.occurred_at)
     p.failure = ev.code.clone()
+    p.failed_attempt = ev.attempt_id.clone()
     .Applied
+}
+
+/// True when a success event is for the SAME attempt that failed (or either side does not say): then
+/// it is a late success. A success from a NEW attempt after a failure is an ordinary retry.
+priv fn same_attempt(p: Payment, ev: Event) -> bool {
+    p.failed_attempt == "" || ev.attempt_id == "" || p.failed_attempt == ev.attempt_id
+}
+
+/// Is this a success from a different attempt than the one that already succeeded?
+priv fn other_attempt(p: Payment, ev: Event) -> bool {
+    p.attempt_id != "" && ev.attempt_id != "" && p.attempt_id != ev.attempt_id
+}
+
+/// Record a further successful attempt; never dropped.
+priv fn record_duplicate(mut p: Payment, ev: Event, captured: bool) -> Outcome {
+    for i in 0..p.duplicates.len() {
+        if p.duplicates[i].attempt_id == ev.attempt_id {
+            if p.duplicates[i].captured || !captured { return .Duplicate }
+            p.duplicates[i].captured = true
+            touch(mut p, ev.occurred_at)
+            return .DuplicateSuccess
+        }
+    }
+    p.duplicates.push(DupSuccess { attempt_id: ev.attempt_id.clone(), amount: ev.amount, captured, refunded: 0, at: ev.occurred_at })
+    touch(mut p, ev.occurred_at)
+    .DuplicateSuccess
 }
 
 priv fn to_cancelled(mut p: Payment, ev: Event) -> Outcome {
@@ -140,16 +174,25 @@ priv fn apply_authorized(mut p: Payment, ev: Event) -> Outcome {
     match p.state {
         .Created => take_authorized(mut p, ev)
         .Pending => take_authorized(mut p, ev)
-        .Authorized => if p.authorized == a { .Duplicate } else { .Conflict { why: .AmountMismatch } }
+        .Authorized => {
+            if other_attempt(p, ev) { return record_duplicate(mut p, ev, false) }
+            if p.authorized == a { .Duplicate } else { .Conflict { why: .AmountMismatch } }
+        }
         .Failed => {
             go(mut p, .Authorized, ev.occurred_at)
             p.authorized = a
-            p.late_success = true
             p.failure = ""
-            .LateSuccess
+            p.attempt_id = ev.attempt_id.clone()
+            if same_attempt(p, ev) {
+                p.late_success = true
+                return .LateSuccess
+            }
+            // a new attempt succeeded after a failed one: an ordinary retry
+            .Applied
         }
         .Cancelled => .Conflict { why: .CancelledThenSuccess }
         _ => {
+            if other_attempt(p, ev) { return record_duplicate(mut p, ev, false) }
             // Money states: the authorization is older than the capture. Its amount is still a fact
             // we may not have yet, so record it (never drop it); it cannot be less than what was captured.
             if p.authorized == a { return .Duplicate }
@@ -165,6 +208,7 @@ priv fn apply_authorized(mut p: Payment, ev: Event) -> Outcome {
 priv fn take_authorized(mut p: Payment, ev: Event) -> Outcome {
     go(mut p, .Authorized, ev.occurred_at)
     p.authorized = ev.amount
+    if p.attempt_id == "" { p.attempt_id = ev.attempt_id.clone() }
     .Applied
 }
 
@@ -175,28 +219,39 @@ priv fn apply_captured(mut p: Payment, ev: Event) -> Outcome {
         .Created => take_captured(mut p, ev)
         .Pending => take_captured(mut p, ev)
         .Authorized => {
+            if other_attempt(p, ev) { return record_duplicate(mut p, ev, true) }
             if a > p.authorized { return .Conflict { why: .OverAuthorized } }
             take_captured(mut p, ev)
         }
-        .Captured => if a == p.captured { .Duplicate } else { .Conflict { why: .AmountMismatch } }
-        .PartiallyRefunded => if a == p.captured { .Duplicate } else { .Conflict { why: .AmountMismatch } }
-        .Refunded => if a == p.captured { .Duplicate } else { .Conflict { why: .AmountMismatch } }
+        .Captured => dup_or_same(mut p, ev)
+        .PartiallyRefunded => dup_or_same(mut p, ev)
+        .Refunded => dup_or_same(mut p, ev)
         .Failed => {
             go(mut p, .Captured, ev.occurred_at)
             p.authorized = a
             p.captured = a
-            p.late_success = true
             p.failure = ""
-            .LateSuccess
+            p.attempt_id = ev.attempt_id.clone()
+            if same_attempt(p, ev) {
+                p.late_success = true
+                return .LateSuccess
+            }
+            .Applied
         }
         .Cancelled => .Conflict { why: .CancelledThenSuccess }
     }
+}
+
+priv fn dup_or_same(mut p: Payment, ev: Event) -> Outcome {
+    if other_attempt(p, ev) { return record_duplicate(mut p, ev, true) }
+    if ev.amount == p.captured { .Duplicate } else { .Conflict { why: .AmountMismatch } }
 }
 
 priv fn take_captured(mut p: Payment, ev: Event) -> Outcome {
     go(mut p, .Captured, ev.occurred_at)
     // `authorized` stays as reported (0 = not reported yet); an authorization that arrives later is recorded then
     p.captured = ev.amount
+    if p.attempt_id == "" { p.attempt_id = ev.attempt_id.clone() }
     .Applied
 }
 
@@ -207,6 +262,20 @@ priv fn apply_refund(mut p: Payment, ev: Event) -> Outcome {
         // the same refund reported again, by any event: never counted twice
         return if p.refunds[i].amount == a { .Duplicate } else { .Conflict { why: .RefundMismatch } }
     }
+    // a refund of the DUPLICATE payment (the customer paid twice): it comes off that attempt only
+    if ev.attempt_id != "" && p.attempt_id != "" && ev.attempt_id != p.attempt_id {
+        for i in 0..p.duplicates.len() {
+            if p.duplicates[i].attempt_id == ev.attempt_id {
+                if !p.duplicates[i].captured { return .NeedsEarlier }
+                if a > p.duplicates[i].amount - p.duplicates[i].refunded { return .Conflict { why: .OverRefundable } }
+                p.duplicates[i].refunded += a
+                p.refunds.push(RefundRec { id: ev.refund_id.clone(), reference: "", amount: a, at: ev.occurred_at, attempt_id: ev.attempt_id.clone() })
+                touch(mut p, ev.occurred_at)
+                return .Applied
+            }
+        }
+        return .NeedsEarlier
+    }
     match p.state {
         .Created => return .NeedsEarlier
         .Pending => return .NeedsEarlier
@@ -216,7 +285,7 @@ priv fn apply_refund(mut p: Payment, ev: Event) -> Outcome {
         _ => ()
     }
     if a > Payment.refundable(p) { return .Conflict { why: .OverRefundable } }
-    p.refunds.push(RefundRec { id: ev.refund_id.clone(), reference: "", amount: a, at: ev.occurred_at })
+    p.refunds.push(RefundRec { id: ev.refund_id.clone(), reference: "", amount: a, at: ev.occurred_at, attempt_id: ev.attempt_id.clone() })
     if Payment.refunded(p) == p.captured {
         go(mut p, .Refunded, ev.occurred_at)
     } else {

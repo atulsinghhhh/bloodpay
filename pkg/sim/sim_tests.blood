@@ -9,8 +9,10 @@ priv fn creq(reference: str, amount: i64, auto: bool) -> providers.CreateRequest
 priv fn kinds(hooks: Vec<Webhook>) -> str fails { providers.ProviderError } {
     let o = std.bytes.Bytes.with_capacity(64)
     for h in hooks {
-        let e = parse_webhook(std.bytes.of_str(h.body), h.signature)?
-        o.push_str("${providers.EventKind.name(e.kind)} ")
+        match parse_webhook(request(h, 0))? {
+            .Event { e } => o.push_str("${providers.EventKind.name(e.kind)} ")
+            _ => o.push_str("? ")
+        }
     }
     o.to_str() ?? "?"
 }
@@ -50,7 +52,7 @@ test "scenario: decline and insufficient funds are errors that leave a failed pa
             .Ok(_) => assert false
             .Err(e) => assert e.kind == .InsufficientFunds && e.certainty == .ObjectCreated
         }
-        let f = providers.Provider.find_payment("o1")?
+        let f = providers.Lookup.payment(providers.Provider.find_payment("o1")?)
         match f {
             .Some(p) => assert p.state == .Failed && p.failure == "card_declined"
             .None => assert false
@@ -68,7 +70,7 @@ test "scenario: timeout where nothing was created, then retried with the same ke
             .Ok(_) => assert false
             .Err(e) => assert e.kind == .Timeout && e.certainty == .Unknown
         }
-        assert providers.Provider.find_payment("o1")? is .None
+        assert providers.Lookup.payment(providers.Provider.find_payment("o1")?) is .None
         assert poll("s")?.len() == 0
         let p = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
         assert p.state == .Captured
@@ -85,7 +87,7 @@ test "scenario: timeout where the payment WAS processed: the lookup shows it, th
             .Ok(_) => assert false
             .Err(e) => assert e.kind == .Timeout && e.certainty == .Unknown
         }
-        let found = providers.Provider.find_payment("o1")?
+        let found = providers.Lookup.payment(providers.Provider.find_payment("o1")?)
         let fp = match found { .Some(p) => p, .None => providers.Payment.new("none", "s", "o1", money.Currency.INR, 1, .Upi, true, 0) }
         assert fp.state == .Captured
         let retry = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
@@ -214,30 +216,95 @@ test "webhooks: delivery modes (in order, reversed, duplicated, shuffled) and a 
     } }
 }
 
-test "webhooks: untrusted bodies are refused, never guessed" {
+priv fn wreq(body: str, sig: str) -> providers.WebhookRequest {
+    providers.WebhookRequest { headers: [providers.Header { name: SIGNATURE_HEADER, value: sig.clone() }].to_vec(), body: std.bytes.of_str(body), now: 0 }
+}
+
+test "webhooks: untrusted input is refused (BadWebhook); a signed event of an unknown kind is reported, never guessed" {
     provide { Worlds.Memory(1) } { provide { Sim("s") } {
         providers.Provider.create_payment("k1", creq("o1", 1000, true))?
         let good = poll("s")?[1].body.clone()
-        assert providers.Provider.parse_webhook(std.bytes.of_str(good), SIGNATURE)?.kind == .PaymentCaptured
+        match providers.Provider.parse_webhook(wreq(good, SIGNATURE))? {
+            .Event { e } => assert e.kind == .PaymentCaptured && e.mode == mode.Mode.Test
+            _ => assert false
+        }
         let bads = [
-            good.replace("kind=payment.captured", "kind=payment.exploded")
             good.replace("amount=1000", "amount=ten")
-            good.replace("cur=INR", "cur=XXX")
             good.replace("at=", "when=")
             good.replace(";code=", ";extra=1;code=")
             good.replace("id=", "id=;")
             ""
             "id=evt_1"
+            good.replace("mode=test", "mode=live")
+            good.replace("mode=test", "mode=")
         ]
         for b in bads {
-            let r = try { providers.Provider.parse_webhook(std.bytes.of_str(b), SIGNATURE)? }
-            match r {
+            match try { providers.Provider.parse_webhook(wreq(b, SIGNATURE))? } {
                 .Ok(_) => assert false
                 .Err(e) => assert e.kind == .BadWebhook
             }
         }
-        let forged = try { providers.Provider.parse_webhook(std.bytes.of_str(good), "forged")? }
-        assert forged is .Err(_)
+        assert (try { providers.Provider.parse_webhook(wreq(good, "forged"))? }) is .Err(_)
+        assert (try { providers.Provider.parse_webhook(providers.WebhookRequest { headers: [], body: std.bytes.of_str(good), now: 0 })? }) is .Err(_)
+        // a validly signed event of a kind we do not know, or a currency we do not know: REPORTED
+        match providers.Provider.parse_webhook(wreq(good.replace("kind=payment.captured", "kind=payment.exploded"), SIGNATURE))? {
+            .Unrecognized { u } => assert u.what == "event kind" && u.value == "payment.exploded"
+            _ => assert false
+        }
+        match providers.Provider.parse_webhook(wreq(good.replace("cur=INR", "cur=XXX"), SIGNATURE))? {
+            .Unrecognized { u } => assert u.what == "currency" && u.value == "XXX"
+            _ => assert false
+        }
+    } }
+}
+
+test "in flight: the call times out, the same key answers InProgress, a lookup may find nothing, then the payment appears and the SAME key returns it" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        script("s", .InFlight { after: 5 * SECOND })?
+        let r = try { providers.Provider.create_payment("k1", creq("o1", 1000, true))? }
+        match r {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Timeout && e.certainty == .Unknown
+        }
+        // nothing seen yet, but that proves nothing: the request is still running
+        match providers.Provider.find_payment("o1")? {
+            .NotFound { exactness } => assert exactness == .Authoritative
+            .Found { .. } => assert false
+        }
+        let again = try { providers.Provider.create_payment("k1", creq("o1", 1000, true))? }
+        match again {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .InProgress && e.certainty == .Unknown
+        }
+        // a NEW key now would have been the mistake: it would create a second payment later
+        advance("s", 5 * SECOND)?
+        let done = providers.Provider.create_payment("k1", creq("o1", 1000, true))?
+        assert done.state == .Captured
+        match providers.Provider.find_payment("o1")? {
+            .Found { p } => assert p.id == done.id
+            .NotFound { .. } => assert false
+        }
+        assert bad_events("s")? == 0
+    } }
+}
+
+test "cancel: voids an authorized payment, idempotent by key, refused after capture, unknown id" {
+    provide { Worlds.Memory(1) } { provide { Sim("s") } {
+        let p = providers.Provider.create_payment("k1", creq("o1", 1000, false))?
+        let c = providers.Provider.cancel("c1", p.id)?
+        assert c.state == .Cancelled
+        assert providers.Provider.cancel("c1", p.id)?.state == .Cancelled
+        assert kinds(poll("s")?)? == "payment.authorized payment.cancelled "
+        let q = providers.Provider.create_payment("k2", creq("o2", 1000, true))?
+        match try { providers.Provider.cancel("c2", q.id)? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .InvalidState && e.certainty == .NothingCreated
+        }
+        match try { providers.Provider.cancel("c3", "nope")? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .NotFound
+        }
+        assert providers.Provider.capabilities().cancel == .Native
     } }
 }
 

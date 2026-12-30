@@ -1,0 +1,223 @@
+namespace provider_stripe
+
+// The Stripe `Provider` layer. Test mode only.
+//
+// Idempotency: Stripe honours `Idempotency-Key` on every POST (all of: create/capture/cancel
+// PaymentIntent, create Refund, create Checkout Session), keeps keys at least 24 hours, and replays
+// the saved answer. This client sends our key on every write, retries ONLY with that same key,
+// and refuses (KeyExpired) a write whose key is older than 23 hours: after that Stripe may no longer
+// recognise it, and the only safe thing is to reconcile and review by hand, NEVER to create a new payment.
+//
+// Money rules for failures: a 5xx or a lost answer on a write is UNKNOWN (never "nothing created");
+// a 429 is a refusal (nothing happened) and is retried; a redirect is never followed.
+
+/// Keys older than this are refused (Stripe keeps keys at least 24 h; we stop an hour early).
+pub const MAX_KEY_AGE_SECS: u64 = 82800
+
+priv fn safe_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 255 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn refused(kind: providers.ErrorKind, code: str, msg: str) -> providers.ProviderError {
+    providers.ProviderError.new(kind, .NothingCreated, code, msg)
+}
+
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { return 0 }
+    ns.to_u64() / NS
+}
+
+/// Checks on a write's idempotency key: plain, at most 255 bytes, and not too old.
+priv fn check_key(key: str) -> () needs { std.sys.Clock } fails { providers.ProviderError } {
+    if key.len() == 0 || key.len() > 255 { fail refused(.InvalidRequest, "bad_key", "idempotency key must be 1-255 plain characters") }
+    for i in 0..key.len() { if key.byte(i) <= 32 || key.byte(i) == 127 { fail refused(.InvalidRequest, "bad_key", "idempotency key must be plain characters") } }
+    if providers.key_age(key, now_secs()) is .Some(age) {
+        if age > MAX_KEY_AGE_SECS {
+            fail providers.ProviderError.new(.KeyExpired, .Unknown, "key_too_old", "the idempotency key is too old for Stripe to replay; reconcile by hand and review, do not create a new payment")
+        }
+    }
+}
+
+priv fn call(cfg: Config, method: str, path: str, body: str, key: Option<str>) -> provider_http.HttpResponse needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let write = method != "GET"
+    let headers: Vec<providers.Header> = []
+    headers.push(providers.Header { name: "stripe-version", value: API_VERSION })
+    headers.push(providers.Header { name: "accept", value: "application/json" })
+    if write { headers.push(providers.Header { name: "content-type", value: "application/x-www-form-urlencoded" }) }
+    if key is .Some(k) { headers.push(providers.Header { name: "idempotency-key", value: k.clone() }) }
+    let req = provider_http.HttpRequest {
+        method: method.clone(), url: "https://${HOST}${path}", headers, body: std.bytes.of_str(body)
+        auth: .Some(std.Redacted.new("Bearer ${std.Redacted.expose(cfg.key)}"))
+    }
+    // retry on a lost answer or 5xx only when the request carries a key Stripe honours, or is a read
+    let safe = key is .Some(_) || !write
+    let r = try { provider_http.send_retrying(req, provider_http.Retry.standard(), safe)? }
+    match r {
+        .Ok(resp) => resp
+        .Err(e) => fail provider_http.transport_error(e, write)
+    }
+}
+
+/// A 2xx JSON object, or the error the response means.
+priv fn ok_object(resp: provider_http.HttpResponse, write: bool) -> std.json.Cursor fails { providers.ProviderError } {
+    if provider_http.classify_status(resp.status, write) is .Some(e) {
+        // 4xx with a Stripe body carries a better explanation than the status alone
+        if resp.status == 401 || resp.status == 403 || resp.status == 404 || resp.status >= 500 || resp.status == 429 || resp.status == 409 {
+            if resp.status == 404 { fail error_of(resp.status, resp.body.view_of(), write) }
+            fail e
+        }
+    }
+    if resp.status < 200 || resp.status >= 300 { fail error_of(resp.status, resp.body.view_of(), write) }
+    provider_http.json_object(resp.body.view_of(), write)?
+}
+
+/// Add succeeded refunds (from GET /v1/refunds?payment_intent=...) to a captured payment.
+priv fn add_refunds(cfg: Config, mut p: providers.Payment) -> () needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let resp = call(cfg, "GET", "/v1/refunds?payment_intent=${provider_http.pct(p.id)}&limit=100", "", .None)?
+    let root = ok_object(resp, false)?
+    for raw in provider_http.jarr(root, "data", false)? {
+        let rc = provider_http.json_object(raw.view_of(), false)?
+        let r = refund_of(rc, cfg, false)?
+        if r.state == .Succeeded { p.refunds.push(providers.RefundRec { id: r.id.clone(), reference: r.reference.clone(), amount: r.amount, at: r.created_at, attempt_id: "" }) }
+    }
+    let total = providers.Payment.refunded(p)
+    if total > 0 && p.state == .Captured {
+        p.state = if total == p.captured { providers.PaymentState.Refunded } else { providers.PaymentState.PartiallyRefunded }
+    }
+}
+
+priv fn validate_amount(amount: i64) -> () fails { providers.ProviderError } {
+    if amount <= 0 || amount > 99999999 { fail refused(.InvalidRequest, "bad_amount", "amount must be between 1 and 99999999 minor units") }
+}
+
+priv fn validate_reference(r: str) -> () fails { providers.ProviderError } {
+    if r.len() == 0 || r.len() > 200 { fail refused(.InvalidRequest, "bad_reference", "reference must be 1-200 characters") }
+    for i in 0..r.len() { if r.byte(i) < 32 || r.byte(i) == 127 { fail refused(.InvalidRequest, "bad_reference", "reference must be plain text") } }
+}
+
+pub layer Stripe(cfg: Config): providers.Provider needs { provider_http.Http, std.sys.Clock, crypto.Crypto } {
+    fn name() -> str { "stripe" }
+
+    fn capabilities() -> providers.Capabilities {
+        // server_side_payments is false: this client creates the PaymentIntent; the customer completes it
+        // (confirming with a payment method server-side is a later addition).
+        providers.Capabilities { create: .Native, capture: .Native, cancel: .Native, refund: .Native, checkout: .Native, partial_capture: true, server_side_payments: false }
+    }
+
+    fn create_payment(key: str, req: providers.CreateRequest) -> providers.Payment fails { providers.ProviderError } {
+        check_key(key)?
+        validate_amount(req.amount)?
+        validate_reference(req.reference)?
+        let cur = currency_param(req.currency)?
+        let pairs: Vec<(str, str)> = [
+            ("amount", "${req.amount}")
+            ("currency", cur)
+            ("capture_method", if req.auto_capture { "automatic" } else { "manual" })
+            ("automatic_payment_methods[enabled]", "true")
+            ("metadata[bp_reference]", req.reference.clone())
+        ].to_vec()
+        if req.description.len() > 0 { pairs.push(("description", req.description.clone())) }
+        let resp = call(cfg, "POST", "/v1/payment_intents", provider_http.form(pairs), .Some(key.clone()))?
+        payment_of(ok_object(resp, true)?, cfg, true)?
+    }
+
+    fn get_payment(payment_id: str) -> providers.Payment fails { providers.ProviderError } {
+        if !safe_id(payment_id) { fail refused(.InvalidRequest, "bad_id", "not a valid payment id") }
+        let resp = call(cfg, "GET", "/v1/payment_intents/${payment_id}", "", .None)?
+        let p = payment_of(ok_object(resp, false)?, cfg, false)?
+        if p.state == .Captured { add_refunds(cfg, mut p)? }
+        p
+    }
+
+    /// Stripe has no lookup by our reference that is both immediate and exact (search lags and is not
+    /// available in India; list has no metadata filter), so this scans the PaymentIntents created in
+    /// the look-back window and checks OUR reference in their metadata. `NotFound` is "not seen
+    /// yet" and says `Authoritative` only when the whole window was read.
+    fn find_payment(reference: str) -> providers.Lookup fails { providers.ProviderError } {
+        validate_reference(reference)?
+        let since = now_secs()
+        let back = if since > cfg.lookback_secs { since - cfg.lookback_secs } else { 0 }
+        let after = ""
+        let pages: u64 = 0
+        while pages < 10 {
+            let path = "/v1/payment_intents?limit=100&created%5Bgte%5D=${back}${if after.len() > 0 { "&starting_after=${provider_http.pct(after)}" } else { "" }}"
+            let resp = call(cfg, "GET", path, "", .None)?
+            let root = ok_object(resp, false)?
+            let rows = provider_http.jarr(root, "data", false)?
+            for raw in rows {
+                let pc = provider_http.json_object(raw.view_of(), false)?
+                let p = payment_of(pc, cfg, false)?
+                if p.reference == reference { return providers.Lookup.Found { p } }
+                after = p.id.clone()
+            }
+            if !(provider_http.jbool(root, "has_more", false)? ?? false) || rows.len() == 0 {
+                return providers.Lookup.NotFound { exactness: .Authoritative }
+            }
+            pages += 1
+        }
+        // more PaymentIntents than we are willing to read: we did NOT see everything
+        providers.Lookup.NotFound { exactness: .Eventual }
+    }
+
+    fn capture(key: str, payment_id: str, amount: i64) -> providers.Payment fails { providers.ProviderError } {
+        check_key(key)?
+        if !safe_id(payment_id) { fail refused(.InvalidRequest, "bad_id", "not a valid payment id") }
+        validate_amount(amount)?
+        let resp = call(cfg, "POST", "/v1/payment_intents/${payment_id}/capture", provider_http.form([("amount_to_capture", "${amount}")].to_vec()), .Some(key.clone()))?
+        payment_of(ok_object(resp, true)?, cfg, true)?
+    }
+
+    fn cancel(key: str, payment_id: str) -> providers.Payment fails { providers.ProviderError } {
+        check_key(key)?
+        if !safe_id(payment_id) { fail refused(.InvalidRequest, "bad_id", "not a valid payment id") }
+        let resp = call(cfg, "POST", "/v1/payment_intents/${payment_id}/cancel", provider_http.form([("cancellation_reason", "requested_by_customer")].to_vec()), .Some(key.clone()))?
+        payment_of(ok_object(resp, true)?, cfg, true)?
+    }
+
+    fn refund(key: str, payment_id: str, req: providers.RefundRequest) -> providers.Refund fails { providers.ProviderError } {
+        check_key(key)?
+        if !safe_id(payment_id) { fail refused(.InvalidRequest, "bad_id", "not a valid payment id") }
+        validate_amount(req.amount)?
+        validate_reference(req.reference)?
+        let pairs = [("payment_intent", payment_id.clone()), ("amount", "${req.amount}"), ("metadata[bp_reference]", req.reference.clone())].to_vec()
+        let resp = call(cfg, "POST", "/v1/refunds", provider_http.form(pairs), .Some(key.clone()))?
+        refund_of(ok_object(resp, true)?, cfg, true)?
+    }
+
+    fn create_checkout(key: str, req: providers.CheckoutRequest) -> providers.Checkout fails { providers.ProviderError } {
+        check_key(key)?
+        validate_amount(req.amount)?
+        validate_reference(req.reference)?
+        let cur = currency_param(req.currency)?
+        if cfg.success_url.len() == 0 || cfg.cancel_url.len() == 0 { fail refused(.InvalidRequest, "no_return_urls", "Checkout needs success and cancel URLs in the config") }
+        // Stripe: expires_at must be 30 minutes to 24 hours after creation
+        if req.expires_in < 1800 || req.expires_in > 86400 { fail refused(.InvalidRequest, "bad_expiry", "Stripe Checkout expiry must be 30 minutes to 24 hours") }
+        let pairs: Vec<(str, str)> = [
+            ("mode", "payment")
+            ("success_url", cfg.success_url.clone())
+            ("cancel_url", cfg.cancel_url.clone())
+            ("client_reference_id", req.reference.clone())
+            ("expires_at", "${now_secs() + req.expires_in}")
+            ("line_items[0][quantity]", "1")
+            ("line_items[0][price_data][currency]", cur)
+            ("line_items[0][price_data][unit_amount]", "${req.amount}")
+            ("line_items[0][price_data][product_data][name]", if req.description.len() > 0 { req.description.clone() } else { "Payment" })
+            // the PaymentIntent the customer's payment creates carries OUR reference, so its events map back to us
+            ("payment_intent_data[metadata][bp_reference]", req.reference.clone())
+            ("metadata[bp_reference]", req.reference.clone())
+        ].to_vec()
+        let resp = call(cfg, "POST", "/v1/checkout/sessions", provider_http.form(pairs), .Some(key.clone()))?
+        checkout_of(ok_object(resp, true)?, cfg, true)?
+    }
+
+    fn parse_webhook(req: providers.WebhookRequest) -> providers.Parsed fails { providers.ProviderError } {
+        parse_stripe_webhook(cfg, req)?
+    }
+}

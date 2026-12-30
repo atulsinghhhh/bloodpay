@@ -35,6 +35,8 @@ pub struct Ledger {
     /// How many records are known saved: `journal` entries before this are saved, the rest pending.
     priv saved: u64
     priv keep_journal: bool
+    /// Test or live. A ledger belongs to exactly one mode (SPEC rule 9).
+    priv mode: mode.Mode
     priv codes: std.SecureMap<str, u64>
     priv keys: std.SecureMap<str, KeyRecord>
     /// Time of the most recent record. Time never goes backwards.
@@ -45,16 +47,29 @@ pub struct Ledger {
 /// (idempotency keys, account codes) so hostile keys cannot force collisions; the server will
 /// pass random bytes. It does not affect any result.
 pub fn Ledger.new(hash_key: [u8; 16]) -> Ledger {
-    Ledger.make(hash_key, true)
+    Ledger.make(hash_key, true, .Test)
 }
+
+/// A ledger for an explicit mode. Fails with LiveLocked for Live (see mode.LIVE_UNLOCKED).
+pub fn Ledger.new_with_mode(hash_key: [u8; 16], m: mode.Mode) -> Ledger fails { mode.ModeError } {
+    mode.Mode.require_unlocked(m)?
+    Ledger.make(hash_key, true, m)
+}
+
+pub fn Ledger.mode(l: Ledger) -> mode.Mode { l.mode }
 
 /// Like `new`, but the in-memory journal holds only records not yet saved (see `mark_saved`).
 /// Used by `ledger_store`, which keeps the full history on disk.
 pub fn Ledger.new_streaming(hash_key: [u8; 16]) -> Ledger {
-    Ledger.make(hash_key, false)
+    Ledger.make(hash_key, false, .Test)
 }
 
-priv fn Ledger.make(hash_key: [u8; 16], keep_journal: bool) -> Ledger {
+pub fn Ledger.new_streaming_with_mode(hash_key: [u8; 16], m: mode.Mode) -> Ledger fails { mode.ModeError } {
+    mode.Mode.require_unlocked(m)?
+    Ledger.make(hash_key, false, m)
+}
+
+priv fn Ledger.make(hash_key: [u8; 16], keep_journal: bool, m: mode.Mode) -> Ledger {
     let k = std.crypto.SipKey.from_bytes(hash_key)
     Ledger {
         accounts: []
@@ -70,6 +85,7 @@ priv fn Ledger.make(hash_key: [u8; 16], keep_journal: bool) -> Ledger {
         dropped: 0
         saved: 0
         keep_journal
+        mode: m
         codes: std.SecureMap.with_key(k)
         keys: std.SecureMap.with_key(k)
         now: 0

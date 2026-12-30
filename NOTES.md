@@ -63,3 +63,29 @@
 - Lint reminders: `.clone()` on string literals and on read-borrowed arguments is flagged; `std.mem.take(mut v)` instead of clone-then-clear.
 - Mistake worth remembering: my first convergence design stored `authorized = captured` when a capture arrived before its authorization, which broke convergence under reordering (the late authorization was dropped as stale). Fix: `authorized` is 0 until reported, and a late authorization is recorded. I caught it while designing the convergence test, before running it; the test then proves the fix.
 - Time: one long session; most went to the interface probe, the shared suite (each case fought `fails` typing) and the exit demo plumbing.
+
+## For Phase 6 (events and outbox), from the user, 2026-12-30
+- Save review notes (late success, conflicts, unrecognized values) and `NeedsEarlier` events DURABLY (they are in memory in `payments.Tracker` now); a restart must not lose a review or a waiting event.
+- Late and out-of-order events must not fail because ledger time cannot go backwards (`TimeWentBackwards`, D13). A posting made for an event that happened earlier than the ledger's last record must use the time it is POSTED (at least `ledger.last_time`), with the event's own `occurred_at` kept in the memo and in the saved event. Add a test: an old event arriving after newer postings must still post.
+## For Phase 21 (disputes), from the user, 2026-12-30
+- A real dispute can arrive AFTER a refund (Stripe's own test docs create one for the unrefunded remainder of a partially refunded payment). Decide how to RECORD it instead of only flagging a conflict: the Phase 4 rule (refunds + lost + open disputes never exceed captured) rejects a dispute that, together with refunds, exceeds the captured amount; a real provider may still send it. Needs a recorded-but-flagged dispute state and an accounting rule for the overlap.
+## From the Phase 5 research (2026-12-30)
+- Stripe search is not available in India and lags up to a minute; Stripe's list API has no metadata filter. Razorpay documents no idempotency header except for refunds (`X-Refund-Idempotency`), no void/cancel, no id lengths, no webhook timestamp. Razorpay payments are created client-side (Checkout); the server can only create orders and fetch/capture/refund payments.
+- Stripe test token `pm_card_chargeDeclined` was not found in the docs; documented are `pm_card_visa_chargeDeclined` and `pm_card_visa_chargeDeclinedInsufficientFunds`. Stripe dispute ids are `du_`, not `dp_`.
+
+## Phase 5 (2026-12-30)
+- TLS gate PASSED (docs/phases/phase-5.md section 0). The deferred Phase 1 item is closed. Blood's `std.sys.TlsRoots` service can be replaced by a layer (a PEM file) so a client trusts exactly what a test wants; `http.ClientFetch(allow_private_ips: true)` is only for the local gate.
+- Blood facts: `trait` methods cannot declare `needs` (traits are pure), so a capability-bearing interface is a `service`; a layer cannot hold a linear `Shared` handle with `defer`, so state is created inside the layer; `Shared<Mutex<T>>` + `with_mutex` is the stateful-layer pattern; `std.json.Cursor` (`opt_str`, `opt_i64`, `opt_field`, `next_elem`, `raw`) reads JSON without a schema but only validates what it touches (truncated JSON fails when a field is read); `r#"..."#` raw strings are handy for fixtures; no `str.slice`, use `s[a..b]`; `std.bytes.of_str` returns `Vec<u8>`; `.lower()`/`.upper()` not `to_lower`; priv methods are file-private; `Clock.Test` starts near zero, advance it for wall time; checked arithmetic traps on hash overflow.
+- Found by testing: long provider ids overflowed the 256-byte ledger memo (D46); `json_object` only checks the first token; my first Razorpay error mapper checked "authorized"+"capture" before "must be equal" and called an amount mismatch a state error (a planted-bug style test caught it).
+- Unverified until a live run (see phase-5.md Deviations 3): Razorpay list parameters and payment-link `reference_id` filter, Stripe's error type for key reuse, `rzp_test_`/`rk_test_` prefixes, endpoint-level idempotency for Stripe.
+- Process: two research agents read the providers' docs (Stripe, Razorpay); their reports are summarised in phase-5.md and the code comments; both said where the docs are silent and I did not fill those gaps by assumption except where listed above.
+- Stripe availability: its search is not available in India (docs); whether Stripe serves your entity for live mode is a live-readiness item.
+- Time: very long session: the TLS gate, interface changes ripple (every Event literal), Stripe and Razorpay clients, fixtures and tests, mutation runs.
+
+## For Phase 6 (from this phase)
+- Durable storage of the `payments.Tracker` (payments, aliases, waiting events) as well as review notes; event-id de-duplication is mandatory for Razorpay (no timestamp in its signature).
+- The webhook HTTP endpoint does not exist yet: `parse_webhook` takes a `WebhookRequest` (raw body, headers, our clock); an endpoint must pass the RAW body, never a re-serialized one, and must answer 2xx for `Ignored` and `Unrecognized` events after storing them.
+- Unrecognized provider values (`Parsed.Unrecognized`) must be stored and surfaced to a human.
+## For Phase 9 / before live
+- First live test-mode run (Razorpay keys when you have them): `blood run livecheck.main -- razorpay`; record real responses as `recorded` fixtures and confirm the items listed under "Unverified".
+- Stripe: server-side confirmation with a test PaymentMethod so the shared suite can run its payment cases.

@@ -1,0 +1,10 @@
+/// Webhook signature verification for Stripe and Razorpay: constant-time, over the RAW body,
+/// timestamp tolerance where the provider sends one. HMAC runs on Blood's crypto layer, which is
+/// `crypto.Unaudited` on macOS (unaudited; see docs/live-readiness.md).
+Package {
+    name: "webhooks"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "crypto", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

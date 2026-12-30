@@ -22,7 +22,9 @@ pub enum Cmd {
     Refund { key: str, id: str, req: providers.RefundRequest }
     Checkout { key: str, req: providers.CheckoutRequest }
     GetRefund { id: str }
-    Parse { body: Vec<u8>, signature: str }
+    Parse { req: providers.WebhookRequest }
+    Cancel { key: str, id: str }
+    Capabilities
     Script { s: Scenario }
     ScriptRefund { s: RefundScenario }
     SetMix { m: Mix }
@@ -41,7 +43,9 @@ pub enum Cmd {
 @derive(Eq, Show)
 pub enum Reply {
     Payment { p: providers.Payment }
-    MaybePayment { p: Option<providers.Payment> }
+    Lookup { l: providers.Lookup }
+    Caps { c: providers.Capabilities }
+    Parsed { x: providers.Parsed }
     Refund { r: providers.Refund }
     Checkout { c: providers.Checkout }
     Event { e: providers.Event }
@@ -65,12 +69,14 @@ priv fn dispatch(mut w: World, cmd: Cmd) -> Reply fails { providers.ProviderErro
     match cmd {
         .Create { key, req } => Reply.Payment { p: World.create_payment(mut w, key, req)? }
         .Get { id } => Reply.Payment { p: World.get_payment(w, id)? }
-        .Find { reference } => Reply.MaybePayment { p: World.find_payment(w, reference) }
+        .Find { reference } => Reply.Lookup { l: World.find_payment(w, reference) }
         .Capture { key, id, amount } => Reply.Payment { p: World.capture(mut w, key, id, amount)? }
         .Refund { key, id, req } => Reply.Refund { r: World.refund(mut w, key, id, req)? }
         .Checkout { key, req } => Reply.Checkout { c: World.create_checkout(mut w, key, req)? }
         .GetRefund { id } => Reply.Refund { r: World.get_refund(w, id)? }
-        .Parse { body, signature } => Reply.Event { e: parse_webhook(body.view_of(), signature)? }
+        .Parse { req } => Reply.Parsed { x: parse_webhook(req)? }
+        .Cancel { key, id } => Reply.Payment { p: World.cancel(mut w, key, id)? }
+        .Capabilities => Reply.Caps { c: capabilities() }
         .Script { s } => { World.script(mut w, s); Reply.Done }
         .ScriptRefund { s } => { World.script_refund(mut w, s); Reply.Done }
         .SetMix { m } => { World.set_mix(mut w, m); Reply.Done }
@@ -141,10 +147,19 @@ pub layer Sim(name: str): providers.Provider needs { Worlds } {
     fn get_payment(payment_id: str) -> providers.Payment fails { providers.ProviderError } {
         as_payment(Worlds.exec(name, Cmd.Get { id: payment_id.clone() })?)?
     }
-    fn find_payment(reference: str) -> Option<providers.Payment> fails { providers.ProviderError } {
+    fn find_payment(reference: str) -> providers.Lookup fails { providers.ProviderError } {
         match Worlds.exec(name, Cmd.Find { reference: reference.clone() })? {
-            .MaybePayment { p } => p.clone()
+            .Lookup { l } => l.clone()
             _ => fail wrong_reply()
+        }
+    }
+    fn cancel(key: str, payment_id: str) -> providers.Payment fails { providers.ProviderError } {
+        as_payment(Worlds.exec(name, Cmd.Cancel { key: key.clone(), id: payment_id.clone() })?)?
+    }
+    fn capabilities() -> providers.Capabilities {
+        match try { Worlds.exec(name, Cmd.Capabilities)? } {
+            .Ok(r) => match r { .Caps { c } => c, _ => capabilities() }
+            .Err(_) => capabilities()
         }
     }
     fn capture(key: str, payment_id: str, amount: i64) -> providers.Payment fails { providers.ProviderError } {
@@ -162,9 +177,9 @@ pub layer Sim(name: str): providers.Provider needs { Worlds } {
             _ => fail wrong_reply()
         }
     }
-    fn parse_webhook(body: [u8], signature: str) -> providers.Event fails { providers.ProviderError } {
-        match Worlds.exec(name, Cmd.Parse { body: body.to_vec(), signature: signature.clone() })? {
-            .Event { e } => e.clone()
+    fn parse_webhook(req: providers.WebhookRequest) -> providers.Parsed fails { providers.ProviderError } {
+        match Worlds.exec(name, Cmd.Parse { req: req.clone() })? {
+            .Parsed { x } => x.clone()
             _ => fail wrong_reply()
         }
     }

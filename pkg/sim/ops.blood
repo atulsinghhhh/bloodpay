@@ -30,6 +30,7 @@ priv fn World.pick_scenario(mut w: World, key: str, amount: i64) -> Scenario {
     }
     if amount == MAGIC_TIMEOUT_PROCESSED { return .TimeoutProcessed }
     if amount == MAGIC_DELAYED { return .DelayedSuccess { after: 5 * SECOND } }
+    if amount == MAGIC_IN_FLIGHT { return .InFlight { after: 5 * SECOND } }
     let m = w.mix
     if m.decline + m.insufficient + m.timeout + m.delayed > 0 {
         let r = World.rand(mut w) % 100
@@ -61,11 +62,29 @@ pub fn World.create_payment(mut w: World, key: str, req: providers.CreateRequest
         let pi = pay_index(w, w.keys[k].id) ?? 0
         return w.payments[pi].clone()
     }
+    // a request with this key that is still RUNNING: wait (the provider says so), never start a second one
+    for r in w.inflight {
+        if r.0 == key {
+            if r.1 != req { fail replay_mismatch(key) }
+            fail err(.InProgress, .Unknown, "request_in_progress", "a request with this key is still running; retry the same key later")
+        }
+    }
     let sc = World.pick_scenario(mut w, key, req.amount)
+    if sc is .InFlight { after } {
+        w.inflight.push((key.clone(), req.clone()))
+        World.schedule(mut w, after, Action.Complete { key: key.clone() })
+        w.log.push("  -> in flight, completes later")
+        fail err(.Timeout, .Unknown, "timeout", "no response")
+    }
     if sc == Scenario.TimeoutNotProcessed {
         w.log.push("  -> timeout, nothing created")
         fail err(.Timeout, .Unknown, "timeout", "no response")
     }
+    World.create_with(mut w, key, req, fp, sc)?
+}
+
+/// Create the payment (the part after the scenario is chosen). Also what an in-flight request does when it finishes.
+priv fn World.create_with(mut w: World, key: str, req: providers.CreateRequest, fp: str, sc: Scenario) -> providers.Payment fails { providers.ProviderError } {
     let pid = World.next_id(mut w, "pay")
     w.payments.push(providers.Payment.new(pid, w.name, req.reference, req.currency, req.amount, req.method, req.auto_capture, w.now))
     World.remember(mut w, key, fp, 1, pid)
@@ -92,6 +111,7 @@ pub fn World.create_payment(mut w: World, key: str, req: providers.CreateRequest
             World.schedule(mut w, success_after, Action.Confirm { pid: pid.clone() })
         }
         .TimeoutNotProcessed => ()
+        .InFlight { .. } => ()
     }
     if declined != 0 {
         let k = key_index(w, key) ?? 0
@@ -119,9 +139,49 @@ pub fn World.get_payment(w: World, payment_id: str) -> providers.Payment fails {
     fail not_found("payment")
 }
 
-pub fn World.find_payment(w: World, reference: str) -> Option<providers.Payment> {
-    for p in w.payments { if p.reference == reference { return .Some(p.clone()) } }
-    .None
+/// The simulator's lookup is exact and immediate, but `NotFound` still only means "not seen yet": a
+/// request may be in flight (see Scenario.InFlight).
+pub fn World.find_payment(w: World, reference: str) -> providers.Lookup {
+    for p in w.payments { if p.reference == reference { return providers.Lookup.Found { p: p.clone() } } }
+    providers.Lookup.NotFound { exactness: .Authoritative }
+}
+
+/// An in-flight create finishes (called by the clock).
+pub fn World.complete_inflight(mut w: World, key: str) {
+    let found: Option<providers.CreateRequest> = .None
+    let rest: Vec<(str, providers.CreateRequest)> = []
+    for r in w.inflight {
+        if r.0 == key { found = .Some(r.1.clone()) } else { rest.push((r.0.clone(), r.1.clone())) }
+    }
+    w.inflight = move rest
+    let .Some(req) = found else { return }
+    let fp = "create:${req.reference}:${req.amount}:${money.Currency.code(req.currency)}:${providers.Method.name(req.method)}:${req.auto_capture}:${req.description}"
+    let r = try { World.create_with(mut w, key, req, fp, Scenario.Success)? }
+    if r is .Err(_) { w.bad += 1 }
+}
+
+/// Cancel (void) an uncaptured payment, idempotent by key.
+pub fn World.cancel(mut w: World, key: str, payment_id: str) -> providers.Payment fails { providers.ProviderError } {
+    w.log.push("cancel ${key} ${payment_id}")
+    if !valid_text(key, 1, 128) { fail err(.InvalidRequest, .NothingCreated, "bad_key", "idempotency key must be 1-128 plain characters") }
+    let i = pay_index(w, payment_id) ?? 999999999
+    if i == 999999999 { fail not_found("payment") }
+    let fp = "cancel:${payment_id}"
+    if key_index(w, key) is .Some(k) {
+        if w.keys[k].fp != fp { fail replay_mismatch(key) }
+        return w.payments[i].clone()
+    }
+    let st = w.payments[i].state
+    if st != .Created && st != .Pending && st != .Authorized {
+        fail err(.InvalidState, .NothingCreated, "not_cancellable", "only an uncaptured payment can be cancelled; refund a captured one")
+    }
+    World.remember(mut w, key, fp, 5, payment_id)
+    World.emit(mut w, payment_id, .PaymentCancelled, 0, "", "", "")
+    w.payments[i].clone()
+}
+
+pub fn capabilities() -> providers.Capabilities {
+    providers.Capabilities { create: .Native, capture: .Native, cancel: .Native, refund: .Native, checkout: .Native, partial_capture: true, server_side_payments: true }
 }
 
 pub fn World.capture(mut w: World, key: str, payment_id: str, amount: i64) -> providers.Payment fails { providers.ProviderError } {

@@ -1,0 +1,147 @@
+namespace provider_razorpay
+
+// Razorpay webhooks: the signature (`X-Razorpay-Signature`, HMAC-SHA256 hex of the RAW body with the
+// webhook secret) is verified BEFORE anything is parsed. Razorpay documents NO timestamp in the
+// signature, so no tolerance can be checked: replay protection is the event id
+// (`X-Razorpay-Event-Id`, unique per event, kept on automatic retries), which becomes `Event.id`, plus
+// idempotent handling (the ledger keys, and durable event-id de-duplication in the events phase).
+// Razorpay's payloads carry no live/test flag: test and live webhooks are told apart by their SECRET
+// (a live webhook does not verify with the test secret), so a test-mode config refuses live ones.
+//
+//   payment.authorized / captured / failed / pending -> payment.authorized / captured / failed / pending
+//        (payment_id = the ORDER id, attempt_id = the pay_ id)
+//   refund.processed -> refund.succeeded     refund.failed -> refund.failed        (payment_id = the pay_ id: resolved to the order via the attempt)
+//   payment.dispute.created -> dispute.opened     .won -> dispute.won     .lost -> dispute.lost
+//   payment_link.paid -> payment.captured carrying OUR reference (so a paid link maps back to our Payment)
+// Known-irrelevant events are Ignored; anything else, and statuses we have no meaning for, are Unrecognized.
+
+priv fn bad_webhook(code: str, msg: str) -> providers.ProviderError {
+    providers.ProviderError.new(.BadWebhook, .NothingCreated, code, msg)
+}
+
+priv fn unrec(what: str, value: str, object_id: str) -> providers.Parsed {
+    providers.Parsed.Unrecognized { u: providers.Unrecognized { provider: "razorpay", what: what.clone(), value: value.clone(), object_id: object_id.clone() } }
+}
+
+priv fn header_of(req: providers.WebhookRequest, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    let n: u64 = 0
+    for h in req.headers {
+        if h.name.lower() == name {
+            n += 1
+            found = .Some(h.value.clone())
+        }
+    }
+    if n > 1 { return .None }
+    found
+}
+
+priv fn ignored_event(t: str) -> bool {
+    let exact = ["order.paid", "refund.created", "refund.speed_changed", "payment.dispute.under_review", "payment.dispute.action_required", "payment_link.cancelled", "payment_link.expired"]
+    for e in exact { if t == e { return true } }
+    let prefixes = ["payment.downtime.", "invoice.", "subscription.", "settlement.", "payout.", "transfer.", "virtual_account.", "qr_code.", "fund_account.", "payment.transfer.", "token.", "product.", "account."]
+    for p in prefixes { if t.starts_with(p) { return true } }
+    false
+}
+
+priv fn sc(c: std.json.Cursor, key: str) -> str fails { providers.ProviderError } {
+    provider_http.jstr(c, key, false)? ?? ""
+}
+
+/// payload.<kind>.entity
+priv fn entity(payload: std.json.Cursor, kind: str) -> Option<std.json.Cursor> fails { providers.ProviderError } {
+    let k = provider_http.jobj(payload, kind, false)?
+    let .Some(w) = k else { return .None }
+    provider_http.jobj(w, "entity", false)?
+}
+
+pub fn parse_razorpay_webhook(cfg: Config, req: providers.WebhookRequest) -> providers.Parsed needs { crypto.Crypto } fails { providers.ProviderError } {
+    // 1. verify over the raw body, before any parsing
+    let .Some(secret) = cfg.webhook_secret else { fail bad_webhook("no_webhook_secret", "no webhook secret is configured: every webhook is refused") }
+    let sig = header_of(req, "x-razorpay-signature")
+    let .Some(s) = sig else { fail bad_webhook("no_signature", "missing or duplicate X-Razorpay-Signature header") }
+    try { webhooks.razorpay_verify(secret, s, req.body.view_of())? } catch { _ => fail bad_webhook("bad_signature", "the webhook signature is not valid") }
+    let eid = header_of(req, "x-razorpay-event-id")
+    let .Some(event_id) = eid else { fail bad_webhook("no_event_id", "missing or duplicate X-Razorpay-Event-Id header") }
+    if event_id.len() == 0 || event_id.len() > 128 { fail bad_webhook("no_event_id", "the event id is empty or too long") }
+    for i in 0..event_id.len() { if event_id.byte(i) <= 32 || event_id.byte(i) == 127 { fail bad_webhook("no_event_id", "the event id is not plain text") } }
+    // 2. read it
+    let root = try { provider_http.json_object(req.body.view_of(), false)? } catch { _ => fail bad_webhook("bad_body", "the webhook body is not a JSON object") }
+    if sc(root, "entity")? != "event" { fail bad_webhook("bad_event", "not a Razorpay event") }
+    let typ = sc(root, "event")?
+    if typ.len() == 0 { fail bad_webhook("bad_event", "the event has no type") }
+    let created = (provider_http.ji64(root, "created_at", false)? ?? 0).to_u64() * NS
+    let po = provider_http.jobj(root, "payload", false)?
+    let .Some(payload) = po else { fail bad_webhook("bad_event", "the event has no payload") }
+    if ignored_event(typ) { return providers.Parsed.Ignored { what: typ.clone() } }
+    let ev = providers.Event {
+        id: event_id.clone(), provider: "razorpay", kind: .PaymentPending, payment_id: "", refund_id: "", dispute_id: ""
+        amount: 0, currency: money.Currency.INR, occurred_at: created, code: "", attempt_id: "", reference: "", mode: cfg.mode
+    }
+    if typ == "payment.authorized" || typ == "payment.captured" || typ == "payment.failed" || typ == "payment.pending" {
+        let eo = entity(payload, "payment")?
+        let .Some(pay) = eo else { fail bad_webhook("bad_event", "the event has no payment") }
+        let pid = sc(pay, "id")?
+        let order = sc(pay, "order_id")?
+        ev.payment_id = if order.len() > 0 { order } else { pid.clone() }
+        ev.attempt_id = pid.clone()
+        ev.amount = provider_http.ji64(pay, "amount", false)? ?? 0
+        ev.currency = currency_of(sc(pay, "currency")?, false)?
+        let notes = provider_http.jobj(pay, "notes", false)?
+        if notes is .Some(n) { ev.reference = sc(n, "bp_reference")? }
+        if typ == "payment.authorized" { ev.kind = .PaymentAuthorized }
+        if typ == "payment.captured" { ev.kind = .PaymentCaptured }
+        if typ == "payment.pending" { ev.kind = .PaymentPending }
+        if typ == "payment.failed" {
+            ev.kind = .PaymentFailed
+            ev.code = sc(pay, "error_code")?
+        }
+        // a status we do not know contradicting the event name is reported, not trusted
+        let st = sc(pay, "status")?
+        if st.len() > 0 && (try { pay_rank(st, false)? }) is .Err(_) { return unrec("payment status", st, pid) }
+        return providers.Parsed.Event { e: ev }
+    }
+    if typ == "refund.processed" || typ == "refund.failed" {
+        let eo = entity(payload, "refund")?
+        let .Some(rf) = eo else { fail bad_webhook("bad_event", "the event has no refund") }
+        ev.refund_id = sc(rf, "id")?
+        ev.payment_id = sc(rf, "payment_id")?
+        ev.attempt_id = ev.payment_id.clone()
+        ev.amount = provider_http.ji64(rf, "amount", false)? ?? 0
+        ev.currency = currency_of(sc(rf, "currency")?, false)?
+        let st = sc(rf, "status")?
+        if st.len() > 0 && (try { refund_state(st, false)? }) is .Err(_) { return unrec("refund status", st, ev.refund_id) }
+        ev.kind = if typ == "refund.processed" { providers.EventKind.RefundSucceeded } else { providers.EventKind.RefundFailed }
+        return providers.Parsed.Event { e: ev }
+    }
+    if typ == "payment.dispute.created" || typ == "payment.dispute.won" || typ == "payment.dispute.lost" || typ == "payment.dispute.closed" {
+        if typ == "payment.dispute.closed" { return unrec("dispute event", typ, "") }
+        let eo = entity(payload, "dispute")?
+        let .Some(d) = eo else { fail bad_webhook("bad_event", "the event has no dispute") }
+        ev.dispute_id = sc(d, "id")?
+        ev.payment_id = sc(d, "payment_id")?
+        ev.attempt_id = ev.payment_id.clone()
+        ev.amount = provider_http.ji64(d, "amount", false)? ?? 0
+        ev.currency = currency_of(sc(d, "currency")?, false)?
+        ev.kind = if typ == "payment.dispute.created" { providers.EventKind.DisputeOpened } else if typ == "payment.dispute.won" { providers.EventKind.DisputeWon } else { providers.EventKind.DisputeLost }
+        return providers.Parsed.Event { e: ev }
+    }
+    if typ == "payment_link.paid" {
+        let lo = entity(payload, "payment_link")?
+        let .Some(link) = lo else { fail bad_webhook("bad_event", "the event has no payment link") }
+        let po2 = entity(payload, "payment")?
+        let .Some(pay) = po2 else { fail bad_webhook("bad_event", "a paid payment link event without the payment") }
+        ev.kind = .PaymentCaptured
+        let order = sc(link, "order_id")?
+        let pid = sc(pay, "id")?
+        ev.payment_id = if order.len() > 0 { order } else { sc(pay, "order_id")? }
+        ev.attempt_id = pid
+        ev.reference = sc(link, "reference_id")?
+        ev.amount = provider_http.ji64(pay, "amount", false)? ?? 0
+        ev.currency = currency_of(sc(pay, "currency")?, false)?
+        if ev.payment_id.len() == 0 { return unrec("payment link paid without an order id", sc(link, "id")?, sc(link, "id")?) }
+        return providers.Parsed.Event { e: ev }
+    }
+    if typ == "payment_link.partially_paid" { return unrec("payment link partial payment", typ, "") }
+    unrec("event type", typ, "")
+}

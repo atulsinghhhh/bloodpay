@@ -100,6 +100,8 @@ Blood with a pinned compiler version. Official packages where they exist: http, 
 6. A crash at any point leaves the ledger consistent.
 7. Secrets are never logged or committed.
 8. Unit tests use no network and no real clock.
+9. Test and live never mix: every key, config, payment, event and ledger carries a mode; data and webhooks of one mode are refused by the other; a ledger file belongs to exactly one mode.
+10. Live mode stays locked: nothing accepts a live key or opens a live ledger until `docs/live-readiness.md` is complete and the owner turns it on in a later phase.
 
 ## 8. Testing
 - Unit tests for every module.
@@ -155,17 +157,26 @@ Goal: handle many sellers, providers and payment problems.
 21. **Disputes.** Track chargebacks from opened to won or lost, hold and release funds in the ledger.
 22. **Risk rules.** Velocity and amount limits, block and allow lists, allow/review/block with reasons, a review queue in the dashboard.
 23. **More providers.** Add Cashfree and PayPal in test mode, with one shared test suite every provider must pass.
-24. **Routing and failover.** Rules by currency, amount, method and success rate. Fail over only when the first attempt certainly created nothing.
+24. **Routing and failover.** Rules by currency, amount, method and success rate. Fail over only when the first provider itself REFUSED the request (an answer that says nothing was created). Never after a timeout or a lookup that found nothing: then retry the same key on the same provider.
 25. **Teams and audit log.** Roles (owner, developer, viewer) and a record of who changed what.
 26. **Third release.** Load test the full system, update docs and publish results.
 
 Done when: a simulated marketplace with several sellers, two providers, refunds, a dispute and a payout reconciles to zero differences.
 
+### Stage 5: Live mode (LOCKED)
+Goal: real money, only after everything in `docs/live-readiness.md` is done and signed off. Until then live mode cannot be turned on: the code refuses live keys and a `Mode::Live` ledger, events or config.
+
+27. **Readiness gate.** Every item in `docs/live-readiness.md` is closed with evidence (audited cryptography and TLS, an outside security review, secret storage and key rotation, backups and restore drills, monitoring and alerting, Linux production build, and the legal and provider requirements for India). The owner signs the checklist.
+28. **Live mode switch.** Add the one code path that accepts `Mode::Live`, behind the gate, with separate keys, separate ledger files, separate webhook secrets and a different database path from test mode. Test and live data never mix (rule 9).
+29. **Pilot.** One real merchant account, tiny amounts, reconciled daily by hand, kill switch ready. Then widen.
+
+Done when: a real, small payment and refund go through live mode and reconcile exactly with the provider's settlement report, with the checklist still green.
+
 ### Later ideas (not planned yet)
 SDKs for other languages, a hosted checkout page, multi-currency conversion, accounting exports, and a security review once Blood 1.0 and audited cryptography exist.
 
 ## 10. Out of scope
-Real money, holding customer funds, KYC, card storage, currency exchange with live rates, mobile SDKs.
+Real money until Stage 5 (locked, see section 9 and `docs/live-readiness.md`), holding customer funds, KYC, card storage, currency exchange with live rates, mobile SDKs.
 
 ## 11. Every release needs
 - All tests passing, including the rules in section 7.

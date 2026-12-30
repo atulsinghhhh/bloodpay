@@ -496,3 +496,40 @@ test "3a: balances at any past time, paging, old reversals and audit match a pla
         assert r is .Ok(_)
     }
 }
+
+// ── modes: test and live never mix, live is locked ───────────────────────────
+
+priv fn t_live_locked(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    // Live is refused before the file is even created
+    let r = try { Store.open_mode(path, hk(), .Live)? }
+    match r {
+        .Ok(s) => {
+            Store.close(move s)
+            assert false
+        }
+        .Err(e) => assert e == StoreError.LiveLocked
+    }
+    assert !(std.sys.Fs.exists(path) ?? true)
+    // a normal test-mode file also refuses Live
+    make_file(path)?
+    let r2 = try { Store.open_mode(path, hk(), .Live)? }
+    match r2 {
+        .Ok(s) => {
+            Store.close(move s)
+            assert false
+        }
+        .Err(e) => assert e == StoreError.LiveLocked
+    }
+    // and the file records its mode: a file that says "live" is refused by a test-mode open
+    raw_exec(path, "UPDATE meta SET v = 'live' WHERE k = 'mode'")?
+    expect_open_error(path, StoreError.WrongMode)
+}
+
+test "modes: Live is locked, a file belongs to one mode, a live-marked file is refused by test mode" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_live_locked("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

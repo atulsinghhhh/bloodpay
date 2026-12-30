@@ -1,0 +1,80 @@
+namespace provider_stripe
+
+// Configuration. TEST MODE ONLY: a live key, or any key that is not positively a Stripe test key,
+// is refused when the config is built, and live mode is locked (mode.LIVE_UNLOCKED).
+
+/// The Stripe API version this client was written against. Every request sends it in the
+/// `Stripe-Version` header, so Stripe's monthly releases cannot change responses under us. It is the
+/// version the Stripe docs showed as current on 2026-12-30. Changing it is a deliberate, tested step.
+pub const API_VERSION: str = "2026-12-16.endive"
+
+pub const HOST: str = "api.stripe.com"
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    LiveLocked
+    LiveKey
+    NotATestKey
+    Malformed
+    BadWebhookSecret
+    BadUrl
+}
+
+pub struct Config {
+    mode: mode.Mode
+    /// The secret key. Printing it shows nothing.
+    priv key: std.Redacted<str>
+    /// For webhooks; None until set (then every webhook is refused).
+    priv webhook_secret: Option<webhooks.Secret>
+    /// Required for Checkout Sessions.
+    success_url: str
+    cancel_url: str
+    /// How far back `find_payment` scans PaymentIntents (seconds). Default 2 days.
+    lookback_secs: u64
+}
+
+priv fn map_key(e: provider_http.KeyError) -> ConfigError {
+    match e {
+        .LiveKey => ConfigError.LiveKey
+        .LiveLocked => ConfigError.LiveLocked
+        .NotATestKey => ConfigError.NotATestKey
+        .Malformed => ConfigError.Malformed
+    }
+}
+
+/// A Stripe config in Test mode from a secret key (`sk_test_...` or `rk_test_...`).
+pub fn Config.test(secret_key: str) -> Config fails { ConfigError } {
+    try { provider_http.check_test_key(secret_key, ["sk_test_", "rk_test_"])? } catch { e => fail map_key(e) }
+    Config { mode: .Test, key: std.Redacted.new(secret_key.clone()), webhook_secret: .None, success_url: "", cancel_url: "", lookback_secs: 172800 }
+}
+
+/// Same, for an explicit mode. Live fails with LiveLocked before the key is even looked at.
+pub fn Config.for_mode(secret_key: str, m: mode.Mode) -> Config fails { ConfigError } {
+    try { mode.Mode.require_unlocked(m)? } catch { mode.ModeError.LiveLocked => fail .LiveLocked }
+    Config.test(secret_key)?
+}
+
+pub fn Config.with_webhook_secret(c: Config, secret: str) -> Config fails { ConfigError } {
+    let s = try { webhooks.Secret.stripe(secret)? } catch { _ => fail .BadWebhookSecret }
+    Config { mode: c.mode, key: std.Redacted.new(std.Redacted.expose(c.key).to_owned()), webhook_secret: .Some(s), success_url: c.success_url.clone(), cancel_url: c.cancel_url.clone(), lookback_secs: c.lookback_secs }
+}
+
+pub fn Config.with_urls(c: Config, success_url: str, cancel_url: str) -> Config fails { ConfigError } {
+    // the return URLs are ours, not Stripe's: only require https and no whitespace
+    for u in [success_url.clone(), cancel_url.clone()] {
+        if !u.starts_with("https://") || u.len() > 2048 { fail .BadUrl }
+        for i in 0..u.len() { if u.byte(i) <= 32 || u.byte(i) == 127 { fail .BadUrl } }
+    }
+    Config { mode: c.mode, key: std.Redacted.new(std.Redacted.expose(c.key).to_owned()), webhook_secret: c.webhook_secret.clone(), success_url: success_url.clone(), cancel_url: cancel_url.clone(), lookback_secs: c.lookback_secs }
+}
+
+/// Read `STRIPE_TEST_SECRET_KEY` (and `STRIPE_TEST_WEBHOOK_SECRET` if set) from the environment.
+/// None if the key variable is not set (live tests then skip). A set but unacceptable key is an
+/// error (never silently ignored), and the error never contains the key.
+pub fn Config.from_env() -> Option<Config> needs { std.sys.Env } fails { ConfigError } {
+    let k = std.sys.Env.var("STRIPE_TEST_SECRET_KEY")
+    let .Some(key) = k else { return .None }
+    let c = Config.test(key)?
+    if std.sys.Env.var("STRIPE_TEST_WEBHOOK_SECRET") is .Some(w) { return .Some(Config.with_webhook_secret(c, w)?) }
+    .Some(c)
+}

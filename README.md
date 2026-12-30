@@ -37,7 +37,7 @@ Design choices and their reasons are in [docs/decisions.md](docs/decisions.md). 
 
 ## Requirements
 
-- Blood **0.0.27** (pinned in `workspace.blood`). If `blood` is not found:
+- Blood **0.0.27** (pinned in `workspace.blood`), installed at `~/.blood/bin`. The installer does not always put it on your `PATH`. If you see `command not found: blood`, run this once per terminal (or add it to `~/.zshrc`):
 
   ```sh
   export PATH="$HOME/.blood/bin:$PATH"

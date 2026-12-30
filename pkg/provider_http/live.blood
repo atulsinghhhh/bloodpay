@@ -1,0 +1,89 @@
+namespace provider_http
+
+// The real HTTPS transport. It does not follow redirects, only talks to allow-listed hosts, bounds
+// the response size and time, and attaches the credential at the last moment.
+
+priv fn bytes_to_str(v: [u8]) -> str {
+    std.bytes.Bytes.from_vec(v.to_vec()).to_str() ?? ""
+}
+
+priv fn to_headers(h: http.ClientHeaders) -> Vec<providers.Header> {
+    let out: Vec<providers.Header> = []
+    for e in http.ClientHeaders.entries(h) { out.push(providers.Header { name: e.name.clone(), value: bytes_to_str(e.value.view_of()) }) }
+    out
+}
+
+priv fn method_of(m: str) -> Option<http.Method> {
+    if m == "GET" { return .Some(http.Method.Get) }
+    if m == "POST" { return .Some(http.Method.Post) }
+    if m == "DELETE" { return .Some(http.Method.Delete) }
+    .None
+}
+
+/// Largest response body we read (2 MB): provider JSON is small; anything bigger is refused.
+pub const MAX_RESPONSE: u64 = 2097152
+
+/// Where a transport error stands for money: NotSent (never left) vs Unknown (it may have arrived).
+priv fn classify_error(e: http.ClientError) -> TransportError {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Tls { kind: k, detail } => TransportError.NotSent { why: "TLS: ${k}" }
+            .Insecure => TransportError.NotSent { why: "insecure URL refused" }
+            .InvalidUrl { .. } => TransportError.NotSent { why: "invalid URL" }
+            .InvalidHeader { .. } => TransportError.NotSent { why: "invalid header" }
+            .PrivateAddress { .. } => TransportError.NotSent { why: "private address refused" }
+            .Downgrade { .. } => TransportError.NotSent { why: "https downgrade refused" }
+            .BadRedirect { .. } => TransportError.Redirect { to: "" }
+            .TooManyRedirects { .. } => TransportError.Redirect { to: "" }
+            .Dns { .. } => TransportError.NotSent { why: "DNS" }
+            .Connect { .. } => TransportError.NotSent { why: "connect" }
+            .Timeout { phase } => if phase == http.TimeoutPhase.Connect { TransportError.NotSent { why: "connect timeout" } } else { TransportError.Unknown { why: "timeout after the request was sent" } }
+            .Cancelled => TransportError.Unknown { why: "cancelled" }
+            .Transport { .. } => TransportError.Unknown { why: "connection error after sending" }
+            .BodyRead { .. } => TransportError.Unknown { why: "the response could not be read" }
+        }
+        .Response { status, .. } => TransportError.Unknown { why: "response status ${status}" }
+    }
+}
+
+/// HTTPS to the provider. `hosts` is the allow-list (for example `["api.stripe.com"]`).
+pub layer Live(hosts: Vec<str>): Http needs { http.Client } {
+    fn send(req: HttpRequest) -> HttpResponse fails { TransportError } {
+        if url_problem(req.url, hosts.view_of()) is .Some(why) { fail TransportError.NotSent { why } }
+        let m = method_of(req.method) ?? http.Method.Get
+        if method_of(req.method) is .None { fail TransportError.NotSent { why: "unsupported method" } }
+        let hs = http.ClientHeaders.new()
+        for h in req.headers {
+            try { http.ClientHeaders.append(mut hs, h.name, h.value)? } catch { _ => fail TransportError.NotSent { why: "invalid header" } }
+        }
+        if req.auth is .Some(a) {
+            try { http.ClientHeaders.set(mut hs, "authorization", std.Redacted.expose(a))? } catch { _ => fail TransportError.NotSent { why: "invalid credential" } }
+        }
+        let body = if req.body.len() == 0 { http.ClientBody.Empty } else { http.ClientBody.Bytes { data: req.body.clone() } }
+        let cr = http.ClientRequest {
+            method: m, url: req.url.clone(), headers: hs, body
+            timeout: http.ClientTimeout.default(), max_response_bytes: MAX_RESPONSE
+        }
+        let r = try { http.Client.execute(cr)? }
+        match r {
+            .Ok(resp) => finish(resp.status, to_headers(resp.headers), resp.body.clone())?
+            .Err(e) => match e {
+                .Response { status, headers, body, kind, .. } => {
+                    if kind is .BodyTooLarge { .. } { fail TransportError.TooLarge }
+                    finish(status, to_headers(headers), body.clone())?
+                }
+                _ => fail classify_error(e)
+            }
+        }
+    }
+}
+
+/// Shared by the live and replay transports: a 3xx is a refused redirect, never followed.
+pub fn finish(status: u16, headers: Vec<providers.Header>, body: Vec<u8>) -> HttpResponse fails { TransportError } {
+    if status >= 300 && status < 400 {
+        let to = ""
+        for h in headers { if h.name.lower() == "location" { to = h.value.clone() } }
+        fail TransportError.Redirect { to }
+    }
+    HttpResponse { status, headers: headers.clone(), body: body.clone() }
+}

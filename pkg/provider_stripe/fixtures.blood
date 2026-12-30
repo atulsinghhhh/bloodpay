@@ -1,0 +1,92 @@
+namespace provider_stripe
+
+// FIXTURES. Provenance: DOCUMENTED-SHAPE. Every body below was written by hand from the field lists
+// and examples in Stripe's API reference (docs.stripe.com/api), read on 2026-12-30. NONE was captured
+// from a live account (no Stripe key has been used), so they prove that this client reads the
+// documented shapes correctly, NOT that Stripe's real responses match them byte for byte. When live
+// test-mode recordings exist they replace these and are labelled `recorded`.
+
+pub fn pi_created() -> str {
+    r#"{"id":"pi_3Documented1","object":"payment_intent","amount":1000,"amount_capturable":0,"amount_received":0,"capture_method":"automatic","currency":"inr","status":"requires_payment_method","metadata":{"bp_reference":"ORD-1"},"created":1700000000,"latest_charge":null,"last_payment_error":null,"livemode":false}"#
+}
+
+pub fn pi_manual_created() -> str {
+    r#"{"id":"pi_3Documented2","object":"payment_intent","amount":1000,"amount_capturable":0,"amount_received":0,"capture_method":"manual","currency":"inr","status":"requires_payment_method","metadata":{"bp_reference":"ORD-2"},"created":1700000100,"latest_charge":null,"last_payment_error":null,"livemode":false}"#
+}
+
+pub fn pi_authorized() -> str {
+    r#"{"id":"pi_3Documented2","object":"payment_intent","amount":1000,"amount_capturable":1000,"amount_received":0,"capture_method":"manual","currency":"inr","status":"requires_capture","metadata":{"bp_reference":"ORD-2"},"created":1700000100,"latest_charge":"ch_3Documented2","last_payment_error":null,"livemode":false}"#
+}
+
+pub fn pi_captured_partial() -> str {
+    r#"{"id":"pi_3Documented2","object":"payment_intent","amount":1000,"amount_capturable":0,"amount_received":700,"capture_method":"manual","currency":"inr","status":"succeeded","metadata":{"bp_reference":"ORD-2"},"created":1700000100,"latest_charge":"ch_3Documented2","last_payment_error":null,"livemode":false}"#
+}
+
+pub fn pi_succeeded() -> str {
+    r#"{"id":"pi_3Documented1","object":"payment_intent","amount":1000,"amount_capturable":0,"amount_received":1000,"capture_method":"automatic","currency":"inr","status":"succeeded","metadata":{"bp_reference":"ORD-1"},"created":1700000000,"latest_charge":"ch_3Documented1","last_payment_error":null,"livemode":false}"#
+}
+
+pub fn pi_failed_attempt() -> str {
+    r#"{"id":"pi_3Documented3","object":"payment_intent","amount":1000,"amount_capturable":0,"amount_received":0,"capture_method":"automatic","currency":"inr","status":"requires_payment_method","metadata":{"bp_reference":"ORD-3"},"created":1700000200,"latest_charge":"ch_3Failed3","last_payment_error":{"code":"card_declined","decline_code":"generic_decline","type":"card_error"},"livemode":false}"#
+}
+
+pub fn pi_canceled() -> str {
+    r#"{"id":"pi_3Documented2","object":"payment_intent","amount":1000,"amount_capturable":0,"amount_received":0,"capture_method":"manual","currency":"inr","status":"canceled","metadata":{"bp_reference":"ORD-2"},"created":1700000100,"latest_charge":null,"last_payment_error":null,"livemode":false}"#
+}
+
+pub fn refund_succeeded() -> str {
+    r#"{"id":"re_3Documented1","object":"refund","amount":300,"currency":"inr","payment_intent":"pi_3Documented1","status":"succeeded","metadata":{"bp_reference":"RF-1"},"created":1700000300,"livemode":false}"#
+}
+
+pub fn refund_pending() -> str {
+    r#"{"id":"re_3Documented2","object":"refund","amount":200,"currency":"inr","payment_intent":"pi_3Documented1","status":"pending","metadata":{"bp_reference":"RF-2"},"created":1700000310,"livemode":false}"#
+}
+
+pub fn refund_list() -> str {
+    r#"{"object":"list","url":"/v1/refunds","has_more":false,"data":[{"id":"re_3Documented1","object":"refund","amount":300,"currency":"inr","payment_intent":"pi_3Documented1","status":"succeeded","metadata":{"bp_reference":"RF-1"},"created":1700000300,"livemode":false},{"id":"re_3Documented2","object":"refund","amount":200,"currency":"inr","payment_intent":"pi_3Documented1","status":"failed","metadata":{},"created":1700000310,"livemode":false}]}"#
+}
+
+pub fn checkout_session() -> str {
+    r#"{"id":"cs_test_Documented1","object":"checkout.session","url":"https://checkout.stripe.com/c/pay/cs_test_Documented1","client_reference_id":"ORD-9","amount_total":2500,"currency":"inr","expires_at":1700003600,"payment_intent":null,"livemode":false}"#
+}
+
+pub fn error_card_declined() -> str {
+    r#"{"error":{"type":"card_error","code":"card_declined","decline_code":"generic_decline","message":"Your card was declined.","payment_intent":{"id":"pi_3Documented3","object":"payment_intent","status":"requires_payment_method"}}}"#
+}
+
+pub fn error_insufficient_funds() -> str {
+    r#"{"error":{"type":"card_error","code":"card_declined","decline_code":"insufficient_funds","message":"Your card has insufficient funds.","payment_intent":{"id":"pi_3Documented3"}}}"#
+}
+
+pub fn error_unexpected_state() -> str {
+    r#"{"error":{"type":"invalid_request_error","code":"payment_intent_unexpected_state","message":"This PaymentIntent could not be captured because it has a status of succeeded."}}"#
+}
+
+pub fn error_amount_too_large() -> str {
+    r#"{"error":{"type":"invalid_request_error","code":"amount_too_large","message":"Refund amount is greater than unrefunded amount on charge."}}"#
+}
+
+pub fn error_idempotency() -> str {
+    r#"{"error":{"type":"idempotency_error","message":"Keys for idempotent requests can only be used with the same parameters they were first used with."}}"#
+}
+
+pub fn error_missing() -> str {
+    r#"{"error":{"type":"invalid_request_error","code":"resource_missing","message":"No such payment_intent: 'pi_nope'"}}"#
+}
+
+pub fn error_unauthorized() -> str {
+    r#"{"error":{"type":"invalid_request_error","message":"Invalid API Key provided: sk_test_****"}}"#
+}
+
+pub fn list_page(rows: str, has_more: bool) -> str {
+    "{\"object\":\"list\",\"url\":\"/v1/payment_intents\",\"has_more\":${has_more},\"data\":[${rows}]}"
+}
+
+/// A webhook event envelope around an object.
+pub fn event(id: str, typ: str, live: bool, obj: str) -> str {
+    "{\"id\":\"${id}\",\"object\":\"event\",\"api_version\":\"2026-12-16.endive\",\"created\":1700000500,\"livemode\":${live},\"type\":\"${typ}\",\"data\":{\"object\":${obj}}}"
+}
+
+pub fn dispute_object(status: str) -> str {
+    "{\"id\":\"du_3Documented1\",\"object\":\"dispute\",\"amount\":400,\"currency\":\"inr\",\"payment_intent\":\"pi_3Documented1\",\"status\":\"${status}\",\"livemode\":false}"
+}

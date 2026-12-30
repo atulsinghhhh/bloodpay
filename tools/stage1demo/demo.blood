@@ -41,7 +41,7 @@ priv fn drive(world: str, seed: u64, n: u64) -> Vec<providers.Payment> needs { s
     for i in 0..n {
         provide { sim.Sim(world) } {
             let _r = try { providers.Provider.create_payment("k${i}", creq("o${i}", 1000 + (i % 4).to_i64() * 250))? }
-            if providers.Provider.find_payment("o${i}")? is .Some(q) {
+            if providers.Lookup.payment(providers.Provider.find_payment("o${i}")?) is .Some(q) {
                 if q.state == .Captured && std.rand.splitmix_word(seed, i) % 2 == 0 {
                     let _a = try { providers.Provider.refund("r${i}a", q.id, providers.RefundRequest { reference: "ra${i}", amount: 100 })? }
                     let _b = try { providers.Provider.refund("r${i}b", q.id, providers.RefundRequest { reference: "rb${i}", amount: 150 })? }
@@ -58,7 +58,7 @@ priv fn drive(world: str, seed: u64, n: u64) -> Vec<providers.Payment> needs { s
     let truth: Vec<providers.Payment> = []
     for i in 0..n {
         provide { sim.Sim(world) } {
-            if providers.Provider.find_payment("o${i}")? is .Some(q) { truth.push(q.clone()) }
+            if providers.Lookup.payment(providers.Provider.find_payment("o${i}")?) is .Some(q) { truth.push(q.clone()) }
         }
     }
     truth
@@ -78,9 +78,13 @@ priv fn feed(mut s: ledger_store.Store, mut t: payments.Tracker, hooks: Vec<sim.
     let replayed: u64 = 0
     let reviews: u64 = 0
     for h in hooks {
-        let e = try {
-            provide { sim.Sim("rz") } { providers.Provider.parse_webhook(std.bytes.of_str(h.body), h.signature)? }
+        let parsed = try {
+            provide { sim.Sim("rz") } { providers.Provider.parse_webhook(sim.request(h, 0))? }
         } catch { p => fail DemoError.Provider { e: p } }
+        let e = match parsed {
+            .Event { e } => e.clone()
+            _ => fail DemoError.Provider { e: providers.ProviderError.new(.Unparseable, .NothingCreated, "unexpected", "not an event") }
+        }
         for x in payments.Tracker.receive(mut t, e) {
             if x.review is .Some(_) { reviews += 1 }
             if x.posting is .Some(ps) {

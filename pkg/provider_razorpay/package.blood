@@ -1,0 +1,16 @@
+/// The Razorpay client (TEST MODE ONLY): the `providers.Provider` layer for Razorpay Orders,
+/// payments (capture, refund) and Payment Links, plus webhook verification and parsing.
+Package {
+    name: "provider_razorpay"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "providers", source: .Path { path: "../providers" }, caps: [] }
+        Dep { name: "provider_http", source: .Path { path: "../provider_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "webhooks", source: .Path { path: "../webhooks" }, caps: [] }
+        Dep { name: "money", source: .Path { path: "../money" }, caps: [] }
+        Dep { name: "mode", source: .Path { path: "../mode" }, caps: [] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

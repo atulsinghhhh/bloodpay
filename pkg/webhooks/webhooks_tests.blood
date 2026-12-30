@@ -1,0 +1,158 @@
+namespace webhooks
+
+// Vectors: RFC 4231 for HMAC-SHA256, and signatures computed INDEPENDENTLY with
+// `openssl dgst -sha256 -hmac` (not by this code) for the two provider formats.
+
+priv fn body1() -> Vec<u8> { std.bytes.of_str("{\"id\":\"evt_1\",\"object\":\"event\",\"livemode\":false}") }
+
+// openssl: printf '%s' "1700000000.<body>" | openssl dgst -sha256 -hmac whsec_testsecret0123456789
+priv const STRIPE_SIG: str = "52a336fb5976b753db9d8bc0c94ada96ea94f5094aa553bcf398a58de6353b73"
+priv const STRIPE_SECRET: str = "whsec_testsecret0123456789"
+// openssl: printf '%s' '<body2>' | openssl dgst -sha256 -hmac rzp_whsec_test_secret
+priv const RZP_SIG: str = "863bd2f97c04cbdc396d566f6a3d1f0d685e34cca87903311f9beb6989a9fb54"
+priv const RZP_SECRET: str = "rzp_whsec_test_secret"
+priv fn body2() -> Vec<u8> { std.bytes.of_str("{\"entity\":\"event\",\"event\":\"payment.captured\"}") }
+
+priv fn hex(b: [u8; 32]) -> str { std.enc.hex_32(b) }
+
+test "hmac: RFC 4231 test cases 1 and 2" {
+    provide { crypto.Unaudited } {
+        let k1: Vec<u8> = Vec.filled(20, 11u8)
+        assert hex(hmac_sha256(k1.view_of(), std.bytes.of_str("Hi There").view_of())?) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        assert hex(hmac_sha256(std.bytes.of_str("Jefe").view_of(), std.bytes.of_str("what do ya want for nothing?").view_of())?) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    }
+}
+
+test "stripe: an independently computed signature verifies; the same code computes it" {
+    provide { crypto.Unaudited } {
+        let s = Secret.stripe(STRIPE_SECRET)?
+        stripe_verify(s, "t=1700000000,v1=${STRIPE_SIG}", body1().view_of(), 1700000010, 300)?
+        // and our own HMAC agrees with openssl's number
+        let signed = std.bytes.of_str("1700000000.{\"id\":\"evt_1\",\"object\":\"event\",\"livemode\":false}")
+        assert hex(hmac_sha256(std.bytes.of_str(STRIPE_SECRET).view_of(), signed.view_of())?) == STRIPE_SIG
+    }
+}
+
+priv fn stripe_err(header: str, body: Vec<u8>, now: u64, secret: str) -> Option<WebhookError> needs { crypto.Crypto } {
+    let s = try { Secret.stripe(secret)? }
+    match s {
+        .Err(e) => .Some(e)
+        .Ok(sec) => match try { stripe_verify(sec, header, body.view_of(), now, 300)? } {
+            .Ok(_) => .None
+            .Err(e) => .Some(e)
+        }
+    }
+}
+
+test "stripe: tampering, bad headers, stale timestamps and wrong secrets are all refused with the right reason" {
+    provide { crypto.Unaudited } {
+        let good = "t=1700000000,v1=${STRIPE_SIG}"
+        assert stripe_err(good, body1(), 1700000000, STRIPE_SECRET) is .None
+        // one changed byte in the body
+        let tampered = std.bytes.of_str("{\"id\":\"evt_1\",\"object\":\"event\",\"livemode\":true}")
+        assert stripe_err(good, tampered, 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadSignature)
+        // body with one extra byte, and the body with a trailing newline
+        let extra = std.bytes.of_str("{\"id\":\"evt_1\",\"object\":\"event\",\"livemode\":false}\n")
+        assert stripe_err(good, extra, 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadSignature)
+        // timestamp changed (the signature covers it)
+        assert stripe_err("t=1700000001,v1=${STRIPE_SIG}", body1(), 1700000001, STRIPE_SECRET) == .Some(WebhookError.BadSignature)
+        // wrong secret
+        assert stripe_err(good, body1(), 1700000000, "whsec_anotherSecret12345") == .Some(WebhookError.BadSignature)
+        // secrets that are not secrets
+        assert stripe_err(good, body1(), 1700000000, "") == .Some(WebhookError.BadSecret)
+        assert stripe_err(good, body1(), 1700000000, "sk_test_notawebhooksecret") == .Some(WebhookError.BadSecret)
+        assert stripe_err(good, body1(), 1700000000, "whsec_") == .Some(WebhookError.BadSecret)
+        // headers
+        assert stripe_err("", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadHeader)
+        assert stripe_err("v1=${STRIPE_SIG}", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadHeader)
+        assert stripe_err("t=1700000000", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadHeader)
+        assert stripe_err("t=1700000000,t=1700000000,v1=${STRIPE_SIG}", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadHeader)
+        assert stripe_err("t=abc,v1=${STRIPE_SIG}", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadHeader)
+        assert stripe_err("t=-5,v1=${STRIPE_SIG}", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadHeader)
+        assert stripe_err("t=17000000000000,v1=${STRIPE_SIG}", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadHeader)
+        // a v1 that is not 64 hex digits can never match
+        assert stripe_err("t=1700000000,v1=${STRIPE_SIG[0..62]}", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadSignature)
+        assert stripe_err("t=1700000000,v1=sim-v1", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadSignature)
+        assert stripe_err("t=1700000000,v1=${STRIPE_SIG}zz", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadSignature)
+    }
+}
+
+test "stripe: tolerance is five minutes in BOTH directions, and zero is refused" {
+    provide { crypto.Unaudited } {
+        let good = "t=1700000000,v1=${STRIPE_SIG}"
+        assert stripe_err(good, body1(), 1700000300, STRIPE_SECRET) is .None
+        assert stripe_err(good, body1(), 1700000301, STRIPE_SECRET) == .Some(WebhookError.OutsideTolerance)
+        assert stripe_err(good, body1(), 1699999700, STRIPE_SECRET) is .None
+        assert stripe_err(good, body1(), 1699999699, STRIPE_SECRET) == .Some(WebhookError.OutsideTolerance)
+        let s = Secret.stripe(STRIPE_SECRET)?
+        assert (try { stripe_verify(s, good, body1().view_of(), 1700000000, 0)? }) is .Err(WebhookError.BadSecret)
+    }
+}
+
+test "stripe: several v1 entries (a secret being rolled): any valid one wins, unknown entries are ignored, case does not matter" {
+    provide { crypto.Unaudited } {
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000"
+        assert stripe_err("t=1700000000,v1=${wrong},v1=${STRIPE_SIG}", body1(), 1700000000, STRIPE_SECRET) is .None
+        assert stripe_err("t=1700000000,v1=${STRIPE_SIG},v1=${wrong}", body1(), 1700000000, STRIPE_SECRET) is .None
+        assert stripe_err("v0=abc,t=1700000000,foo=bar,v1=${STRIPE_SIG},v2=zzz", body1(), 1700000000, STRIPE_SECRET) is .None
+        assert stripe_err("t=1700000000,v1=${wrong},v1=${wrong}", body1(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.BadSignature)
+        let upper = "52A336FB5976B753DB9D8BC0C94ADA96EA94F5094AA553BCF398A58DE6353B73"
+        assert stripe_err("t=1700000000,v1=${upper}", body1(), 1700000000, STRIPE_SECRET) is .None
+    }
+}
+
+priv fn rzp_err(header: str, body: Vec<u8>, secret: str) -> Option<WebhookError> needs { crypto.Crypto } {
+    let s = try { Secret.razorpay(secret)? }
+    match s {
+        .Err(e) => .Some(e)
+        .Ok(sec) => match try { razorpay_verify(sec, header, body.view_of())? } {
+            .Ok(_) => .None
+            .Err(e) => .Some(e)
+        }
+    }
+}
+
+test "razorpay: an independently computed signature verifies; tampering, wrong secret and bad headers are refused" {
+    provide { crypto.Unaudited } {
+        assert rzp_err(RZP_SIG, body2(), RZP_SECRET) is .None
+        let upper = "863BD2F97C04CBDC396D566F6A3D1F0D685E34CCA87903311F9BEB6989A9FB54"
+        assert rzp_err(upper, body2(), RZP_SECRET) is .None
+        let t = std.bytes.of_str("{\"entity\":\"event\",\"event\":\"payment.failed\"}")
+        assert rzp_err(RZP_SIG, t, RZP_SECRET) == .Some(WebhookError.BadSignature)
+        let extra = std.bytes.of_str("{\"entity\":\"event\",\"event\":\"payment.captured\"} ")
+        assert rzp_err(RZP_SIG, extra, RZP_SECRET) == .Some(WebhookError.BadSignature)
+        assert rzp_err(RZP_SIG, body2(), "a-different-secret") == .Some(WebhookError.BadSignature)
+        assert rzp_err(RZP_SIG, body2(), "") == .Some(WebhookError.BadSecret)
+        assert rzp_err(RZP_SIG, body2(), "short") == .Some(WebhookError.BadSecret)
+        assert rzp_err("", body2(), RZP_SECRET) == .Some(WebhookError.BadHeader)
+        assert rzp_err("sim-v1", body2(), RZP_SECRET) == .Some(WebhookError.BadHeader)
+        assert rzp_err(RZP_SIG[0..63], body2(), RZP_SECRET) == .Some(WebhookError.BadHeader)
+        assert rzp_err("${RZP_SIG}00", body2(), RZP_SECRET) == .Some(WebhookError.BadHeader)
+        assert rzp_err("0000000000000000000000000000000000000000000000000000000000000000", body2(), RZP_SECRET) == .Some(WebhookError.BadSignature)
+    }
+}
+
+test "the simulator's placeholder signature is never accepted by a real verifier" {
+    provide { crypto.Unaudited } {
+        let sim = "sim-v1"
+        assert rzp_err(sim, body2(), RZP_SECRET) is .Some(_)
+        assert stripe_err("t=1700000000,v1=${sim}", body1(), 1700000000, STRIPE_SECRET) is .Some(_)
+        assert stripe_err(sim, body1(), 1700000000, STRIPE_SECRET) is .Some(_)
+        // even a secret that happens to be the placeholder text is not a Stripe secret
+        assert stripe_err("t=1700000000,v1=${sim}", body1(), 1700000000, sim) == .Some(WebhookError.BadSecret)
+    }
+}
+
+test "oversized bodies are refused before hashing" {
+    provide { crypto.Unaudited } {
+        let big = std.bytes.Bytes.with_capacity(MAX_BODY + 1)
+        for _i in 0..(MAX_BODY + 1) { big.push_byte(97) }
+        assert rzp_err(RZP_SIG, big.view_of().to_vec(), RZP_SECRET) == .Some(WebhookError.TooLarge)
+        assert stripe_err("t=1700000000,v1=${STRIPE_SIG}", big.view_of().to_vec(), 1700000000, STRIPE_SECRET) == .Some(WebhookError.TooLarge)
+    }
+}
+
+test "secrets never print" {
+    let r = std.Redacted.new("whsec_supersecretvalue123")
+    assert !"${r}".contains("supersecret")
+}

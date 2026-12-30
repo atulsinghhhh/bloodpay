@@ -1,0 +1,21 @@
+/// Runs the shared provider suite against a REAL provider in TEST MODE, only when the test keys are
+/// set in the environment; otherwise it says it skipped and exits 0. Never uses a live key (the
+/// configs refuse them). Usage: blood run livecheck.main -- stripe | razorpay
+Package {
+    name: "livecheck"
+    version: "0.1.0"
+    entry: "livecheck.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "providers", source: .Path { path: "../../pkg/providers" }, caps: [] }
+        Dep { name: "provider_http", source: .Path { path: "../../pkg/provider_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "provider_stripe", source: .Path { path: "../../pkg/provider_stripe" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "provider_razorpay", source: .Path { path: "../../pkg/provider_razorpay" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "money", source: .Path { path: "../../pkg/money" }, caps: [] }
+        Dep { name: "mode", source: .Path { path: "../../pkg/mode" }, caps: [] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

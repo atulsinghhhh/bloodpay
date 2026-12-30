@@ -8,7 +8,9 @@ namespace providers
 // Every write takes an idempotency KEY: the same key with the same input returns the original
 // result and does nothing more; the same key with different input is
 // `DuplicateKeyDifferentInput`. `find_payment` looks a payment up by OUR reference, which is how
-// you find out what happened after a call whose outcome is unknown (a `Timeout`).
+// you find out what happened after a call whose outcome is unknown (a `Timeout`): `Found` is
+// evidence; `NotFound` only means "not seen yet" (D36). After an unknown outcome the ONLY safe step is to retry the same call with
+// the SAME key on the SAME provider.
 
 pub service Provider {
     /// Short stable name ("sim", "razorpay", "stripe"); also `Payment.provider`.
@@ -17,11 +19,18 @@ pub service Provider {
     fn get_payment(payment_id: str) -> Payment fails { ProviderError }
     /// The payment created with this reference, or None if there is none. After a Timeout, None
     /// means the create never happened.
-    fn find_payment(reference: str) -> Option<Payment> fails { ProviderError }
+    fn find_payment(reference: str) -> Lookup fails { ProviderError }
     /// Capture `amount` of an authorized payment (at most the authorized amount; the rest is released).
     fn capture(key: str, payment_id: str, amount: i64) -> Payment fails { ProviderError }
+    /// Cancel (void) an uncaptured payment; the remaining authorization is released. After capture it
+    /// is InvalidState (refund instead). Providers that cannot do it answer `Unsupported`.
+    fn cancel(key: str, payment_id: str) -> Payment fails { ProviderError }
     fn refund(key: str, payment_id: str, req: RefundRequest) -> Refund fails { ProviderError }
     fn create_checkout(key: str, req: CheckoutRequest) -> Checkout fails { ProviderError }
-    /// Turn a webhook body into an event. Fails with `BadWebhook` if the body or signature cannot be trusted.
-    fn parse_webhook(body: [u8], signature: str) -> Event fails { ProviderError }
+    /// What this provider can and cannot do, and how a retry of each operation is protected.
+    fn capabilities() -> Capabilities
+    /// Verify (signature, timestamp where the provider sends one, mode) and parse a webhook. Fails
+    /// with `BadWebhook` if it cannot be trusted. A signed event we do not understand comes back as
+    /// `Unrecognized`, never as a guess and never as a crash.
+    fn parse_webhook(req: WebhookRequest) -> Parsed fails { ProviderError }
 }

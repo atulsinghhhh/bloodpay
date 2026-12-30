@@ -1,0 +1,7 @@
+/// Test or live. The ONE place that says live mode is locked (SPEC rules 9 and 10).
+Package {
+    name: "mode"
+    version: "0.1.0"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

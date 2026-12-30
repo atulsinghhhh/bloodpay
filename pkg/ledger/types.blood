@@ -42,6 +42,8 @@ pub enum Error {
     CorruptRecord
     /// A saved record was written by a format version this code does not know.
     UnsupportedVersion
+    /// A posting or record of one mode was given to a ledger of the other (SPEC rule 9).
+    WrongMode
 }
 
 /// Most entries one transaction may have.

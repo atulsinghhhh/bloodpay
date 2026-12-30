@@ -1,0 +1,70 @@
+namespace provider_razorpay
+
+// FIXTURES. Provenance: DOCUMENTED-SHAPE. Written by hand from the field lists and examples in
+// Razorpay's API reference and webhook docs (razorpay.com/docs), read on 2026-12-30. NONE was captured
+// from a live account (no Razorpay key has been used): they prove this client reads the documented
+// shapes, NOT that Razorpay's real responses match byte for byte. Id examples (order_..., pay_...,
+// rfnd_...) use the real prefixes with obviously fake tails.
+
+pub fn order(status: str) -> str {
+    "{\"id\":\"order_Documented1\",\"entity\":\"order\",\"amount\":1000,\"amount_paid\":0,\"amount_due\":1000,\"currency\":\"INR\",\"receipt\":\"ORD-1\",\"status\":\"${status}\",\"attempts\":0,\"notes\":{\"bp_reference\":\"ORD-1\"},\"created_at\":1700000000}"
+}
+
+pub fn pay(id: str, status: str, amount: i64, error_code: str) -> str {
+    "{\"id\":\"${id}\",\"entity\":\"payment\",\"amount\":${amount},\"currency\":\"INR\",\"status\":\"${status}\",\"order_id\":\"order_Documented1\",\"method\":\"upi\",\"amount_refunded\":0,\"captured\":${status == "captured"},\"error_code\":${if error_code.len() > 0 { "\"${error_code}\"" } else { "null" }},\"created_at\":1700000050}"
+}
+
+pub fn collection(items: str) -> str {
+    "{\"entity\":\"collection\",\"count\":1,\"items\":[${items}]}"
+}
+
+pub fn refund_processed() -> str {
+    "{\"id\":\"rfnd_Documented1\",\"entity\":\"refund\",\"amount\":300,\"currency\":\"INR\",\"payment_id\":\"pay_Documented1\",\"receipt\":\"RF-1\",\"status\":\"processed\",\"created_at\":1700000300}"
+}
+
+pub fn refund_pending() -> str {
+    "{\"id\":\"rfnd_Documented2\",\"entity\":\"refund\",\"amount\":200,\"currency\":\"INR\",\"payment_id\":\"pay_Documented1\",\"receipt\":\"RF-2\",\"status\":\"pending\",\"created_at\":1700000310}"
+}
+
+pub fn link(status: str) -> str {
+    "{\"id\":\"plink_Documented1\",\"reference_id\":\"ORD-9\",\"short_url\":\"https://rzp.io/i/documented\",\"amount\":2500,\"currency\":\"INR\",\"status\":\"${status}\",\"expire_by\":1700003600,\"notes\":{\"bp_reference\":\"ORD-9\"}}"
+}
+
+pub fn error_duplicate() -> str {
+    "{\"error\":{\"code\":\"BAD_REQUEST_ERROR\",\"description\":\"Duplicate request. This request has already been processed.\",\"source\":\"business\",\"step\":\"payment_initiation\",\"reason\":\"input_validation_failed\",\"metadata\":{}}}"
+}
+
+pub fn error_link_duplicate() -> str {
+    "{\"error\":{\"code\":\"BAD_REQUEST_ERROR\",\"description\":\"Payment link creation with reference ID already attempted\",\"source\":\"business\",\"step\":\"payment_initiation\",\"reason\":\"input_validation_failed\",\"metadata\":{}}}"
+}
+
+pub fn error_capture_mismatch() -> str {
+    "{\"error\":{\"code\":\"BAD_REQUEST_ERROR\",\"description\":\"Capture amount must be equal to the amount authorized\",\"source\":\"business\",\"step\":\"payment_capture\",\"reason\":\"input_validation_failed\",\"metadata\":{}}}"
+}
+
+pub fn error_refund_too_large() -> str {
+    "{\"error\":{\"code\":\"BAD_REQUEST_ERROR\",\"description\":\"The refund amount provided is greater than amount captured\",\"source\":\"business\",\"step\":\"refund_initiation\",\"reason\":\"input_validation_failed\",\"metadata\":{}}}"
+}
+
+pub fn error_auth() -> str {
+    "{\"error\":{\"code\":\"BAD_REQUEST_ERROR\",\"description\":\"Authentication failed\",\"source\":\"NA\",\"step\":\"NA\",\"reason\":\"NA\",\"metadata\":{}}}"
+}
+
+/// A webhook envelope.
+pub fn event(typ: str, payload: str) -> str {
+    "{\"entity\":\"event\",\"account_id\":\"acc_Documented\",\"event\":\"${typ}\",\"contains\":[\"payment\"],\"payload\":${payload},\"created_at\":1700000500}"
+}
+
+pub fn payload_payment(p: str) -> str { "{\"payment\":{\"entity\":${p}}}" }
+
+pub fn payload_refund(r: str) -> str { "{\"refund\":{\"entity\":${r}},\"payment\":{\"entity\":${pay("pay_Documented1", "captured", 1000, "")}}}" }
+
+pub fn dispute(status: str) -> str {
+    "{\"id\":\"disp_Documented1\",\"entity\":\"dispute\",\"payment_id\":\"pay_Documented1\",\"amount\":400,\"currency\":\"INR\",\"status\":\"${status}\"}"
+}
+
+pub fn payload_dispute(d: str) -> str { "{\"dispute\":{\"entity\":${d}},\"payment\":{\"entity\":${pay("pay_Documented1", "captured", 1000, "")}}}" }
+
+pub fn payload_link_paid() -> str {
+    "{\"payment_link\":{\"entity\":{\"id\":\"plink_Documented1\",\"reference_id\":\"ORD-9\",\"order_id\":\"order_FromLink9\",\"status\":\"paid\",\"amount_paid\":2500}},\"payment\":{\"entity\":{\"id\":\"pay_FromLink9\",\"amount\":2500,\"currency\":\"INR\",\"status\":\"captured\",\"order_id\":\"order_FromLink9\"}}}"
+}

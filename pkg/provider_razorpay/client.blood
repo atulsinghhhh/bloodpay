@@ -1,0 +1,308 @@
+namespace provider_razorpay
+
+// The Razorpay `Provider` layer. Test mode only.
+//
+// What Razorpay does and does not give us (from its docs, 2026-12-30):
+//   create order      NO idempotency header; `receipt` must be unique (a duplicate is a 400). So a retry is
+//                     safe: a duplicate is turned into "fetch the existing order, compare, return it".
+//   capture           NO idempotency. After an unknown outcome this client LOOKS at the payment's status
+//                     before doing anything else: captured -> done; still authorized -> capture again; else Unknown.
+//   refund            `X-Refund-Idempotency` header (at least 10 characters of letters, digits, '-' and '_').
+//   payment link      NO idempotency header; `reference_id` must be unique.
+//   cancel            no cancel for orders or payments (an authorized payment is auto-refunded after the
+//                     capture window); a PAYMENT LINK can be cancelled.
+// A 5xx or a lost answer on a write is UNKNOWN; a 429 is a refusal and is retried; a redirect is never followed.
+
+priv fn safe_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 255 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn refused(kind: providers.ErrorKind, code: str, msg: str) -> providers.ProviderError {
+    providers.ProviderError.new(kind, .NothingCreated, code, msg)
+}
+
+priv fn now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { return 0 }
+    ns.to_u64() / NS
+}
+
+/// Razorpay's refund idempotency key: at least 10 characters of letters, digits, '-' and '_'. Our keys
+/// (`bp1.<seconds>.<nonce>`) contain dots, which become '-'.
+pub fn refund_idem_key(key: str) -> str fails { providers.ProviderError } {
+    let o = std.bytes.Bytes.with_capacity(key.len())
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+        if ok { o.push_byte(b) } else if b == 46 { o.push_byte(45) } else { fail refused(.InvalidRequest, "bad_key", "idempotency key has characters Razorpay does not accept") }
+    }
+    if key.len() < 10 || key.len() > 128 { fail refused(.InvalidRequest, "bad_key", "idempotency key must be 10-128 characters") }
+    o.to_str() ?? ""
+}
+
+priv fn call(cfg: Config, method: str, path: str, body: str, idem: Option<str>, retry_unknown: bool) -> provider_http.HttpResponse needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let write = method != "GET"
+    let headers: Vec<providers.Header> = []
+    headers.push(providers.Header { name: "accept", value: "application/json" })
+    if write { headers.push(providers.Header { name: "content-type", value: "application/json" }) }
+    if idem is .Some(k) { headers.push(providers.Header { name: "x-refund-idempotency", value: k.clone() }) }
+    let req = provider_http.HttpRequest {
+        method: method.clone(), url: "https://${HOST}${path}", headers, body: std.bytes.of_str(body)
+        auth: .Some(Config.basic_auth(cfg))
+    }
+    let r = try { provider_http.send_retrying(req, provider_http.Retry.standard(), retry_unknown || !write)? }
+    match r {
+        .Ok(resp) => resp
+        .Err(e) => fail provider_http.transport_error(e, write)
+    }
+}
+
+priv fn ok_object(resp: provider_http.HttpResponse, write: bool) -> std.json.Cursor fails { providers.ProviderError } {
+    if provider_http.classify_status(resp.status, write) is .Some(e) {
+        if resp.status == 401 || resp.status == 403 || resp.status >= 500 || resp.status == 429 || resp.status == 409 { fail e }
+    }
+    if resp.status < 200 || resp.status >= 300 { fail error_of(resp.status, resp.body.view_of(), write) }
+    provider_http.json_object(resp.body.view_of(), write)?
+}
+
+/// The payment entities under an order, each as raw JSON.
+priv fn order_payments(cfg: Config, order_id: str) -> Vec<Vec<u8>> needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let resp = call(cfg, "GET", "/v1/orders/${order_id}/payments", "", .None, true)?
+    provider_http.jarr(ok_object(resp, false)?, "items", false)?
+}
+
+priv fn fetch_payment(cfg: Config, order_id: str) -> providers.Payment needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let o = call(cfg, "GET", "/v1/orders/${order_id}", "", .None, true)?
+    let order = ok_object(o, false)?
+    let pays = order_payments(cfg, order_id)?
+    let p = payment_of(order, pays, cfg, false)?
+    if p.state == .Captured && p.attempt_id.len() > 0 { add_refunds(cfg, mut p)? }
+    p
+}
+
+priv fn add_refunds(cfg: Config, mut p: providers.Payment) -> () needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let resp = call(cfg, "GET", "/v1/payments/${p.attempt_id}/refunds", "", .None, true)?
+    for raw in provider_http.jarr(ok_object(resp, false)?, "items", false)? {
+        let r = refund_of(provider_http.json_object(raw.view_of(), false)?, false)?
+        if r.state == .Succeeded { p.refunds.push(providers.RefundRec { id: r.id.clone(), reference: r.reference.clone(), amount: r.amount, at: r.created_at, attempt_id: "" }) }
+    }
+    let total = providers.Payment.refunded(p)
+    if total > 0 && p.state == .Captured { p.state = if total == p.captured { providers.PaymentState.Refunded } else { providers.PaymentState.PartiallyRefunded } }
+}
+
+/// Scan recent orders for OUR reference (the `receipt`). The list parameters (count, skip, from, to)
+/// follow Razorpay's list APIs; they must be confirmed against a live test account before this is
+/// relied on (see docs/phases/phase-5.md). `NotFound` is "not seen yet" and `Authoritative` only when
+/// the whole window was read.
+priv fn scan_orders(cfg: Config, reference: str) -> providers.Lookup needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let now = now_secs()
+    let back = if now > cfg.lookback_secs { now - cfg.lookback_secs } else { 0 }
+    let skip: u64 = 0
+    let pages: u64 = 0
+    while pages < 5 {
+        let resp = call(cfg, "GET", "/v1/orders?count=100&skip=${skip}&from=${back}&to=${now}", "", .None, true)?
+        let rows = provider_http.jarr(ok_object(resp, false)?, "items", false)?
+        for raw in rows {
+            let oc = provider_http.json_object(raw.view_of(), false)?
+            if (provider_http.jstr(oc, "receipt", false)? ?? "") == reference {
+                let id = provider_http.jstr(oc, "id", false)? ?? ""
+                return providers.Lookup.Found { p: fetch_payment(cfg, id)? }
+            }
+        }
+        if rows.len() < 100 { return providers.Lookup.NotFound { exactness: .Authoritative } }
+        skip += 100
+        pages += 1
+    }
+    providers.Lookup.NotFound { exactness: .Eventual }
+}
+
+priv fn validate_reference(r: str) -> () fails { providers.ProviderError } {
+    // Razorpay: receipt and reference_id are at most 40 characters
+    if r.len() == 0 || r.len() > 40 { fail refused(.InvalidRequest, "bad_reference", "reference must be 1-40 characters for Razorpay (receipt / reference_id)") }
+    for i in 0..r.len() { if r.byte(i) < 32 || r.byte(i) == 127 { fail refused(.InvalidRequest, "bad_reference", "reference must be plain text") } }
+}
+
+priv fn validate_amount(amount: i64, cur: money.Currency) -> () fails { providers.ProviderError } {
+    if amount <= 0 || amount > 99999999 { fail refused(.InvalidRequest, "bad_amount", "amount must be between 1 and 99999999 minor units") }
+    // INR: at least INR 1.00 (100 paise), as Razorpay documents
+    if cur == money.Currency.INR && amount < 100 { fail refused(.InvalidRequest, "bad_amount", "Razorpay's minimum is INR 1.00 (100 paise)") }
+}
+
+/// The captured pay_ id of an order (needed to refund), or the authorized one (to capture).
+priv fn find_attempt(cfg: Config, order_id: str, want_rank: u64) -> (str, i64) needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    for raw in order_payments(cfg, order_id)? {
+        let pc = provider_http.json_object(raw.view_of(), false)?
+        let rank = pay_rank(provider_http.jstr(pc, "status", false)? ?? "", false)?
+        if rank == want_rank || (want_rank == 4 && rank == 5) { return (provider_http.jstr(pc, "id", false)? ?? "", provider_http.ji64(pc, "amount", false)? ?? 0) }
+    }
+    ("", 0)
+}
+
+/// Capture one authorized payment, handling an unknown outcome by LOOKING at its status first.
+priv fn capture_payment(cfg: Config, order_id: str, pay_id: str, amount: i64, cur: str) -> () needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let body = "{\"amount\":${amount},\"currency\":${provider_http.jq(cur)}}"
+    let tries: u64 = 0
+    while tries < 2 {
+        let r = try { call(cfg, "POST", "/v1/payments/${pay_id}/capture", body, .None, false)? }
+        match r {
+            .Ok(resp) => {
+                if resp.status >= 200 && resp.status < 300 { return }
+                if resp.status < 500 && resp.status != 429 { fail error_of(resp.status, resp.body.view_of(), true) }
+            }
+            .Err(e) => {
+                // a refusal (nothing happened) is final; an UNKNOWN outcome falls through to the status check
+                if e.certainty != .Unknown { fail e }
+            }
+        }
+        // unknown outcome: what does the payment look like now?
+        let st = call(cfg, "GET", "/v1/payments/${pay_id}", "", .None, true)?
+        let pc = ok_object(st, false)?
+        let status = provider_http.jstr(pc, "status", false)? ?? ""
+        if status == "captured" || status == "refunded" { return }
+        if status != "authorized" {
+            fail providers.ProviderError.new(.Timeout, .Unknown, "capture_outcome_unknown", "the capture's outcome is unknown and the payment is now '${status}'")
+        }
+        tries += 1
+    }
+    fail providers.ProviderError.new(.Timeout, .Unknown, "capture_outcome_unknown", "the capture was retried and its outcome is still unknown")
+}
+
+/// Cancel a payment link. Cancelling twice: the link may already be cancelled, so on an error the link is
+/// READ and only a `cancelled` link counts as success.
+priv fn cancel_link(cfg: Config, id: str) -> providers.Checkout needs { provider_http.Http, std.sys.Clock } fails { providers.ProviderError } {
+    let r = call(cfg, "POST", "/v1/payment_links/${id}/cancel", "{}", .None, false)?
+    match try { ok_object(r, true)? } {
+        .Ok(c) => {
+            if (provider_http.jstr(c, "status", true)? ?? "") != "cancelled" { fail providers.ProviderError.new(.Unparseable, .Unknown, "unrecognized_status", "the link is not cancelled after a cancel call") }
+            link_of(c, true)?
+        }
+        .Err(e) => {
+            let g = call(cfg, "GET", "/v1/payment_links/${id}", "", .None, true)?
+            let gc = ok_object(g, false)?
+            if (provider_http.jstr(gc, "status", false)? ?? "") != "cancelled" { fail e }
+            link_of(gc, false)?
+        }
+    }
+}
+
+pub layer Razorpay(cfg: Config): providers.Provider needs { provider_http.Http, std.sys.Clock, crypto.Crypto } {
+    fn name() -> str { "razorpay" }
+
+    fn capabilities() -> providers.Capabilities {
+        // server_side_payments is false: the customer pays in Checkout. cancel is Unsupported for orders and
+        // payments (a payment LINK can be cancelled through `cancel` with its plink_ id). partial capture is not
+        // supported: Razorpay's capture amount must equal the authorized amount.
+        providers.Capabilities { create: .NaturalKey, capture: .NoProtection, cancel: .Unsupported, refund: .Native, checkout: .NaturalKey, partial_capture: false, server_side_payments: false }
+    }
+
+    /// Creates the ORDER (Razorpay payments are made by the customer). `key` is not sent (Razorpay has no
+    /// header for it): the `receipt` (our reference, at most 40 characters) is what makes a retry safe.
+    fn create_payment(key: str, req: providers.CreateRequest) -> providers.Payment fails { providers.ProviderError } {
+        validate_reference(req.reference)?
+        validate_amount(req.amount, req.currency)?
+        let cur = currency_param(req.currency)?
+        let body = "{\"amount\":${req.amount},\"currency\":${provider_http.jq(cur)},\"receipt\":${provider_http.jq(req.reference)},\"notes\":{\"bp_reference\":${provider_http.jq(req.reference)}}}"
+        // a retry is safe because a duplicate receipt is refused
+        let r = call(cfg, "POST", "/v1/orders", body, .None, true)?
+        if r.status >= 200 && r.status < 300 { return payment_of(ok_object(r, true)?, [], cfg, true)? }
+        let e = error_of(r.status, r.body.view_of(), true)
+        if r.status == 400 && e.code == "duplicate_request" {
+            // already created (an earlier attempt got through): fetch it and compare
+            if scan_orders(cfg, req.reference)? is .Found { p } {
+                if p.amount == req.amount && p.currency == req.currency { return p }
+                fail providers.ProviderError.new(.DuplicateKeyDifferentInput, .NothingCreated, "duplicate_receipt", "this reference was used with different input")
+            }
+            fail providers.ProviderError.new(.InProgress, .Unknown, "duplicate_not_found_yet", "Razorpay says this receipt exists but it is not visible yet; retry later")
+        }
+        if provider_http.classify_status(r.status, true) is .Some(x) { fail x }
+        fail e
+    }
+
+    fn get_payment(payment_id: str) -> providers.Payment fails { providers.ProviderError } {
+        if !safe_id(payment_id) { fail refused(.InvalidRequest, "bad_id", "not a valid order id") }
+        fetch_payment(cfg, payment_id)?
+    }
+
+    fn find_payment(reference: str) -> providers.Lookup fails { providers.ProviderError } {
+        validate_reference(reference)?
+        scan_orders(cfg, reference)?
+    }
+
+    fn capture(key: str, payment_id: str, amount: i64) -> providers.Payment fails { providers.ProviderError } {
+        if !safe_id(payment_id) { fail refused(.InvalidRequest, "bad_id", "not a valid order id") }
+        let p = fetch_payment(cfg, payment_id)?
+        if p.state == .Captured || p.state == .PartiallyRefunded || p.state == .Refunded {
+            // already captured: report the state we found (Razorpay offers no key to replay)
+            if amount == p.captured { return p }
+            fail refused(.InvalidState, "already_captured", "the payment is already captured")
+        }
+        if p.state != .Authorized { fail refused(.InvalidState, "not_authorized", "only an authorized payment can be captured") }
+        if amount != p.authorized { fail refused(.Unsupported, "partial_capture", "Razorpay captures exactly the authorized amount; partial capture is not supported") }
+        capture_payment(cfg, payment_id, p.attempt_id, amount, currency_param(p.currency)?)?
+        fetch_payment(cfg, payment_id)?
+    }
+
+    /// Razorpay has no cancel for orders or payments. A payment LINK (`plink_...`) can be cancelled.
+    fn cancel(key: str, payment_id: str) -> providers.Payment fails { providers.ProviderError } {
+        if !payment_id.starts_with("plink_") || !safe_id(payment_id) {
+            fail refused(.Unsupported, "cancel_unsupported", "Razorpay cannot cancel an order or a payment (an uncaptured authorization is refunded automatically after the capture window)")
+        }
+        let co = cancel_link(cfg, payment_id)?
+        let p = providers.Payment.new(co.id, "razorpay", co.reference, co.currency, co.amount, .Other, true, 0)
+        p.mode = cfg.mode
+        p.state = .Cancelled
+        p
+    }
+
+    fn refund(key: str, payment_id: str, req: providers.RefundRequest) -> providers.Refund fails { providers.ProviderError } {
+        if !safe_id(payment_id) { fail refused(.InvalidRequest, "bad_id", "not a valid order id") }
+        let idem = refund_idem_key(key)?
+        validate_reference(req.reference)?
+        if req.amount <= 0 { fail refused(.InvalidRequest, "bad_amount", "refund must be positive") }
+        let attempt = find_attempt(cfg, payment_id, 4)?
+        if attempt.0.len() == 0 { fail refused(.InvalidState, "not_captured", "only a captured payment can be refunded") }
+        let body = "{\"amount\":${req.amount},\"receipt\":${provider_http.jq(req.reference)},\"notes\":{\"bp_reference\":${provider_http.jq(req.reference)}}}"
+        let r = call(cfg, "POST", "/v1/payments/${attempt.0}/refund", body, .Some(idem), true)?
+        let rf = refund_of(ok_object(r, true)?, true)?
+        providers.Refund { id: rf.id.clone(), payment_id: payment_id.clone(), reference: rf.reference.clone(), amount: rf.amount, state: rf.state, created_at: rf.created_at }
+    }
+
+    /// A Razorpay PAYMENT LINK. `reference_id` (our reference, at most 40 characters) must be unique; a
+    /// duplicate is turned into "fetch the existing link, compare, return it".
+    fn create_checkout(key: str, req: providers.CheckoutRequest) -> providers.Checkout fails { providers.ProviderError } {
+        validate_reference(req.reference)?
+        validate_amount(req.amount, req.currency)?
+        let cur = currency_param(req.currency)?
+        // Razorpay: expire_by at least 15 minutes ahead and at most six months
+        if req.expires_in < 900 || req.expires_in > 15552000 { fail refused(.InvalidRequest, "bad_expiry", "payment link expiry must be 15 minutes to 6 months") }
+        let body = "{\"amount\":${req.amount},\"currency\":${provider_http.jq(cur)},\"reference_id\":${provider_http.jq(req.reference)},\"description\":${provider_http.jq(if req.description.len() > 0 { req.description.clone() } else { "Payment" })},\"expire_by\":${now_secs() + req.expires_in},\"notes\":{\"bp_reference\":${provider_http.jq(req.reference)}}}"
+        let r = call(cfg, "POST", "/v1/payment_links", body, .None, true)?
+        if r.status >= 200 && r.status < 300 { return link_of(ok_object(r, true)?, true)? }
+        let e = error_of(r.status, r.body.view_of(), true)
+        let txt = std.bytes.Bytes.from_vec(r.body.clone()).to_str() ?? ""
+        if r.status == 400 && txt.lower().contains("reference id already") {
+            let g = call(cfg, "GET", "/v1/payment_links?reference_id=${provider_http.pct(req.reference)}", "", .None, true)?
+            let rows = provider_http.jarr(ok_object(g, false)?, "payment_links", false)?
+            for raw in rows {
+                let c = link_of(provider_http.json_object(raw.view_of(), false)?, false)?
+                if c.reference == req.reference {
+                    if c.amount == req.amount && c.currency == req.currency { return c }
+                    fail providers.ProviderError.new(.DuplicateKeyDifferentInput, .NothingCreated, "duplicate_reference", "this reference was used with different input")
+                }
+            }
+            fail providers.ProviderError.new(.InProgress, .Unknown, "duplicate_not_found_yet", "Razorpay says this reference exists but it is not visible yet; retry later")
+        }
+        if provider_http.classify_status(r.status, true) is .Some(x) { fail x }
+        fail e
+    }
+
+    fn parse_webhook(req: providers.WebhookRequest) -> providers.Parsed fails { providers.ProviderError } {
+        parse_razorpay_webhook(cfg, req)?
+    }
+}

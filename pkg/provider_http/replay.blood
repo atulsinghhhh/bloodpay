@@ -1,0 +1,69 @@
+namespace provider_http
+
+// Replay: answers from a recorded script, no network. Requests must arrive in the recorded order;
+// an unexpected one fails the call (and is visible through `HttpTap`), so a client that sends
+// something unplanned (another host, an extra call) is caught by its test.
+
+pub struct Exchange {
+    method: str
+    /// The exact URL expected (host, path and query).
+    url: str
+    status: u16
+    headers: Vec<providers.Header>
+    body: str
+    /// If set, this call fails like a network error instead of answering.
+    error: Option<TransportError>
+}
+
+pub fn Exchange.ok(method: str, url: str, status: u16, body: str) -> Exchange {
+    Exchange { method: method.clone(), url: url.clone(), status, headers: [], body: body.clone(), error: .None }
+}
+
+pub fn Exchange.with_header(e: Exchange, name: str, value: str) -> Exchange {
+    let c = e.clone()
+    c.headers.push(providers.Header { name: name.clone(), value: value.clone() })
+    c
+}
+
+pub fn Exchange.fails(method: str, url: str, error: TransportError) -> Exchange {
+    Exchange { method: method.clone(), url: url.clone(), status: 0, headers: [], body: "", error: .Some(error.clone()) }
+}
+
+/// What a test sees of each request that was sent. `auth` is the credential header value, exposed
+/// here for TESTS ONLY (the replay layer is never used with real keys).
+@derive(Eq, Show)
+pub struct Sent { method: str, url: str, headers: Vec<providers.Header>, body: str, auth: str }
+
+priv struct Tape { script: Vec<Exchange>, next: u64, sent: Vec<Sent> }
+
+pub shareable service HttpTap {
+    fn sent() -> Vec<Sent>
+    fn remaining() -> u64
+}
+
+priv fn new_tape(script: Vec<Exchange>) -> std.sync.Shared<std.sync.Mutex<Tape>> {
+    std.sync.Shared.new_mutex(Tape { script: script.clone(), next: 0, sent: [] })
+}
+
+priv fn replay_one(mut t: Tape, req: HttpRequest) -> HttpResponse fails { TransportError } {
+    let auth = ""
+    if req.auth is .Some(a) { auth = std.Redacted.expose(a).to_owned() }
+    t.sent.push(Sent { method: req.method.clone(), url: req.url.clone(), headers: req.headers.clone(), body: bytes_to_str(req.body.view_of()), auth })
+    if t.next >= t.script.len() { fail TransportError.NotSent { why: "no recorded response left for ${HttpRequest.describe(req)}" } }
+    let ex = t.script[t.next].clone()
+    if ex.method != req.method || ex.url != req.url {
+        fail TransportError.NotSent { why: "unexpected request ${HttpRequest.describe(req)}; the recording expects ${ex.method} ${ex.url}" }
+    }
+    t.next += 1
+    if ex.error is .Some(e) { fail e }
+    finish(ex.status, ex.headers, std.bytes.of_str(ex.body))?
+}
+
+pub layer Replay(script: Vec<Exchange>): Http, HttpTap {
+    let tape: std.sync.Shared<std.sync.Mutex<Tape>> = new_tape(script)
+    fn send(req: HttpRequest) -> HttpResponse fails { TransportError } {
+        tape.with_mutex { t => replay_one(mut t, req)? }
+    }
+    fn sent() -> Vec<Sent> { tape.with_mutex { t => t.sent.clone() } }
+    fn remaining() -> u64 { tape.with_mutex { t => t.script.len() - t.next } }
+}

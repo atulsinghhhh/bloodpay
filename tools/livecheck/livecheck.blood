@@ -1,0 +1,105 @@
+namespace livecheck
+
+priv fn say(s: str) -> () needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write") }
+}
+
+priv fn fixtures(run_id: str, amount: i64) -> providers.Fixtures {
+    providers.Fixtures {
+        run_id: run_id.clone(), currency: money.Currency.INR, amount, method: providers.Method.Card
+        decline_amount: .None, timeout_unprocessed_amount: .None, timeout_processed_amount: .None, in_flight_amount: .None
+        refunds_immediate: false, webhook_now: 0
+        sample_webhooks: [], wrong_mode_hook: .None, unknown_hook: .None
+    }
+}
+
+priv fn report(results: Vec<providers.CaseResult>) -> u64 needs { std.sys.Stdio } {
+    let failures: u64 = 0
+    for r in results {
+        if r.passed { say("  PASS     ${r.name}\n") }
+        else if r.skipped { say("  SKIPPED  ${r.name}: ${r.why}\n") }
+        else {
+            say("  FAIL     ${r.name}: ${r.why}\n")
+            failures += 1
+        }
+    }
+    failures
+}
+
+/// The wall-clock time makes the run id unique, so a re-run never collides with an earlier one.
+priv fn run_id() -> str needs { std.sys.Clock } {
+    "lc${std.sys.Clock.wall().ns / 1000000000}"
+}
+
+/// No key at all: GET each provider's API through `provider_http.Live` (verified TLS, host allow-list,
+/// no redirects, size limits). A 401 means the whole transport worked and the provider refused us for
+/// having no credentials, which is the right answer.
+priv fn probe() -> () needs { std.sys.Stdio, provider_http.Http } {
+    for u in ["https://api.stripe.com/v1/payment_intents", "https://api.razorpay.com/v1/orders"] {
+        let r = try { provider_http.Http.send(provider_http.HttpRequest { method: "GET", url: u.clone(), headers: [], body: [], auth: .None })? }
+        match r {
+            .Ok(resp) => say("  ${u} -> HTTP ${resp.status}${if resp.status == 401 { " (verified TLS session; refused for having no credentials: as it should)" } else { "" }}\n")
+            .Err(e) => say("  ${u} -> ERROR ${e}\n")
+        }
+    }
+    // and a host that is NOT on the allow-list must be refused before anything is sent
+    let r2 = try { provider_http.Http.send(provider_http.HttpRequest { method: "GET", url: "https://example.com/", headers: [], body: [], auth: .None })? }
+    match r2 {
+        .Ok(_) => say("  FAIL: a host outside the allow-list was contacted\n")
+        .Err(e) => say("  https://example.com/ -> refused before sending: ${e}\n")
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 1 {
+            std.sys.Stdio.eprintln("usage: livecheck stripe | razorpay | probe")
+            return
+        }
+        let which = a[0].clone()
+        provide { std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited } {
+            provide { http.Client.Live } {
+                if which == "probe" {
+                    provide { provider_http.Live(["api.stripe.com", "api.razorpay.com"]) } { probe() }
+                } else if which == "stripe" {
+                    let c = try { provider_stripe.Config.from_env()? }
+                    match c {
+                        .Err(e) => say("REFUSED: the Stripe key in the environment was not accepted (${e}). Only sk_test_/rk_test_ keys are ever used.\n")
+                        .Ok(o) => match o {
+                            .None => say("SKIPPED: STRIPE_TEST_SECRET_KEY is not set, so no live Stripe test-mode run was made.\n")
+                            .Some(cfg) => {
+                                say("Stripe test mode (API ${provider_stripe.API_VERSION}), shared provider suite:\n")
+                                provide { provider_http.Live([provider_stripe.HOST]) } {
+                                    provide { provider_stripe.Stripe(cfg) } {
+                                        let n = report(providers.run_all(fixtures(run_id(), 1000)))
+                                        say("${n} failure(s)\n")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if which == "razorpay" {
+                    let c = try { provider_razorpay.Config.from_env()? }
+                    match c {
+                        .Err(e) => say("REFUSED: the Razorpay key in the environment was not accepted (${e}). Only rzp_test_ keys are ever used.\n")
+                        .Ok(o) => match o {
+                            .None => say("SKIPPED: RAZORPAY_TEST_KEY_ID is not set, so no live Razorpay test-mode run was made.\n")
+                            .Some(cfg) => {
+                                say("Razorpay test mode, shared provider suite (cases that need a customer payment are skipped by capability):\n")
+                                provide { provider_http.Live([provider_razorpay.HOST]) } {
+                                    provide { provider_razorpay.Razorpay(cfg) } {
+                                        let n = report(providers.run_all(fixtures(run_id(), 1000)))
+                                        say("${n} failure(s)\n")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("usage: livecheck stripe | razorpay | probe")
+                }
+            }
+        }
+    }
+}

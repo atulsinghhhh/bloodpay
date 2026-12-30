@@ -1,0 +1,37 @@
+namespace mode
+
+/// Every key, config, payment, event, webhook and ledger carries one of these. Test and live data
+/// never mix: anything of one mode is refused by the other.
+@derive(Copy, Eq, Show)
+pub enum Mode { Test, Live }
+
+@derive(Copy, Eq, Show)
+pub enum ModeError {
+    /// Live mode is not available: it stays locked until docs/live-readiness.md is complete and a
+    /// later phase changes `LIVE_UNLOCKED`.
+    LiveLocked
+}
+
+/// THE lock. A later phase, after the readiness checklist is signed off, changes this one constant
+/// (and adds the checks listed in docs/live-readiness.md). There is deliberately no flag,
+/// environment variable, config file or command-line option that can change it.
+pub const LIVE_UNLOCKED: bool = false
+
+/// Every place that accepts a mode calls this first.
+pub fn Mode.require_unlocked(m: Mode) -> () fails { ModeError } {
+    if m == .Live && !LIVE_UNLOCKED { fail .LiveLocked }
+}
+
+pub fn Mode.name(m: Mode) -> str {
+    match m {
+        .Test => "test"
+        .Live => "live"
+    }
+}
+
+/// Never fails: an unknown name is `None`.
+pub fn Mode.parse(s: str) -> Option<Mode> {
+    if s == "test" { return .Some(.Test) }
+    if s == "live" { return .Some(.Live) }
+    .None
+}

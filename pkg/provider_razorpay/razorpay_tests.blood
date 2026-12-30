@@ -1,0 +1,662 @@
+namespace provider_razorpay
+
+// Razorpay client tests: replayed DOCUMENTED-SHAPE responses (fixtures.blood), no network, no key.
+
+priv const KID: str = "rzp_test_CANARYkeyid1234"
+priv const KSEC: str = "CANARYsecret0123456789abcd"
+priv const WSEC: str = "rzp_whsec_test_secret"
+priv const H: str = "https://api.razorpay.com"
+
+priv fn cfg() -> Config fails { ConfigError } { Config.with_webhook_secret(Config.test(KID, KSEC)?, WSEC)? }
+
+priv fn ex(method: str, path: str, status: u16, body: str) -> provider_http.Exchange {
+    provider_http.Exchange.ok(method, "${H}${path}", status, body)
+}
+
+priv fn tick() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(1700000000))
+}
+
+priv fn creq(reference: str, amount: i64) -> providers.CreateRequest {
+    providers.CreateRequest { reference: reference.clone(), amount, currency: money.Currency.INR, method: providers.Method.Upi, auto_capture: true, description: "" }
+}
+
+priv fn hdr(s: provider_http.Sent, name: str) -> str {
+    for h in s.headers { if h.name == name { return h.value.clone() } }
+    "<none>"
+}
+
+priv fn perr(r: Result<providers.Payment, providers.ProviderError>) -> providers.ProviderError {
+    match r {
+        .Ok(_) => providers.ProviderError.new(.Declined, .NothingCreated, "expected an error", "")
+        .Err(e) => e.clone()
+    }
+}
+
+// the two GETs `get_payment` makes
+priv fn view(order_status: str, pays: str) -> Vec<provider_http.Exchange> {
+    [ex("GET", "/v1/orders/order_Documented1", 200, order(order_status)), ex("GET", "/v1/orders/order_Documented1/payments", 200, collection(pays))].to_vec()
+}
+
+test "config: live key ids are refused by name, live mode is locked, only rzp_test_ ids pass" {
+    assert (try { Config.test("rzp_live_AbCdEfGhIjKl", "secretsecret1")? }) is .Err(ConfigError.LiveKey)
+    assert (try { Config.test("sk_live_AbCdEfGhIjKlMn", "secretsecret1")? }) is .Err(ConfigError.LiveKey)
+    assert (try { Config.test("AbCdEfGhIjKlMnOp", "secretsecret1")? }) is .Err(ConfigError.NotATestKey)
+    assert (try { Config.test("", "secretsecret1")? }) is .Err(ConfigError.Malformed)
+    assert (try { Config.test("rzp_test_AbCdEfGhIjKl", "short")? }) is .Err(ConfigError.Malformed)
+    assert (try { Config.test("rzp_test_AbCdEfGhIjKl", "has space in it")? }) is .Err(ConfigError.Malformed)
+    assert (try { Config.test("rzp_test_AbCdEfGhIjKl", "rzp_live_secretvalue")? }) is .Err(ConfigError.LiveKey)
+    assert (try { Config.test("rzp_test_AbCdEfGhIjKl", "secretsecret1")? }) is .Ok(_)
+    assert (try { Config.for_mode("rzp_test_AbCdEfGhIjKl", "secretsecret1", .Live)? }) is .Err(ConfigError.LiveLocked)
+    assert (try { Config.with_webhook_secret(Config.test("rzp_test_AbCdEfGhIjKl", "secretsecret1")?, "short")? }) is .Err(ConfigError.BadWebhookSecret)
+    // Basic auth = base64("<id>:<secret>"), built only when needed
+    let c = Config.test("rzp_test_abc", "secretsecret1")?
+    assert std.Redacted.expose(Config.basic_auth(c)) == "Basic ${std.enc.base64_str(std.bytes.of_str("rzp_test_abc:secretsecret1").view_of(), std.enc.Base64.Standard)}"
+}
+
+test "create_payment makes the ORDER (the customer pays in Checkout): documented request, no idempotency header, receipt = our reference" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        provide { provider_http.Replay([ex("POST", "/v1/orders", 200, order("created"))]) } {
+            provide { Razorpay(cfg()?) } {
+                let p = providers.Provider.create_payment(providers.new_key(1700000000, "n1"), creq("ORD-1", 1000))?
+                assert p.id == "order_Documented1" && p.provider == "razorpay" && p.reference == "ORD-1" && p.state == .Created
+                assert p.amount == 1000 && p.currency == money.Currency.INR && p.mode == mode.Mode.Test && p.attempt_id == ""
+            }
+            let s = provider_http.HttpTap.sent()
+            assert s.len() == 1 && s[0].url == "${H}/v1/orders" && s[0].body == "{\"amount\":1000,\"currency\":\"INR\",\"receipt\":\"ORD-1\",\"notes\":{\"bp_reference\":\"ORD-1\"}}"
+            assert s[0].auth.starts_with("Basic ") && !s[0].auth.contains("CANARY")
+            assert hdr(s[0], "content-type") == "application/json"
+            // Razorpay has no idempotency header for orders: none is sent
+            for h in s[0].headers { assert !h.name.contains("idempot") }
+        }
+    }
+}
+
+test "create_payment: bad input is refused before anything is sent; only INR and USD" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        provide { provider_http.Replay([]) } {
+            provide { Razorpay(cfg()?) } {
+                let k = providers.new_key(1700000000, "n2")
+                for bad in [creq("", 1000), creq("x".repeat(41), 1000), creq("ORD", 99), creq("ORD", 0), creq("ORD", -1), creq("ORD", 100000000000)] {
+                    let e = perr(try { providers.Provider.create_payment(k, bad)? })
+                    assert e.kind == .InvalidRequest && e.certainty == .NothingCreated
+                }
+                let eur = providers.CreateRequest { reference: "ORD", amount: 1000, currency: money.Currency.EUR, method: providers.Method.Card, auto_capture: true, description: "" }
+                let e = perr(try { providers.Provider.create_payment(k, eur)? })
+                assert e.kind == .Unsupported && e.certainty == .NothingCreated
+            }
+            assert provider_http.HttpTap.sent().len() == 0
+        }
+    }
+}
+
+test "a duplicate receipt is turned into 'fetch the existing order, compare, return it'" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let now = std.sys.Clock.wall().ns.to_u64() / NS
+        let list = "/v1/orders?count=100&skip=0&from=${now - 172800}&to=${now}"
+        let fetch = view("created", "")
+        // the first create "timed out" but got through; the retry is refused as a duplicate; we fetch and return it
+        let script: Vec<provider_http.Exchange> = [ex("POST", "/v1/orders", 400, error_duplicate()), ex("GET", list, 200, collection(order("created")))].to_vec()
+        for f in fetch { script.push(f.clone()) }
+        provide { provider_http.Replay(script.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let p = providers.Provider.create_payment(providers.new_key(1700000000, "d1"), creq("ORD-1", 1000))?
+                assert p.id == "order_Documented1" && p.state == .Created
+            }
+        }
+        // the same reference with DIFFERENT input is refused, not merged
+        let script2: Vec<provider_http.Exchange> = [ex("POST", "/v1/orders", 400, error_duplicate()), ex("GET", list, 200, collection(order("created")))].to_vec()
+        for f in view("created", "") { script2.push(f.clone()) }
+        provide { provider_http.Replay(script2.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let e = perr(try { providers.Provider.create_payment(providers.new_key(1700000000, "d2"), creq("ORD-1", 2000))? })
+                assert e.kind == .DuplicateKeyDifferentInput && e.certainty == .NothingCreated
+            }
+        }
+        // Razorpay says it is a duplicate but we cannot see it yet: not "nothing created", retry later
+        provide { provider_http.Replay([ex("POST", "/v1/orders", 400, error_duplicate()), ex("GET", list, 200, collection(""))]) } {
+            provide { Razorpay(cfg()?) } {
+                let e = perr(try { providers.Provider.create_payment(providers.new_key(1700000000, "d3"), creq("ORD-1", 1000))? })
+                assert e.kind == .InProgress && e.certainty == .Unknown
+            }
+        }
+    }
+}
+
+test "get_payment maps the order and its attempts: created, pending, authorized, captured, failed, retry-after-failure" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let s: Vec<provider_http.Exchange> = []
+        for e in view("created", "") { s.push(e.clone()) }
+        for e in view("attempted", pay("pay_A", "created", 1000, "")) { s.push(e.clone()) }
+        for e in view("attempted", pay("pay_B", "authorized", 1000, "")) { s.push(e.clone()) }
+        for e in view("attempted", pay("pay_C", "failed", 1000, "BAD_REQUEST_ERROR")) { s.push(e.clone()) }
+        // failed first, then a NEW attempt succeeded: captured, attempt = the successful one
+        for e in view("paid", "${pay("pay_D", "failed", 1000, "GATEWAY_ERROR")},${pay("pay_E", "captured", 1000, "")}") { s.push(e.clone()) }
+        s.push(ex("GET", "/v1/payments/pay_E/refunds", 200, collection("")))
+        provide { provider_http.Replay(s.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                assert providers.Provider.get_payment("order_Documented1")?.state == .Created
+                assert providers.Provider.get_payment("order_Documented1")?.state == .Pending
+                let a = providers.Provider.get_payment("order_Documented1")?
+                assert a.state == .Authorized && a.authorized == 1000 && a.attempt_id == "pay_B"
+                let f = providers.Provider.get_payment("order_Documented1")?
+                assert f.state == .Failed && f.failure == "BAD_REQUEST_ERROR" && f.failed_attempt == "pay_C"
+                let c = providers.Provider.get_payment("order_Documented1")?
+                assert c.state == .Captured && c.captured == 1000 && c.attempt_id == "pay_E" && c.duplicates.len() == 0
+            }
+        }
+    }
+}
+
+test "TWO attempts on one order BOTH captured: the second is recorded as a duplicate payment, never dropped" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let s: Vec<provider_http.Exchange> = []
+        for e in view("paid", "${pay("pay_1", "captured", 1000, "")},${pay("pay_2", "captured", 1000, "")}") { s.push(e.clone()) }
+        s.push(ex("GET", "/v1/payments/pay_1/refunds", 200, collection("")))
+        provide { provider_http.Replay(s.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let p = providers.Provider.get_payment("order_Documented1")?
+                assert p.state == .Captured && p.attempt_id == "pay_1" && p.captured == 1000
+                assert p.duplicates.len() == 1 && p.duplicates[0].attempt_id == "pay_2" && p.duplicates[0].captured && p.duplicates[0].amount == 1000
+                assert providers.Payment.duplicate_total(p) == 1000
+            }
+        }
+    }
+}
+
+test "get_payment on a captured order lists processed refunds; refunded in full is refunded" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let s: Vec<provider_http.Exchange> = []
+        for e in view("paid", pay("pay_Documented1", "captured", 1000, "")) { s.push(e.clone()) }
+        s.push(ex("GET", "/v1/payments/pay_Documented1/refunds", 200, collection("${refund_processed()},${refund_pending()}")))
+        for e in view("paid", pay("pay_Documented1", "refunded", 1000, "")) { s.push(e.clone()) }
+        let full = refund_processed().replace("\"amount\":300", "\"amount\":1000")
+        s.push(ex("GET", "/v1/payments/pay_Documented1/refunds", 200, collection(full)))
+        provide { provider_http.Replay(s.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let p = providers.Provider.get_payment("order_Documented1")?
+                assert p.state == .PartiallyRefunded && providers.Payment.refunded(p) == 300 && p.refunds[0].reference == "RF-1"
+                let q = providers.Provider.get_payment("order_Documented1")?
+                assert q.state == .Refunded && providers.Payment.refunded(q) == 1000
+            }
+        }
+    }
+}
+
+test "capture: only the authorized amount (no partial capture), and the happy path" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let k = providers.new_key(1700000000, "cap")
+        let s: Vec<provider_http.Exchange> = []
+        for e in view("attempted", pay("pay_A", "authorized", 1000, "")) { s.push(e.clone()) }
+        // partial: refused before any capture request
+        for e in view("attempted", pay("pay_A", "authorized", 1000, "")) { s.push(e.clone()) }
+        s.push(ex("POST", "/v1/payments/pay_A/capture", 200, pay("pay_A", "captured", 1000, "")))
+        for e in view("paid", pay("pay_A", "captured", 1000, "")) { s.push(e.clone()) }
+        s.push(ex("GET", "/v1/payments/pay_A/refunds", 200, collection("")))
+        provide { provider_http.Replay(s.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let e = perr(try { providers.Provider.capture(k, "order_Documented1", 500)? })
+                assert e.kind == .Unsupported && e.certainty == .NothingCreated && e.code == "partial_capture"
+                let c = providers.Provider.capture(k, "order_Documented1", 1000)?
+                assert c.state == .Captured && c.captured == 1000
+            }
+            let sent = provider_http.HttpTap.sent()
+            assert sent[4].method == "POST" && sent[4].body == "{\"amount\":1000,\"currency\":\"INR\"}"
+            // no idempotency header: Razorpay has none for capture
+            for h in sent[4].headers { assert !h.name.contains("idempot") }
+        }
+    }
+}
+
+test "a timed-out capture: the payment's status is CHECKED before anything is retried" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let k = providers.new_key(1700000000, "cap2")
+        let pre = view("attempted", pay("pay_A", "authorized", 1000, ""))
+        let post = view("paid", pay("pay_A", "captured", 1000, ""))
+        let lost = provider_http.Exchange.fails("POST", "${H}/v1/payments/pay_A/capture", provider_http.TransportError.Unknown { why: "timeout" })
+        // (1) it timed out but had gone through: status says captured -> success, NO second capture
+        let s1: Vec<provider_http.Exchange> = []
+        for e in pre { s1.push(e.clone()) }
+        s1.push(lost.clone())
+        s1.push(ex("GET", "/v1/payments/pay_A", 200, pay("pay_A", "captured", 1000, "")))
+        for e in post { s1.push(e.clone()) }
+        s1.push(ex("GET", "/v1/payments/pay_A/refunds", 200, collection("")))
+        provide { provider_http.Replay(s1.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                assert providers.Provider.capture(k, "order_Documented1", 1000)?.state == .Captured
+            }
+            let posts: u64 = 0
+            for x in provider_http.HttpTap.sent() { if x.method == "POST" { posts += 1 } }
+            assert posts == 1
+        }
+        // (2) it never arrived: status still authorized -> capture again, once
+        let s2: Vec<provider_http.Exchange> = []
+        for e in pre { s2.push(e.clone()) }
+        s2.push(provider_http.Exchange.fails("POST", "${H}/v1/payments/pay_A/capture", provider_http.TransportError.Unknown { why: "timeout" }))
+        s2.push(ex("GET", "/v1/payments/pay_A", 200, pay("pay_A", "authorized", 1000, "")))
+        s2.push(ex("POST", "/v1/payments/pay_A/capture", 200, pay("pay_A", "captured", 1000, "")))
+        for e in post { s2.push(e.clone()) }
+        s2.push(ex("GET", "/v1/payments/pay_A/refunds", 200, collection("")))
+        provide { provider_http.Replay(s2.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                assert providers.Provider.capture(k, "order_Documented1", 1000)?.state == .Captured
+            }
+            let posts: u64 = 0
+            for x in provider_http.HttpTap.sent() { if x.method == "POST" { posts += 1 } }
+            assert posts == 2
+        }
+        // (3) a 5xx is the same: check first
+        let s3: Vec<provider_http.Exchange> = []
+        for e in pre { s3.push(e.clone()) }
+        s3.push(ex("POST", "/v1/payments/pay_A/capture", 502, ""))
+        s3.push(ex("GET", "/v1/payments/pay_A", 200, pay("pay_A", "captured", 1000, "")))
+        for e in post { s3.push(e.clone()) }
+        s3.push(ex("GET", "/v1/payments/pay_A/refunds", 200, collection("")))
+        provide { provider_http.Replay(s3.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                assert providers.Provider.capture(k, "order_Documented1", 1000)?.state == .Captured
+            }
+        }
+        // (4) the payment is now something unexpected: UNKNOWN, never guessed, never a blind retry
+        let s4: Vec<provider_http.Exchange> = []
+        for e in pre { s4.push(e.clone()) }
+        s4.push(provider_http.Exchange.fails("POST", "${H}/v1/payments/pay_A/capture", provider_http.TransportError.Unknown { why: "timeout" }))
+        s4.push(ex("GET", "/v1/payments/pay_A", 200, pay("pay_A", "failed", 1000, "X")))
+        provide { provider_http.Replay(s4.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let e = perr(try { providers.Provider.capture(k, "order_Documented1", 1000)? })
+                assert e.kind == .Timeout && e.certainty == .Unknown && e.code == "capture_outcome_unknown"
+            }
+        }
+        // (5) a 400 from Razorpay is a refusal: nothing happened, no status check
+        let s5: Vec<provider_http.Exchange> = []
+        for e in pre { s5.push(e.clone()) }
+        s5.push(ex("POST", "/v1/payments/pay_A/capture", 400, error_capture_mismatch()))
+        provide { provider_http.Replay(s5.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let e = perr(try { providers.Provider.capture(k, "order_Documented1", 1000)? })
+                assert e.certainty == .NothingCreated && e.kind == .InvalidRequest
+            }
+            assert provider_http.HttpTap.sent().len() == 3
+        }
+    }
+}
+
+test "cancel: orders and payments cannot be cancelled (Unsupported); a payment LINK can, idempotently" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let k = providers.new_key(1700000000, "can")
+        provide { provider_http.Replay([
+            ex("POST", "/v1/payment_links/plink_Documented1/cancel", 200, link("cancelled"))
+            ex("POST", "/v1/payment_links/plink_Documented1/cancel", 400, "{\"error\":{\"code\":\"BAD_REQUEST_ERROR\",\"description\":\"The payment link is already cancelled\"}}")
+            ex("GET", "/v1/payment_links/plink_Documented1", 200, link("cancelled"))
+            ex("POST", "/v1/payment_links/plink_Documented1/cancel", 400, "{\"error\":{\"code\":\"BAD_REQUEST_ERROR\",\"description\":\"The payment link cannot be cancelled\"}}")
+            ex("GET", "/v1/payment_links/plink_Documented1", 200, link("paid"))
+        ]) } {
+            provide { Razorpay(cfg()?) } {
+                for id in ["order_Documented1", "pay_Documented1", "x"] {
+                    let e = perr(try { providers.Provider.cancel(k, id)? })
+                    assert e.kind == .Unsupported && e.certainty == .NothingCreated
+                }
+                let a = providers.Provider.cancel(k, "plink_Documented1")?
+                assert a.state == .Cancelled && a.id == "plink_Documented1" && a.reference == "ORD-9" && a.amount == 2500
+                // cancelling again: the link is READ and found cancelled -> still success
+                assert providers.Provider.cancel(k, "plink_Documented1")?.state == .Cancelled
+                // an error on a link that is NOT cancelled stays an error
+                let e = perr(try { providers.Provider.cancel(k, "plink_Documented1")? })
+                assert e.kind == .InvalidRequest
+                assert providers.Provider.capabilities().cancel == .Unsupported
+            }
+        }
+    }
+}
+
+test "refund: the documented request, Razorpay's idempotency header from our key, limits" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let k = providers.new_key(1700000000, "ref1")
+        let capx = ex("GET", "/v1/orders/order_Documented1/payments", 200, collection(pay("pay_Documented1", "captured", 1000, "")))
+        let s: Vec<provider_http.Exchange> = []
+        s.push(capx.clone())
+        s.push(ex("POST", "/v1/payments/pay_Documented1/refund", 200, refund_processed()))
+        s.push(capx.clone())
+        s.push(ex("POST", "/v1/payments/pay_Documented1/refund", 200, refund_pending()))
+        s.push(capx.clone())
+        s.push(ex("POST", "/v1/payments/pay_Documented1/refund", 400, error_refund_too_large()))
+        s.push(ex("GET", "/v1/orders/order_Documented1/payments", 200, collection(pay("pay_Documented1", "authorized", 1000, ""))))
+        provide { provider_http.Replay(s.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let r = providers.Provider.refund(k, "order_Documented1", providers.RefundRequest { reference: "RF-1", amount: 300 })?
+                assert r.id == "rfnd_Documented1" && r.state == .Succeeded && r.amount == 300 && r.reference == "RF-1" && r.payment_id == "order_Documented1"
+                let r2 = providers.Provider.refund(providers.new_key(1700000000, "ref2"), "order_Documented1", providers.RefundRequest { reference: "RF-2", amount: 200 })?
+                assert r2.state == .Pending
+                match try { providers.Provider.refund(k, "order_Documented1", providers.RefundRequest { reference: "RF-3", amount: 99999 })? } {
+                    .Ok(_) => assert false
+                    .Err(e) => assert e.kind == .InvalidRequest && e.certainty == .NothingCreated
+                }
+                // not captured: refused, nothing sent for it
+                match try { providers.Provider.refund(k, "order_Documented1", providers.RefundRequest { reference: "RF-4", amount: 1 })? } {
+                    .Ok(_) => assert false
+                    .Err(e) => assert e.kind == .InvalidState && e.certainty == .NothingCreated
+                }
+                // keys Razorpay would not accept, and a missing amount: refused locally
+                for bad in ["short", "has space in it 123", "bp1.1700000000.n!ce"] {
+                    match try { providers.Provider.refund(bad, "order_Documented1", providers.RefundRequest { reference: "RF", amount: 1 })? } {
+                        .Ok(_) => assert false
+                        .Err(e) => assert e.kind == .InvalidRequest
+                    }
+                }
+            }
+            let sent = provider_http.HttpTap.sent()
+            assert sent[1].url == "${H}/v1/payments/pay_Documented1/refund"
+            assert sent[1].body == "{\"amount\":300,\"receipt\":\"RF-1\",\"notes\":{\"bp_reference\":\"RF-1\"}}"
+            // our key bp1.1700000000.ref1 -> bp1-1700000000-ref1 (letters, digits, '-', '_' only; at least 10 characters)
+            assert hdr(sent[1], "x-refund-idempotency") == "bp1-1700000000-ref1"
+            assert refund_idem_key("bp1.1700000000.ref1")? == "bp1-1700000000-ref1"
+        }
+    }
+}
+
+test "checkout is a PAYMENT LINK: documented request; a duplicate reference returns the existing link; expiry bounds" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let k = providers.new_key(1700000000, "co")
+        let now = std.sys.Clock.wall().ns.to_u64() / NS
+        provide { provider_http.Replay([
+            ex("POST", "/v1/payment_links", 200, link("created"))
+            ex("POST", "/v1/payment_links", 400, error_link_duplicate())
+            ex("GET", "/v1/payment_links?reference_id=ORD-9", 200, "{\"payment_links\":[${link("created")}],\"count\":1}")
+            ex("POST", "/v1/payment_links", 400, error_link_duplicate())
+            ex("GET", "/v1/payment_links?reference_id=ORD-9", 200, "{\"payment_links\":[${link("created")}],\"count\":1}")
+        ]) } {
+            provide { Razorpay(cfg()?) } {
+                let r = providers.CheckoutRequest { reference: "ORD-9", amount: 2500, currency: money.Currency.INR, description: "Shirt", expires_in: 3600 }
+                let c = providers.Provider.create_checkout(k, r)?
+                assert c.id == "plink_Documented1" && c.reference == "ORD-9" && c.amount == 2500 && c.url == "https://rzp.io/i/documented" && c.expires_at == 1700003600 * 1000000000
+                // the retry is refused as a duplicate; the existing link comes back
+                assert providers.Provider.create_checkout(k, r)?.id == "plink_Documented1"
+                // same reference, different amount: refused
+                let r2 = providers.CheckoutRequest { reference: "ORD-9", amount: 9999, currency: money.Currency.INR, description: "", expires_in: 3600 }
+                match try { providers.Provider.create_checkout(k, r2)? } {
+                    .Ok(_) => assert false
+                    .Err(e) => assert e.kind == .DuplicateKeyDifferentInput
+                }
+                for bad in [899u64, 15552001, 0] {
+                    match try { providers.Provider.create_checkout(k, providers.CheckoutRequest { reference: "ORD-9", amount: 2500, currency: money.Currency.INR, description: "", expires_in: bad })? } {
+                        .Ok(_) => assert false
+                        .Err(e) => assert e.kind == .InvalidRequest && e.certainty == .NothingCreated
+                    }
+                }
+            }
+            let b = provider_http.HttpTap.sent()[0].body
+            assert b.contains("\"reference_id\":\"ORD-9\"") && b.contains("\"amount\":2500") && b.contains("\"expire_by\":${now + 3600}") && b.contains("\"description\":\"Shirt\"")
+        }
+    }
+}
+
+test "find_payment scans recent orders for OUR receipt; NotFound is only 'not seen yet'" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let now = std.sys.Clock.wall().ns.to_u64() / NS
+        let base = "/v1/orders?count=100&skip=0&from=${now - 172800}&to=${now}"
+        let s: Vec<provider_http.Exchange> = [ex("GET", base, 200, collection(order("created")))].to_vec()
+        for e in view("created", "") { s.push(e.clone()) }
+        provide { provider_http.Replay(s.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                match providers.Provider.find_payment("ORD-1")? {
+                    .Found { p } => assert p.id == "order_Documented1"
+                    .NotFound { .. } => assert false
+                }
+            }
+        }
+        provide { provider_http.Replay([ex("GET", base, 200, collection(order("created")))]) } {
+            provide { Razorpay(cfg()?) } {
+                match providers.Provider.find_payment("ORD-404")? {
+                    .NotFound { exactness } => assert exactness == .Authoritative
+                    .Found { .. } => assert false
+                }
+            }
+        }
+        // a full page of 100 means there may be more: after 5 pages we stop and say Eventual
+        let hundred = std.bytes.Bytes.with_capacity(100 * 200)
+        for i in 0..100 {
+            if i > 0 { hundred.push_str(",") }
+            hundred.push_str(order("created").replace("ORD-1", "OTHER-${i}"))
+        }
+        let full = collection(hundred.to_str() ?? "")
+        let pages: Vec<provider_http.Exchange> = []
+        for n in 0..5 { pages.push(ex("GET", "/v1/orders?count=100&skip=${n * 100}&from=${now - 172800}&to=${now}", 200, full)) }
+        provide { provider_http.Replay(pages.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                match providers.Provider.find_payment("ORD-404")? {
+                    .NotFound { exactness } => assert exactness == .Eventual
+                    .Found { .. } => assert false
+                }
+            }
+            assert provider_http.HttpTap.sent().len() == 5
+        }
+    }
+}
+
+test "failures: 5xx on a write is Unknown, 429 is retried, redirects are refused, credentials errors, unknown statuses are reported" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let k = providers.new_key(1700000000, "f")
+        provide { provider_http.Replay([ex("POST", "/v1/orders", 500, ""), ex("POST", "/v1/orders", 503, ""), ex("POST", "/v1/orders", 500, ""), ex("POST", "/v1/orders", 502, "")]) } {
+            provide { Razorpay(cfg()?) } {
+                let e = perr(try { providers.Provider.create_payment(k, creq("ORD-1", 1000))? })
+                assert e.kind == .Unavailable && e.certainty == .Unknown
+            }
+            assert provider_http.HttpTap.sent().len() == 4
+        }
+        provide { provider_http.Replay([ex("POST", "/v1/orders", 429, "{}"), ex("POST", "/v1/orders", 200, order("created"))]) } {
+            provide { Razorpay(cfg()?) } {
+                assert providers.Provider.create_payment(k, creq("ORD-1", 1000))?.state == .Created
+            }
+        }
+        provide { provider_http.Replay([provider_http.Exchange.with_header(ex("POST", "/v1/orders", 302, ""), "Location", "https://evil.example/x"), provider_http.Exchange.ok("POST", "https://evil.example/x", 200, order("created"))]) } {
+            provide { Razorpay(cfg()?) } {
+                assert perr(try { providers.Provider.create_payment(k, creq("ORD-1", 1000))? }).code == "redirect_refused"
+            }
+            let s = provider_http.HttpTap.sent()
+            assert s.len() == 1 && s[0].url.starts_with(H)
+        }
+        provide { provider_http.Replay([ex("POST", "/v1/orders", 401, error_auth())]) } {
+            provide { Razorpay(cfg()?) } {
+                let e = perr(try { providers.Provider.create_payment(k, creq("ORD-1", 1000))? })
+                assert e.kind == .AuthFailed && e.certainty == .NothingCreated
+            }
+        }
+        let weird = pay("pay_X", "mystery", 1000, "")
+        let s: Vec<provider_http.Exchange> = []
+        for e in view("attempted", weird) { s.push(e.clone()) }
+        for e in view("exploded", "") { s.push(e.clone()) }
+        s.push(ex("POST", "/v1/orders", 200, order("created").replace("\"INR\"", "\"EUR\"")))
+        s.push(ex("POST", "/v1/orders", 200, "[]"))
+        s.push(ex("POST", "/v1/orders", 200, "<html>"))
+        provide { provider_http.Replay(s.clone()) } {
+            provide { Razorpay(cfg()?) } {
+                let a = perr(try { providers.Provider.get_payment("order_Documented1")? })
+                assert a.kind == .Unparseable && a.code == "unrecognized_status" && a.message.contains("mystery")
+                let b = perr(try { providers.Provider.get_payment("order_Documented1")? })
+                assert b.kind == .Unparseable && b.message.contains("exploded")
+                assert perr(try { providers.Provider.create_payment(k, creq("ORD-1", 1000))? }).code == "unsupported_currency"
+                for _i in 0..2 {
+                    let e = perr(try { providers.Provider.create_payment(k, creq("ORD-1", 1000))? })
+                    assert e.kind == .Unparseable && e.certainty == .Unknown
+                }
+                for bad in ["", "order_1/../x", "order 1", "a".repeat(300)] {
+                    assert perr(try { providers.Provider.get_payment(bad)? }).kind == .InvalidRequest
+                }
+            }
+        }
+    }
+}
+
+test "the credential never appears in errors or descriptions" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        provide { provider_http.Replay([ex("POST", "/v1/orders", 401, error_auth()), ex("POST", "/v1/orders", 200, "{oops")]) } {
+            provide { Razorpay(cfg()?) } {
+                let all = std.bytes.Bytes.with_capacity(256)
+                for _i in 0..2 { all.push_str("${perr(try { providers.Provider.create_payment(providers.new_key(1700000000, "l"), creq("ORD-1", 1000))? })}") }
+                let text = all.to_str() ?? ""
+                assert text.len() > 60 && !text.contains("CANARY") && !text.contains("Basic ")
+            }
+        }
+    }
+}
+
+// ── webhooks ─────────────────────────────────────────────────────────────────
+
+priv fn wreq(body: str, event_id: str) -> providers.WebhookRequest needs { crypto.Crypto } fails { webhooks.WebhookError } {
+    let mac = webhooks.hmac_sha256(std.bytes.of_str(WSEC).view_of(), std.bytes.of_str(body).view_of())?
+    providers.WebhookRequest { headers: [providers.Header { name: "X-Razorpay-Signature", value: std.enc.hex_32(mac) }, providers.Header { name: "X-Razorpay-Event-Id", value: event_id.clone() }].to_vec(), body: std.bytes.of_str(body), now: 0 }
+}
+
+priv fn parsed(c: Config, body: str, id: str) -> providers.Parsed needs { crypto.Crypto } fails { providers.ProviderError } {
+    let r = try { wreq(body, id)? }
+    match r {
+        .Err(_) => fail providers.ProviderError.new(.BadWebhook, .NothingCreated, "signing failed", "")
+        .Ok(x) => parse_razorpay_webhook(c, x)?
+    }
+}
+
+priv fn evt(c: Config, body: str, id: str) -> providers.Event needs { crypto.Crypto } fails { providers.ProviderError } {
+    match parsed(c, body, id)? {
+        .Event { e } => e.clone()
+        _ => fail providers.ProviderError.new(.BadWebhook, .NothingCreated, "not an event", "")
+    }
+}
+
+test "webhooks: every documented event maps to ours; payments name the ORDER and the attempt; links carry OUR reference" {
+    provide { crypto.Unaudited } {
+        let c = cfg()?
+        let cap = evt(c, event("payment.captured", payload_payment(pay("pay_Documented1", "captured", 1000, ""))), "evt_RZ1")?
+        assert cap.kind == .PaymentCaptured && cap.payment_id == "order_Documented1" && cap.attempt_id == "pay_Documented1" && cap.amount == 1000
+        assert cap.id == "evt_RZ1" && cap.provider == "razorpay" && cap.mode == mode.Mode.Test && cap.occurred_at == 1700000500 * 1000000000
+        assert evt(c, event("payment.authorized", payload_payment(pay("pay_Documented1", "authorized", 1000, ""))), "evt_RZ2")?.kind == .PaymentAuthorized
+        let f = evt(c, event("payment.failed", payload_payment(pay("pay_Documented1", "failed", 1000, "BAD_REQUEST_ERROR"))), "evt_RZ3")?
+        assert f.kind == .PaymentFailed && f.code == "BAD_REQUEST_ERROR"
+        assert evt(c, event("payment.pending", payload_payment(pay("pay_Documented1", "created", 1000, ""))), "evt_RZ4")?.kind == .PaymentPending
+        let rf = evt(c, event("refund.processed", payload_refund(refund_processed())), "evt_RZ5")?
+        assert rf.kind == .RefundSucceeded && rf.refund_id == "rfnd_Documented1" && rf.payment_id == "pay_Documented1" && rf.attempt_id == "pay_Documented1" && rf.amount == 300
+        assert evt(c, event("refund.failed", payload_refund(refund_processed().replace("processed", "failed"))), "evt_RZ6")?.kind == .RefundFailed
+        let d = evt(c, event("payment.dispute.created", payload_dispute(dispute("open"))), "evt_RZ7")?
+        assert d.kind == .DisputeOpened && d.dispute_id == "disp_Documented1" && d.payment_id == "pay_Documented1" && d.amount == 400
+        assert evt(c, event("payment.dispute.won", payload_dispute(dispute("won"))), "evt_RZ8")?.kind == .DisputeWon
+        assert evt(c, event("payment.dispute.lost", payload_dispute(dispute("lost"))), "evt_RZ9")?.kind == .DisputeLost
+        // a PAID PAYMENT LINK: captured, for the order the link made, carrying OUR reference
+        let lp = evt(c, event("payment_link.paid", payload_link_paid()), "evt_RZ10")?
+        assert lp.kind == .PaymentCaptured && lp.payment_id == "order_FromLink9" && lp.attempt_id == "pay_FromLink9" && lp.reference == "ORD-9" && lp.amount == 2500
+    }
+}
+
+test "webhooks: unknown events, statuses and shapes are REPORTED, never guessed" {
+    provide { crypto.Unaudited } {
+        let c = cfg()?
+        match parsed(c, event("payment.something_new", payload_payment(pay("pay_Documented1", "captured", 1000, ""))), "evt_u1")? {
+            .Unrecognized { u } => assert u.what == "event type" && u.value == "payment.something_new" && u.provider == "razorpay"
+            _ => assert false
+        }
+        match parsed(c, event("payment.captured", payload_payment(pay("pay_Documented1", "mystery", 1000, ""))), "evt_u2")? {
+            .Unrecognized { u } => assert u.what == "payment status" && u.value == "mystery"
+            _ => assert false
+        }
+        match parsed(c, event("refund.processed", payload_refund(refund_processed().replace("processed", "exploded"))), "evt_u3")? {
+            .Unrecognized { u } => assert u.what == "refund status" && u.value == "exploded"
+            _ => assert false
+        }
+        match parsed(c, event("payment.dispute.closed", payload_dispute(dispute("closed"))), "evt_u4")? {
+            .Unrecognized { u } => assert u.what == "dispute event"
+            _ => assert false
+        }
+        match parsed(c, event("payment_link.partially_paid", payload_link_paid()), "evt_u5")? {
+            .Unrecognized { u } => assert u.what == "payment link partial payment"
+            _ => assert false
+        }
+        match parsed(c, event("order.paid", payload_payment(pay("pay_Documented1", "captured", 1000, ""))), "evt_i1")? {
+            .Ignored { what } => assert what == "order.paid"
+            _ => assert false
+        }
+        match parsed(c, event("subscription.charged", "{}"), "evt_i2")? {
+            .Ignored { what } => assert what == "subscription.charged"
+            _ => assert false
+        }
+        match parsed(c, event("payment.dispute.under_review", payload_dispute(dispute("under_review"))), "evt_i3")? {
+            .Ignored { .. } => assert true
+            _ => assert false
+        }
+        // a currency we do not support is an error to report, not a conversion
+        let eur = pay("pay_Documented1", "captured", 1000, "").replace("\"INR\"", "\"EUR\"")
+        match try { parsed(c, event("payment.captured", payload_payment(eur)), "evt_u6")? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.kind == .Unparseable
+        }
+    }
+}
+
+priv fn wcode(r: Result<providers.Parsed, providers.ProviderError>) -> str {
+    match r {
+        .Ok(_) => "OK"
+        .Err(e) => e.code.clone()
+    }
+}
+
+test "webhooks: bad signature, tampered body, no secret, missing or duplicate headers, the simulator placeholder: all refused" {
+    provide { crypto.Unaudited } {
+        let c = cfg()?
+        let body = event("payment.captured", payload_payment(pay("pay_Documented1", "captured", 1000, "")))
+        let good = wreq(body, "evt_1")?
+        assert (try { parse_razorpay_webhook(c, good)? }) is .Ok(_)
+        let sig = good.headers[0].value
+        let tampered = providers.WebhookRequest { headers: good.headers.clone(), body: std.bytes.of_str(body.replace("1000", "9000")), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, tampered)? }) == "bad_signature"
+        let spaced = providers.WebhookRequest { headers: good.headers.clone(), body: std.bytes.of_str("${body} "), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, spaced)? }) == "bad_signature"
+        let wrong = providers.WebhookRequest { headers: [providers.Header { name: "x-razorpay-signature", value: "0".repeat(64) }, good.headers[1].clone()].to_vec(), body: good.body.clone(), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, wrong)? }) == "bad_signature"
+        let sim = providers.WebhookRequest { headers: [providers.Header { name: "x-razorpay-signature", value: "sim-v1" }, good.headers[1].clone()].to_vec(), body: good.body.clone(), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, sim)? }) == "bad_signature"
+        let simh = providers.WebhookRequest { headers: [providers.Header { name: "x-sim-signature", value: "sim-v1" }].to_vec(), body: good.body.clone(), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, simh)? }) == "no_signature"
+        let nosig = providers.WebhookRequest { headers: [good.headers[1].clone()].to_vec(), body: good.body.clone(), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, nosig)? }) == "no_signature"
+        let noid = providers.WebhookRequest { headers: [good.headers[0].clone()].to_vec(), body: good.body.clone(), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, noid)? }) == "no_event_id"
+        let twoids = providers.WebhookRequest { headers: [good.headers[0].clone(), good.headers[1].clone(), good.headers[1].clone()].to_vec(), body: good.body.clone(), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, twoids)? }) == "no_event_id"
+        let twosigs = providers.WebhookRequest { headers: [good.headers[0].clone(), good.headers[0].clone(), good.headers[1].clone()].to_vec(), body: good.body.clone(), now: 0 }
+        assert wcode(try { parse_razorpay_webhook(c, twosigs)? }) == "no_signature"
+        let nosecret = Config.test(KID, KSEC)?
+        assert wcode(try { parse_razorpay_webhook(nosecret, good)? }) == "no_webhook_secret"
+        // signed with ANOTHER secret (a live webhook does not verify with the test secret): refused
+        let other = Config.with_webhook_secret(Config.test(KID, KSEC)?, "another-webhook-secret")?
+        assert wcode(try { parse_razorpay_webhook(other, good)? }) == "bad_signature"
+        // signed but not what it claims
+        let w1 = wreq("[1]", "evt_x")?
+        let w2 = wreq("{\"entity\":\"order\"}", "evt_x")?
+        assert wcode(try { parse_razorpay_webhook(c, w1)? }) == "bad_body"
+        assert wcode(try { parse_razorpay_webhook(c, w2)? }) == "bad_event"
+        assert sig.len() == 64
+    }
+}
+
+test "capabilities say what Razorpay does and does not do" {
+    provide { std.sys.Clock.Test, crypto.Unaudited, provider_http.Replay([]) } {
+        provide { Razorpay(cfg()?) } {
+            let c = providers.Provider.capabilities()
+            assert c.create == .NaturalKey && c.capture == .NoProtection && c.refund == .Native && c.checkout == .NaturalKey && c.cancel == .Unsupported
+            assert !c.partial_capture && !c.server_side_payments
+            assert providers.Provider.name() == "razorpay"
+        }
+    }
+}

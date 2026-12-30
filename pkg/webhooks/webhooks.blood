@@ -1,0 +1,137 @@
+namespace webhooks
+
+// Verify a webhook BEFORE anything else looks at it. Rules for both providers:
+//   - the signature is computed over the RAW body bytes, exactly as received (never parsed first,
+//     never re-serialized); one changed byte fails;
+//   - the comparison is constant-time (`std.crypto.ct_eq`) on decoded bytes of equal length, and
+//     every candidate signature is compared (no early exit on content);
+//   - the secret must be non-empty and recognisably a secret; an empty or malformed secret makes
+//     every verification fail;
+//   - nothing here prints the secret (it is wrapped in `std.Redacted`).
+// The simulator's placeholder signature ("sim-v1") is not valid hex of the right length, so it can
+// never verify here.
+
+@derive(Copy, Eq, Show)
+pub enum WebhookError {
+    /// The secret is empty, too short, or not the kind this provider uses.
+    BadSecret
+    /// The signature header is missing, malformed or has no usable signature.
+    BadHeader
+    /// No signature matched.
+    BadSignature
+    /// The timestamp is too far from our clock (replay protection), in either direction.
+    OutsideTolerance
+    /// The body is larger than we accept.
+    TooLarge
+}
+
+/// A webhook signing secret. Printing it shows nothing.
+pub struct Secret { priv bytes: std.Redacted<Vec<u8>> }
+
+/// Largest webhook body we will verify (1 MB): a bigger one is refused before any hashing.
+pub const MAX_BODY: u64 = 1048576
+
+/// Stripe secrets look like `whsec_...`; the HMAC key is the whole string as bytes (that is what
+/// Stripe's libraries do).
+pub fn Secret.stripe(text: str) -> Secret fails { WebhookError } {
+    if !text.starts_with("whsec_") || text.len() < 14 { fail .BadSecret }
+    Secret { bytes: std.Redacted.new(std.bytes.of_str(text)) }
+}
+
+/// Razorpay webhook secrets are chosen by the merchant (any string). Require at least 8 bytes.
+pub fn Secret.razorpay(text: str) -> Secret fails { WebhookError } {
+    if text.len() < 8 { fail .BadSecret }
+    Secret { bytes: std.Redacted.new(std.bytes.of_str(text)) }
+}
+
+/// HMAC-SHA256 (exposed so the RFC 4231 vectors can be checked directly).
+pub fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] needs { crypto.Crypto } fails { WebhookError } {
+    try { crypto.hmac.sha256(key, data)? } catch { _ => fail .BadSignature }
+}
+
+/// Strict hex: exactly 64 hex digits (either case) -> 32 bytes, or None.
+priv fn hex32(s: str) -> Option<Vec<u8>> {
+    if s.len() != 64 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 64 {
+        let hi = std.enc.hex_nibble(s.byte(i))
+        let lo = std.enc.hex_nibble(s.byte(i + 1))
+        if hi is .None || lo is .None { return .None }
+        out.push(((hi ?? 0) << 4) | (lo ?? 0))
+        i += 2
+    }
+    .Some(out)
+}
+
+/// Compare `candidate` with `want` in constant time for equal lengths.
+priv fn same(candidate: [u8], want: [u8; 32]) -> bool {
+    if candidate.len() != 32 { return false }
+    std.crypto.ct_eq(candidate, want)
+}
+
+/// Razorpay: `X-Razorpay-Signature` is the hex HMAC-SHA256 of the raw body with the webhook secret.
+/// The docs mention NO timestamp, so none can be checked here: replay protection is the event id
+/// (`X-Razorpay-Event-Id`, unique per event) kept by the caller, and idempotent handling.
+pub fn razorpay_verify(secret: Secret, signature_header: str, body: [u8]) -> () needs { crypto.Crypto } fails { WebhookError } {
+    if body.len() > MAX_BODY { fail .TooLarge }
+    let given = hex32(signature_header) ?? []
+    // always compute, so a missing or malformed header costs the same as a wrong one
+    let want = hmac_sha256(std.Redacted.expose(secret.bytes).view_of(), body)?
+    if given.len() != 32 { fail .BadHeader }
+    if !same(given.view_of(), want) { fail .BadSignature }
+}
+
+/// The parsed `Stripe-Signature` header: the timestamp text exactly as sent, and every `v1` value.
+priv struct StripeHeader { t: str, v1: Vec<str> }
+
+/// `t=<unix>,v1=<hex>[,v1=<hex>][,v0=...]`. Unknown entries and schemes are ignored (Stripe requires
+/// that); two timestamps, a missing timestamp, a non-numeric timestamp or no `v1` is refused.
+priv fn parse_stripe_header(h: str) -> StripeHeader fails { WebhookError } {
+    if h.len() == 0 || h.len() > 2048 { fail .BadHeader }
+    let t = ""
+    let have_t = false
+    let v1: Vec<str> = []
+    for part in std.text.split(h, ",") {
+        let kv = std.text.splitn(part, "=", 2)
+        if kv.len() != 2 { continue }
+        let k = kv[0].trim()
+        if k == "t" {
+            if have_t { fail .BadHeader }
+            have_t = true
+            t = kv[1].trim()
+        }
+        if k == "v1" { v1.push(kv[1].trim()) }
+    }
+    if !have_t || t.len() == 0 || t.len() > 12 || v1.len() == 0 { fail .BadHeader }
+    for i in 0..t.len() { if t.byte(i) < 48 || t.byte(i) > 57 { fail .BadHeader } }
+    StripeHeader { t: t.clone(), v1 }
+}
+
+/// Stripe: signed payload = `t` + "." + the raw body; HMAC-SHA256 with the endpoint secret; accept
+/// if ANY `v1` matches (several appear while a secret is being rolled). `tolerance` is in seconds
+/// (Stripe's libraries default to 300) and is applied in BOTH directions; 0 is refused because it
+/// would turn replay protection off or reject everything.
+pub fn stripe_verify(secret: Secret, header: str, body: [u8], now: u64, tolerance: u64) -> () needs { crypto.Crypto } fails { WebhookError } {
+    if tolerance == 0 { fail .BadSecret }
+    if body.len() > MAX_BODY { fail .TooLarge }
+    let h = parse_stripe_header(header)?
+    let ts = try { std.text.parse_u64(h.t)? } catch {
+        std.Malformed { .. } => fail .BadHeader
+        std.Overflow { .. } => fail .BadHeader
+    }
+    let skew = if now >= ts { now - ts } else { ts - now }
+    if skew > tolerance { fail .OutsideTolerance }
+    let signed = std.bytes.Bytes.with_capacity(h.t.len() + 1 + body.len())
+    signed.push_str(h.t)
+    signed.push_byte(46)
+    signed.push_bytes(body)
+    let want = hmac_sha256(std.Redacted.expose(secret.bytes).view_of(), signed.view_of())?
+    let ok = false
+    for cand in h.v1 {
+        // every candidate is compared; an invalid one simply cannot match
+        let bytes = hex32(cand) ?? []
+        if same(bytes.view_of(), want) { ok = true }
+    }
+    if !ok { fail .BadSignature }
+}

@@ -33,6 +33,10 @@ pub enum StoreError {
     DbCorrupt
     /// The durability settings did not take effect, so the store refuses to run.
     NoDurability
+    /// Live mode is locked (mode.LIVE_UNLOCKED).
+    LiveLocked
+    /// The file belongs to the other mode: test and live data never mix (SPEC rule 9).
+    WrongMode
     /// A saved row does not match its checksum chain (altered, reordered or removed rows).
     ChecksumMismatch { seq: u64 }
     /// A saved record is malformed.
@@ -136,7 +140,7 @@ priv fn configure(mut db: bsqlite.Database, fast: bool) -> () needs { std.sys.Fs
     if one_text(mut db, "PRAGMA journal_mode")? != "wal" { fail .NoDurability }
 }
 
-priv fn init_schema(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { StoreError } {
+priv fn init_schema(mut db: bsqlite.Database, m: mode.Mode) -> () needs { std.sys.Fs } fails { StoreError } {
     // BEGIN IMMEDIATE takes the write lock now (and, with exclusive locking, keeps it): a second
     // process that gets here later is refused.
     try {
@@ -145,12 +149,15 @@ priv fn init_schema(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails {
             bsqlite.Database.exec(mut d, "CREATE TABLE IF NOT EXISTS journal(seq INTEGER PRIMARY KEY, cmd INTEGER NOT NULL, idx INTEGER NOT NULL, n INTEGER NOT NULL, payload BLOB NOT NULL, chain BLOB NOT NULL)")?
             bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('magic', 'bloodpay-ledger')")?
             bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('format', ${FILE_FORMAT})")?
+            // a file created before modes existed holds test data: the first open under Test records that
+            bsqlite.Database.exec(mut d, "INSERT OR IGNORE INTO meta(k, v) VALUES ('mode', '${mode.Mode.name(m)}')")?
             ()
         })?
     } catch { e => fail map_db(e) }
 }
 
-priv fn check_meta(mut db: bsqlite.Database) -> () needs { std.sys.Fs } fails { StoreError } {
+priv fn check_meta(mut db: bsqlite.Database, m: mode.Mode) -> () needs { std.sys.Fs } fails { StoreError } {
+    if one_text(mut db, "SELECT v FROM meta WHERE k = 'mode'")? != mode.Mode.name(m) { fail .WrongMode }
     if one_text(mut db, "SELECT v FROM meta WHERE k = 'magic'")? != "bloodpay-ledger" { fail .BadFormat }
     if one_int(mut db, "SELECT v FROM meta WHERE k = 'format'")?.to_u64() != FILE_FORMAT { fail .BadFormat }
 }
@@ -230,32 +237,40 @@ const PAGE: u64 = 500
 /// Fails with Locked if another process has it, and with a specific error, never a skip, if any
 /// saved row is damaged.
 pub fn Store.open(path: str, hash_key: [u8; 16]) -> Store needs { std.sys.Fs } fails { StoreError } {
-    Store.open_mode(path, hash_key, false)?
+    Store.open_inner(path, hash_key, false, .Test)?
+}
+
+/// Open for an explicit mode. A file belongs to ONE mode (recorded in its meta table); opening it
+/// under the other fails with WrongMode, and Live fails with LiveLocked before anything is touched.
+/// (`open` is this with Test.)
+pub fn Store.open_mode(path: str, hash_key: [u8; 16], m: mode.Mode) -> Store needs { std.sys.Fs } fails { StoreError } {
+    Store.open_inner(path, hash_key, false, m)?
 }
 
 /// NOT CRASH SAFE. Opens with synchronous=OFF so tools can build very large test files quickly
 /// (a durable commit costs a disk flush, about 4 ms here). A crash can lose acknowledged
 /// commands. Never use it for a real ledger; the crash and power-loss tests only use `open`.
 pub fn Store.open_unsafe_fast(path: str, hash_key: [u8; 16]) -> Store needs { std.sys.Fs } fails { StoreError } {
-    Store.open_mode(path, hash_key, true)?
+    Store.open_inner(path, hash_key, true, .Test)?
 }
 
-priv fn Store.open_mode(path: str, hash_key: [u8; 16], fast: bool) -> Store needs { std.sys.Fs } fails { StoreError } {
+priv fn Store.open_inner(path: str, hash_key: [u8; 16], fast: bool, m: mode.Mode) -> Store needs { std.sys.Fs } fails { StoreError } {
+    try { mode.Mode.require_unlocked(m)? } catch { mode.ModeError.LiveLocked => fail .LiveLocked }
     let db = try { bsqlite.Database.open_rw(path)? } catch { e => fail map_db(e) }
-    let ok = try { Store.start(mut db, hash_key, fast)? } catch { e => {
+    let ok = try { Store.start(mut db, hash_key, fast, m)? } catch { e => {
         bsqlite.Database.close(move db)
         fail e
     } }
     Store { db: move db, l: move ok.0, next_seq: ok.1, next_cmd: ok.2, chain: ok.3, failed: false }
 }
 
-priv fn Store.start(mut db: bsqlite.Database, hash_key: [u8; 16], fast: bool) -> (ledger.Ledger, u64, u64, [u8; 32]) needs { std.sys.Fs } fails { StoreError } {
+priv fn Store.start(mut db: bsqlite.Database, hash_key: [u8; 16], fast: bool, m: mode.Mode) -> (ledger.Ledger, u64, u64, [u8; 32]) needs { std.sys.Fs } fails { StoreError } {
     bsqlite.Database.set_busy_timeout(mut db, std.time.millis(0))
     configure(mut db, fast)?
-    init_schema(mut db)?
-    check_meta(mut db)?
+    init_schema(mut db, m)?
+    check_meta(mut db, m)?
     if one_text(mut db, "PRAGMA integrity_check")? != "ok" { fail .DbCorrupt }
-    let l = ledger.Ledger.new_streaming(hash_key)
+    let l = try { ledger.Ledger.new_streaming_with_mode(hash_key, m)? } catch { mode.ModeError.LiveLocked => fail .LiveLocked }
     let w = walk_start()
     let after: u64 = 0
     while true {

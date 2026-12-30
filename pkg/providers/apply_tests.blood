@@ -10,15 +10,15 @@ priv fn fresh(amount: i64) -> Payment {
 }
 
 priv fn ev(id: str, kind: EventKind, amount: i64, at: u64) -> Event {
-    Event { id: id.clone(), provider: "t", kind, payment_id: "pay_1", refund_id: "", dispute_id: "", amount, currency: inr(), occurred_at: at, code: "" }
+    Event { id: id.clone(), provider: "t", kind, payment_id: "pay_1", refund_id: "", dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
 }
 
 priv fn rev(id: str, rid: str, amount: i64, at: u64) -> Event {
-    Event { id: id.clone(), provider: "t", kind: .RefundSucceeded, payment_id: "pay_1", refund_id: rid.clone(), dispute_id: "", amount, currency: inr(), occurred_at: at, code: "" }
+    Event { id: id.clone(), provider: "t", kind: .RefundSucceeded, payment_id: "pay_1", refund_id: rid.clone(), dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
 }
 
 priv fn dev(id: str, kind: EventKind, did: str, amount: i64, at: u64) -> Event {
-    Event { id: id.clone(), provider: "t", kind, payment_id: "pay_1", refund_id: "", dispute_id: did.clone(), amount, currency: inr(), occurred_at: at, code: "" }
+    Event { id: id.clone(), provider: "t", kind, payment_id: "pay_1", refund_id: "", dispute_id: did.clone(), amount, currency: inr(), occurred_at: at, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
 }
 
 /// A payment that has been captured for `amount`.
@@ -82,7 +82,7 @@ test "apply: a second capture with a different amount is a conflict, not a secon
 
 test "apply: LATE SUCCESS: a failed payment the provider later confirms is applied AND flagged, never dropped" {
     let p = fresh(1000)
-    let f = Event { id: "e1", provider: "t", kind: .PaymentFailed, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 0, currency: inr(), occurred_at: 2, code: "upi_timeout" }
+    let f = Event { id: "e1", provider: "t", kind: .PaymentFailed, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 0, currency: inr(), occurred_at: 2, code: "upi_timeout" , attempt_id: "", reference: "", mode: mode.Mode.Test }
     assert Payment.apply(mut p, f) == Outcome.Applied
     assert p.state == .Failed && p.failure == "upi_timeout" && !p.late_success
     // the provider confirms success after all
@@ -182,10 +182,10 @@ test "apply: a refund before its capture waits (NeedsEarlier); on an unpaid canc
 
 test "apply: a failed refund is noted, but contradicts a refund we know succeeded" {
     let p = captured(1000)
-    let fail_ev = Event { id: "x1", provider: "t", kind: .RefundFailed, payment_id: "pay_1", refund_id: "rf9", dispute_id: "", amount: 100, currency: inr(), occurred_at: 5, code: "" }
+    let fail_ev = Event { id: "x1", provider: "t", kind: .RefundFailed, payment_id: "pay_1", refund_id: "rf9", dispute_id: "", amount: 100, currency: inr(), occurred_at: 5, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
     assert Payment.apply(mut p, fail_ev) == Outcome.Noted
     assert Payment.apply(mut p, rev("r1", "rf1", 100, 6)) == Outcome.Applied
-    let again = Event { id: "x2", provider: "t", kind: .RefundFailed, payment_id: "pay_1", refund_id: "rf1", dispute_id: "", amount: 100, currency: inr(), occurred_at: 7, code: "" }
+    let again = Event { id: "x2", provider: "t", kind: .RefundFailed, payment_id: "pay_1", refund_id: "rf1", dispute_id: "", amount: 100, currency: inr(), occurred_at: 7, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
     assert Payment.apply(mut p, again) == Outcome.Conflict { why: .RefundMismatch }
 }
 
@@ -233,11 +233,11 @@ test "apply: a won dispute frees the money again; unknown disputes wait" {
 test "apply: an event for another payment, provider or currency is a conflict and changes nothing" {
     let p = captured(1000)
     let snap = p.clone()
-    let other = Event { id: "x", provider: "t", kind: .PaymentCaptured, payment_id: "pay_2", refund_id: "", dispute_id: "", amount: 1000, currency: inr(), occurred_at: 9, code: "" }
+    let other = Event { id: "x", provider: "t", kind: .PaymentCaptured, payment_id: "pay_2", refund_id: "", dispute_id: "", amount: 1000, currency: inr(), occurred_at: 9, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
     assert Payment.apply(mut p, other) == Outcome.Conflict { why: .WrongPayment }
-    let prov = Event { id: "x", provider: "other", kind: .PaymentCaptured, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 1000, currency: inr(), occurred_at: 9, code: "" }
+    let prov = Event { id: "x", provider: "other", kind: .PaymentCaptured, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 1000, currency: inr(), occurred_at: 9, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
     assert Payment.apply(mut p, prov) == Outcome.Conflict { why: .WrongPayment }
-    let usd = Event { id: "x", provider: "t", kind: .PaymentCaptured, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 1000, currency: money.Currency.USD, occurred_at: 9, code: "" }
+    let usd = Event { id: "x", provider: "t", kind: .PaymentCaptured, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 1000, currency: money.Currency.USD, occurred_at: 9, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
     assert Payment.apply(mut p, usd) == Outcome.Conflict { why: .CurrencyMismatch }
     assert p == snap
 }
@@ -362,4 +362,95 @@ test "apply: random event streams, including invalid ones, never break the rules
             }
         }
     }
+}
+
+// ── attempts, duplicate payments, modes ──────────────────────────────────────
+
+priv fn aev(id: str, kind: EventKind, amount: i64, at: u64, attempt: str) -> Event {
+    Event { id: id.clone(), provider: "t", kind, payment_id: "pay_1", refund_id: "", dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: attempt.clone(), reference: "", mode: mode.Mode.Test }
+}
+
+priv fn arev(id: str, rid: str, amount: i64, at: u64, attempt: str) -> Event {
+    Event { id: id.clone(), provider: "t", kind: .RefundSucceeded, payment_id: "pay_1", refund_id: rid.clone(), dispute_id: "", amount, currency: inr(), occurred_at: at, code: "", attempt_id: attempt.clone(), reference: "", mode: mode.Mode.Test }
+}
+
+test "attempts: a retry (a NEW attempt succeeds after one failed) is an ordinary success, not a late success" {
+    let p = fresh(1000)
+    assert Payment.apply(mut p, aev("e1", .PaymentFailed, 0, 2, "att_1")) == Outcome.Applied
+    assert p.state == .Failed && p.failed_attempt == "att_1"
+    let o = Payment.apply(mut p, aev("e2", .PaymentCaptured, 1000, 5, "att_2"))
+    assert o == Outcome.Applied && !Outcome.needs_review(o)
+    assert p.state == .Captured && !p.late_success && p.attempt_id == "att_2"
+}
+
+test "attempts: the SAME attempt confirmed after it failed is a late success, flagged" {
+    let p = fresh(1000)
+    assert Payment.apply(mut p, aev("e1", .PaymentFailed, 0, 2, "att_1")) == Outcome.Applied
+    let o = Payment.apply(mut p, aev("e2", .PaymentCaptured, 1000, 9, "att_1"))
+    assert o == Outcome.LateSuccess && Outcome.needs_review(o)
+    assert p.late_success && p.attempt_id == "att_1"
+    // an attempt that is not reported on one side is treated as the same (cannot prove otherwise)
+    let q = fresh(1000)
+    assert Payment.apply(mut q, aev("e1", .PaymentFailed, 0, 2, "")) == Outcome.Applied
+    assert Payment.apply(mut q, aev("e2", .PaymentCaptured, 1000, 9, "att_9")) == Outcome.LateSuccess
+}
+
+test "duplicate payment: two attempts BOTH succeed: the second is recorded and flagged, never dropped" {
+    let p = fresh(1000)
+    assert Payment.apply(mut p, aev("e1", .PaymentCaptured, 1000, 3, "att_1")) == Outcome.Applied
+    let snap_captured = p.captured
+    let o = Payment.apply(mut p, aev("e2", .PaymentCaptured, 1000, 4, "att_2"))
+    assert o == Outcome.DuplicateSuccess && Outcome.needs_review(o)
+    assert p.duplicates.len() == 1 && p.duplicates[0].attempt_id == "att_2" && p.duplicates[0].captured && p.duplicates[0].amount == 1000
+    // the first success is untouched, and the extra money is tracked separately
+    assert p.captured == snap_captured && p.state == .Captured && p.attempt_id == "att_1"
+    assert Payment.duplicate_total(p) == 1000
+    // the same duplicate event again: nothing more
+    assert Payment.apply(mut p, aev("e2b", .PaymentCaptured, 1000, 4, "att_2")) == Outcome.Duplicate
+    assert p.duplicates.len() == 1
+    // a duplicate that was only authorized, then captured later
+    let q = fresh(1000)
+    Payment.apply(mut q, aev("a1", .PaymentCaptured, 1000, 3, "att_1"))
+    assert Payment.apply(mut q, aev("a2", .PaymentAuthorized, 1000, 4, "att_2")) == Outcome.DuplicateSuccess
+    assert !q.duplicates[0].captured && Payment.duplicate_total(q) == 0
+    assert Payment.apply(mut q, aev("a3", .PaymentCaptured, 1000, 5, "att_2")) == Outcome.DuplicateSuccess
+    assert q.duplicates[0].captured && q.duplicates.len() == 1
+}
+
+test "duplicate payment: refunding the duplicate comes off ITS attempt, not the first payment" {
+    let p = fresh(1000)
+    Payment.apply(mut p, aev("e1", .PaymentCaptured, 1000, 3, "att_1"))
+    Payment.apply(mut p, aev("e2", .PaymentCaptured, 1000, 4, "att_2"))
+    assert Payment.apply(mut p, arev("r1", "rf_dup", 1000, 5, "att_2")) == Outcome.Applied
+    assert Payment.refunded(p) == 0 && p.state == .Captured
+    assert p.duplicates[0].refunded == 1000 && Payment.duplicate_total(p) == 0
+    // the same refund again, and one over the duplicate's amount
+    assert Payment.apply(mut p, arev("r1b", "rf_dup", 1000, 6, "att_2")) == Outcome.Duplicate
+    assert Payment.apply(mut p, arev("r2", "rf_dup2", 1, 7, "att_2")) == Outcome.Conflict { why: .OverRefundable }
+    // a refund of the first payment still works normally
+    assert Payment.apply(mut p, arev("r3", "rf_1", 400, 8, "att_1")) == Outcome.Applied
+    assert Payment.refunded(p) == 400 && p.state == .PartiallyRefunded
+    // a refund naming an attempt we have never seen waits
+    assert Payment.apply(mut p, arev("r4", "rf_x", 10, 9, "att_9")) == Outcome.NeedsEarlier
+}
+
+test "mode: an event of the other mode is refused and changes nothing (test and live never mix)" {
+    let p = fresh(1000)
+    let live = Event { id: "e1", provider: "t", kind: .PaymentCaptured, payment_id: "pay_1", refund_id: "", dispute_id: "", amount: 1000, currency: inr(), occurred_at: 3, code: "", attempt_id: "", reference: "", mode: mode.Mode.Live }
+    let snap = p.clone()
+    assert Payment.apply(mut p, live) == Outcome.Conflict { why: .ModeMismatch }
+    assert p == snap
+    // a live payment cannot even be made while live is locked
+    assert (try { Payment.in_mode(fresh(1000), .Live)? }) is .Err(mode.ModeError.LiveLocked)
+    assert (try { Payment.in_mode(fresh(1000), .Test)? }) is .Ok(_)
+}
+
+test "idempotency keys carry their age" {
+    let k = new_key(1000000, "abc")
+    assert k == "bp1.1000000.abc"
+    assert key_age(k, 1000000 + 3600) == .Some(3600)
+    assert key_age(k, 999999) == .Some(0)
+    assert key_age("not-ours", 5) is .None
+    assert key_age("bp1.xyz.abc", 5) is .None
+    assert key_age("bp1.5", 5) is .None
 }

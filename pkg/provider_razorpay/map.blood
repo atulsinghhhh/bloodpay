@@ -1,0 +1,174 @@
+namespace provider_razorpay
+
+// Razorpay objects -> our shared types.
+//
+// ONE Razorpay ORDER (order_...) = ONE Payment of ours. A customer's tries are `pay_...` payments under
+// the order (any number; the order can become paid only once). Razorpay does not let a server create a
+// payment (the customer pays in Checkout), so `create_payment` creates the ORDER: our Payment's `id` is
+// the order id and `attempt_id` is the pay_ id of the attempt that succeeded.
+//   no payments yet                       -> created
+//   a payment `created` (in progress)      -> pending
+//   a payment `authorized`                 -> authorized
+//   a payment `captured` (or `refunded`)   -> captured (refunded when refunded in full)
+//   only `failed` payments                 -> failed (the attempt failed; a new attempt may still succeed)
+//   a SECOND captured payment              -> recorded in `duplicates` (the customer paid twice)
+// Unknown order or payment statuses are errors (Unparseable), never guessed.
+
+pub const NS: u64 = 1000000000
+
+priv fn bad(write: bool, code: str, msg: str) -> providers.ProviderError {
+    providers.ProviderError.new(.Unparseable, if write { providers.Certainty.Unknown } else { providers.Certainty.NothingCreated }, code, msg)
+}
+
+/// INR and USD only.
+pub fn currency_of(code: str, write: bool) -> money.Currency fails { providers.ProviderError } {
+    let up = code.upper()
+    if up == "INR" { return money.Currency.INR }
+    if up == "USD" { return money.Currency.USD }
+    fail bad(write, "unsupported_currency", "currency ${code} is not supported (INR and USD only)")
+}
+
+pub fn currency_param(c: money.Currency) -> str fails { providers.ProviderError } {
+    if c == money.Currency.INR { return "INR" }
+    if c == money.Currency.USD { return "USD" }
+    fail providers.ProviderError.new(.Unsupported, .NothingCreated, "unsupported_currency", "only INR and USD are supported")
+}
+
+priv fn soft(c: std.json.Cursor, key: str) -> str {
+    match try { provider_http.jstr(c, key, false)? } {
+        .Ok(v) => v ?? ""
+        .Err(_) => ""
+    }
+}
+
+priv fn note_ref(c: std.json.Cursor) -> str {
+    match try { provider_http.jobj(c, "notes", false)? } {
+        .Ok(n) => match n { .Some(x) => soft(x, "bp_reference"), .None => "" }
+        .Err(_) => ""
+    }
+}
+
+/// What a payment's `status` means for us. Unknown: an error.
+pub fn pay_rank(status: str, write: bool) -> u64 fails { providers.ProviderError } {
+    if status == "created" { return 1 }
+    if status == "failed" { return 2 }
+    if status == "authorized" { return 3 }
+    if status == "captured" { return 4 }
+    if status == "refunded" { return 5 }
+    fail bad(write, "unrecognized_status", "unrecognized payment status '${status}'")
+}
+
+/// The order plus its payment entities (each raw JSON) as one Payment.
+pub fn payment_of(order: std.json.Cursor, pays: Vec<Vec<u8>>, cfg: Config, write: bool) -> providers.Payment fails { providers.ProviderError } {
+    let id = provider_http.jstr(order, "id", write)? ?? ""
+    if id.len() == 0 { fail bad(write, "missing_id", "order without an id") }
+    let amount = provider_http.ji64(order, "amount", write)? ?? 0
+    if amount <= 0 { fail bad(write, "missing_amount", "order without an amount") }
+    let cur = currency_of(provider_http.jstr(order, "currency", write)? ?? "", write)?
+    let ostatus = provider_http.jstr(order, "status", write)? ?? ""
+    if ostatus != "created" && ostatus != "attempted" && ostatus != "paid" { fail bad(write, "unrecognized_status", "unrecognized order status '${ostatus}'") }
+    let receipt = provider_http.jstr(order, "receipt", write)? ?? ""
+    let reference = if receipt.len() > 0 { receipt } else { note_ref(order) }
+    let created = (provider_http.ji64(order, "created_at", write)? ?? 0).to_u64() * NS
+    let p = providers.Payment.new(id, "razorpay", reference, cur, amount, .Other, true, created)
+    p.mode = cfg.mode
+    let best: u64 = 0
+    let captured_seen = false
+    let last_failed = ""
+    let last_failed_code = ""
+    let have_pending = false
+    for raw in pays {
+        let pc = provider_http.json_object(raw.view_of(), write)?
+        let st = provider_http.jstr(pc, "status", write)? ?? ""
+        let rank = pay_rank(st, write)?
+        let pid = provider_http.jstr(pc, "id", write)? ?? ""
+        let pam = provider_http.ji64(pc, "amount", write)? ?? 0
+        if rank == 4 || rank == 5 {
+            if !captured_seen {
+                captured_seen = true
+                best = rank
+                p.attempt_id = pid.clone()
+                p.captured = pam
+                p.authorized = pam
+                p.state = .Captured
+            } else {
+                // a SECOND successful attempt: the customer paid twice
+                p.duplicates.push(providers.DupSuccess { attempt_id: pid.clone(), amount: pam, captured: true, refunded: 0, at: 0 })
+            }
+        } else if rank == 3 && !captured_seen {
+            if best < 3 {
+                best = 3
+                p.attempt_id = pid.clone()
+                p.authorized = pam
+                p.state = .Authorized
+            }
+        } else if rank == 2 {
+            last_failed = pid.clone()
+            last_failed_code = provider_http.jstr(pc, "error_code", write)? ?? ""
+        } else if rank == 1 {
+            have_pending = true
+        }
+    }
+    if best == 0 {
+        if have_pending { p.state = .Pending }
+        else if last_failed.len() > 0 {
+            p.state = .Failed
+            p.failure = last_failed_code.clone()
+            p.failed_attempt = last_failed.clone()
+        }
+    }
+    p.updated_at = p.created_at
+    p
+}
+
+pub fn refund_state(status: str, write: bool) -> providers.RefundState fails { providers.ProviderError } {
+    if status == "processed" { return .Succeeded }
+    if status == "pending" { return .Pending }
+    if status == "failed" { return .Failed }
+    fail bad(write, "unrecognized_status", "unrecognized refund status '${status}'")
+}
+
+pub fn refund_of(c: std.json.Cursor, write: bool) -> providers.Refund fails { providers.ProviderError } {
+    let id = provider_http.jstr(c, "id", write)? ?? ""
+    if id.len() == 0 { fail bad(write, "missing_id", "refund without an id") }
+    providers.Refund {
+        id, payment_id: provider_http.jstr(c, "payment_id", write)? ?? "", reference: provider_http.jstr(c, "receipt", write)? ?? ""
+        amount: provider_http.ji64(c, "amount", write)? ?? 0
+        state: refund_state(provider_http.jstr(c, "status", write)? ?? "", write)?
+        created_at: (provider_http.ji64(c, "created_at", write)? ?? 0).to_u64() * NS
+    }
+}
+
+pub fn link_of(c: std.json.Cursor, write: bool) -> providers.Checkout fails { providers.ProviderError } {
+    let id = provider_http.jstr(c, "id", write)? ?? ""
+    let url = provider_http.jstr(c, "short_url", write)? ?? ""
+    if id.len() == 0 || url.len() == 0 { fail bad(write, "missing_field", "payment link without an id or short_url") }
+    providers.Checkout {
+        id, url, reference: provider_http.jstr(c, "reference_id", write)? ?? ""
+        amount: provider_http.ji64(c, "amount", write)? ?? 0
+        currency: currency_of(provider_http.jstr(c, "currency", write)? ?? "", write)?
+        expires_at: (provider_http.ji64(c, "expire_by", write)? ?? 0).to_u64() * NS
+    }
+}
+
+/// A Razorpay error body -> our error. Razorpay's error text is shown (no secrets), cut to 200 bytes.
+pub fn error_of(status: u16, body: [u8], write: bool) -> providers.ProviderError {
+    let fallback = providers.ProviderError.new(.InvalidRequest, .NothingCreated, "http_${status}", "the provider refused the request")
+    let root = try { provider_http.json_object(body, write)? }
+    let r = match root { .Ok(x) => x, .Err(_) => return fallback }
+    let eo = try { provider_http.jobj(r, "error", write)? }
+    let e = match eo { .Ok(x) => x, .Err(_) => return fallback }
+    let .Some(err) = e else { return fallback }
+    let code = soft(err, "code")
+    let desc = soft(err, "description")
+    let short = if desc.len() > 200 { desc[0..200].clone() } else { desc.clone() }
+    let d = desc.lower()
+    if d.contains("duplicate") { return providers.ProviderError.new(.DuplicateKeyDifferentInput, .NothingCreated, "duplicate_request", short) }
+    if d.contains("greater than amount captured") || d.contains("greater than") || d.contains("must be equal") { return providers.ProviderError.new(.InvalidRequest, .NothingCreated, code, short) }
+    if d.contains("already been fully refunded") || d.contains("fully refunded already") || d.contains("not in captured") || d.contains("captured state") || d.contains("already captured") || d.contains("not authorized") || d.contains("authorized") && d.contains("capture") {
+        return providers.ProviderError.new(.InvalidState, .NothingCreated, code, short)
+    }
+    if code == "BAD_REQUEST_ERROR" { return providers.ProviderError.new(.InvalidRequest, .NothingCreated, code, short) }
+    if code == "GATEWAY_ERROR" || code == "SERVER_ERROR" { return providers.ProviderError.new(.Unavailable, if write { providers.Certainty.Unknown } else { providers.Certainty.NothingCreated }, code, short) }
+    providers.ProviderError.new(.InvalidRequest, .NothingCreated, if code.len() > 0 { code } else { "invalid_request" }, short)
+}

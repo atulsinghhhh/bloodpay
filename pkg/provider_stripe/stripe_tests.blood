@@ -1,0 +1,232 @@
+namespace provider_stripe
+
+// Stripe client tests: replayed DOCUMENTED-SHAPE responses (see fixtures.blood), no network, no key.
+// The key below is a canary: tests also prove it never appears in any error or description.
+
+priv const KEY: str = "sk_test_CANARY51HabcdefXYZ0123456789"
+priv const WHSEC: str = "whsec_testsecret0123456789"
+priv const H: str = "https://api.stripe.com"
+
+priv fn cfg() -> Config fails { ConfigError } {
+    Config.with_urls(Config.with_webhook_secret(Config.test(KEY)?, WHSEC)?, "https://shop.example/ok", "https://shop.example/cancel")?
+}
+
+priv fn ex(method: str, path: str, status: u16, body: str) -> provider_http.Exchange {
+    provider_http.Exchange.ok(method, "${H}${path}", status, body)
+}
+
+priv fn creq(reference: str, amount: i64, auto: bool) -> providers.CreateRequest {
+    providers.CreateRequest { reference: reference.clone(), amount, currency: money.Currency.INR, method: providers.Method.Card, auto_capture: auto, description: "" }
+}
+
+priv fn header(s: provider_http.Sent, name: str) -> str {
+    for h in s.headers { if h.name == name { return h.value.clone() } }
+    "<none>"
+}
+
+priv fn err_of(r: Result<providers.Payment, providers.ProviderError>) -> providers.ProviderError {
+    match r {
+        .Ok(_) => providers.ProviderError.new(.Declined, .NothingCreated, "expected an error", "")
+        .Err(e) => e.clone()
+    }
+}
+
+// ── configuration: test mode only ────────────────────────────────────────────
+
+test "config: live keys are refused by name, live mode is locked, only test keys are accepted" {
+    assert (try { Config.test("sk_live_51Habcdefghijklmnop")? }) is .Err(ConfigError.LiveKey)
+    assert (try { Config.test("rk_live_51Habcdefghijklmnop")? }) is .Err(ConfigError.LiveKey)
+    assert (try { Config.test("pk_test_51Habcdefghijklmnop")? }) is .Err(ConfigError.NotATestKey)
+    assert (try { Config.test("")? }) is .Err(ConfigError.Malformed)
+    assert (try { Config.test("sk_test_51Habcdefghijklmnop")? }) is .Ok(_)
+    assert (try { Config.test("rk_test_51Habcdefghijklmnop")? }) is .Ok(_)
+    assert (try { Config.for_mode("sk_test_51Habcdefghijklmnop", .Live)? }) is .Err(ConfigError.LiveLocked)
+    // even a LIVE-looking key in Live mode reports the lock first: nothing about live is reachable
+    assert (try { Config.for_mode("sk_live_51Habcdefghijklmnop", .Live)? }) is .Err(ConfigError.LiveLocked)
+    let c = Config.test("sk_test_51Habcdefghijklmnop")?
+    assert (try { Config.with_webhook_secret(c, "sk_test_51Habcdefghijklmnop")? }) is .Err(ConfigError.BadWebhookSecret)
+    assert (try { Config.with_webhook_secret(c, "")? }) is .Err(ConfigError.BadWebhookSecret)
+    assert (try { Config.with_urls(c, "http://shop.example/ok", "https://shop.example/c")? }) is .Err(ConfigError.BadUrl)
+    assert (try { Config.with_urls(c, "https://shop.example/ok y", "https://shop.example/c")? }) is .Err(ConfigError.BadUrl)
+    assert c.mode == mode.Mode.Test
+    assert API_VERSION == "2026-12-16.endive"
+}
+
+// ── operations ───────────────────────────────────────────────────────────────
+
+test "create_payment: builds the documented request, maps the answer, attaches the credential only at the transport" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "n1")
+        provide { provider_http.Replay([ex("POST", "/v1/payment_intents", 200, pi_created())]) } {
+            provide { Stripe(cfg()?) } {
+                let p = providers.Provider.create_payment(key, creq("ORD-1", 1000, true))?
+                assert p.id == "pi_3Documented1" && p.provider == "stripe" && p.reference == "ORD-1"
+                assert p.state == .Created && p.amount == 1000 && p.currency == money.Currency.INR
+                assert p.auto_capture && p.mode == mode.Mode.Test && p.created_at == 1700000000 * 1000000000
+            }
+            let sent = provider_http.HttpTap.sent()
+            assert sent.len() == 1
+            assert sent[0].method == "POST" && sent[0].url == "${H}/v1/payment_intents"
+            assert sent[0].auth == "Bearer ${KEY}"
+            assert header(sent[0], "idempotency-key") == key
+            assert header(sent[0], "stripe-version") == "2026-12-16.endive"
+            assert header(sent[0], "content-type") == "application/x-www-form-urlencoded"
+            assert sent[0].body == "amount=1000&currency=inr&capture_method=automatic&automatic_payment_methods%5Benabled%5D=true&metadata%5Bbp_reference%5D=ORD-1"
+            // the credential is never in the headers list
+            for h in sent[0].headers { assert !h.value.contains("CANARY") }
+        }
+    }
+}
+
+test "create_payment: authorize-only, a description, bad input refused BEFORE anything is sent" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "n2")
+        provide { provider_http.Replay([ex("POST", "/v1/payment_intents", 200, pi_manual_created())]) } {
+            provide { Stripe(cfg()?) } {
+                let r = providers.CreateRequest { reference: "ORD-2", amount: 1000, currency: money.Currency.INR, method: providers.Method.Upi, auto_capture: false, description: "Order 2 & more" }
+                let p = providers.Provider.create_payment(key, r)?
+                assert !p.auto_capture && p.reference == "ORD-2"
+                for bad in [creq("", 1000, true), creq("ORD", 0, true), creq("ORD", -5, true), creq("ORD", 100000000000, true), creq("x".repeat(201), 100, true)] {
+                    let e = err_of(try { providers.Provider.create_payment(key, bad)? })
+                    assert e.kind == .InvalidRequest && e.certainty == .NothingCreated
+                }
+                // only INR and USD: anything else is Unsupported
+                let eur = providers.CreateRequest { reference: "ORD", amount: 100, currency: money.Currency.EUR, method: providers.Method.Card, auto_capture: true, description: "" }
+                let e2 = err_of(try { providers.Provider.create_payment(key, eur)? })
+                assert e2.kind == .Unsupported && e2.certainty == .NothingCreated
+            }
+            let sent = provider_http.HttpTap.sent()
+            assert sent.len() == 1
+            assert sent[0].body.contains("capture_method=manual") && sent[0].body.contains("description=Order%202%20%26%20more")
+        }
+    }
+}
+
+test "get_payment: states map as documented, a captured one also lists its succeeded refunds, bad ids never reach the network" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        provide { provider_http.Replay([
+            ex("GET", "/v1/payment_intents/pi_3Documented1", 200, pi_succeeded())
+            ex("GET", "/v1/refunds?payment_intent=pi_3Documented1&limit=100", 200, refund_list())
+            ex("GET", "/v1/payment_intents/pi_3Documented2", 200, pi_authorized())
+            ex("GET", "/v1/payment_intents/pi_3Documented3", 200, pi_failed_attempt())
+            ex("GET", "/v1/payment_intents/pi_3Documented2", 200, pi_canceled())
+        ]) } {
+            provide { Stripe(cfg()?) } {
+                let a = providers.Provider.get_payment("pi_3Documented1")?
+                assert a.state == .PartiallyRefunded && a.captured == 1000 && providers.Payment.refunded(a) == 300
+                assert a.refunds.len() == 1 && a.refunds[0].reference == "RF-1"
+                let b = providers.Provider.get_payment("pi_3Documented2")?
+                assert b.state == .Authorized && b.authorized == 1000 && b.captured == 0 && b.attempt_id == "ch_3Documented2"
+                let c = providers.Provider.get_payment("pi_3Documented3")?
+                assert c.state == .Failed && c.failure == "card_declined" && c.failed_attempt == "ch_3Failed3"
+                assert providers.Provider.get_payment("pi_3Documented2")?.state == .Cancelled
+                for bad in ["", "pi_1/../../v1/customers", "pi_1?x=1", "pi 1", "pi_1\n", "a".repeat(300)] {
+                    let e = err_of(try { providers.Provider.get_payment(bad)? })
+                    assert e.kind == .InvalidRequest
+                }
+            }
+            assert provider_http.HttpTap.sent().len() == 5
+        }
+    }
+}
+
+test "capture, cancel and refund send the documented requests with the SAME key every time" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let k1 = providers.new_key(1700000000, "cap")
+        let k2 = providers.new_key(1700000000, "can")
+        let k3 = providers.new_key(1700000000, "ref")
+        provide { provider_http.Replay([
+            ex("POST", "/v1/payment_intents/pi_3Documented2/capture", 200, pi_captured_partial())
+            ex("POST", "/v1/payment_intents/pi_3Documented2/cancel", 200, pi_canceled())
+            ex("POST", "/v1/refunds", 200, refund_succeeded())
+            ex("POST", "/v1/refunds", 200, refund_pending())
+        ]) } {
+            provide { Stripe(cfg()?) } {
+                let c = providers.Provider.capture(k1, "pi_3Documented2", 700)?
+                assert c.state == .Captured && c.captured == 700 && c.authorized == 700
+                let x = providers.Provider.cancel(k2, "pi_3Documented2")?
+                assert x.state == .Cancelled
+                let r = providers.Provider.refund(k3, "pi_3Documented1", providers.RefundRequest { reference: "RF-1", amount: 300 })?
+                assert r.id == "re_3Documented1" && r.state == .Succeeded && r.amount == 300 && r.payment_id == "pi_3Documented1" && r.reference == "RF-1"
+                let r2 = providers.Provider.refund(providers.new_key(1700000000, "ref2"), "pi_3Documented1", providers.RefundRequest { reference: "RF-2", amount: 200 })?
+                assert r2.state == .Pending
+            }
+            let s = provider_http.HttpTap.sent()
+            assert s[0].body == "amount_to_capture=700" && header(s[0], "idempotency-key") == k1
+            assert s[1].body == "cancellation_reason=requested_by_customer" && header(s[1], "idempotency-key") == k2
+            assert s[2].body == "payment_intent=pi_3Documented1&amount=300&metadata%5Bbp_reference%5D=RF-1" && header(s[2], "idempotency-key") == k3
+        }
+    }
+}
+
+test "Stripe errors map to ours: declines keep the created object, state errors, amounts, unknown ids, key reuse" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "e")
+        provide { provider_http.Replay([
+            ex("POST", "/v1/payment_intents/pi_x/capture", 400, error_unexpected_state())
+            ex("POST", "/v1/payment_intents/pi_x/cancel", 400, error_unexpected_state())
+            ex("POST", "/v1/payment_intents", 400, error_idempotency())
+            ex("GET", "/v1/payment_intents/pi_nope", 404, error_missing())
+            ex("POST", "/v1/payment_intents/pi_x/capture", 402, error_card_declined())
+            ex("POST", "/v1/payment_intents/pi_x/capture", 402, error_insufficient_funds())
+            ex("POST", "/v1/refunds", 400, error_amount_too_large())
+        ]) } {
+            provide { Stripe(cfg()?) } {
+                let e1 = err_of(try { providers.Provider.capture(key, "pi_x", 100)? })
+                assert e1.kind == .InvalidState && e1.certainty == .NothingCreated && e1.code == "payment_intent_unexpected_state"
+                let e2 = err_of(try { providers.Provider.cancel(key, "pi_x")? })
+                assert e2.kind == .InvalidState
+                let e3 = err_of(try { providers.Provider.create_payment(key, creq("ORD-1", 1000, true))? })
+                assert e3.kind == .DuplicateKeyDifferentInput && e3.certainty == .NothingCreated
+                let e4 = err_of(try { providers.Provider.get_payment("pi_nope")? })
+                assert e4.kind == .NotFound
+                let e5 = err_of(try { providers.Provider.capture(key, "pi_x", 100)? })
+                assert e5.kind == .Declined && e5.certainty == .ObjectCreated
+                let e6 = err_of(try { providers.Provider.capture(key, "pi_x", 100)? })
+                assert e6.kind == .InsufficientFunds && e6.certainty == .ObjectCreated
+                match try { providers.Provider.refund(key, "pi_1", providers.RefundRequest { reference: "R", amount: 99999 })? } {
+                    .Ok(_) => assert false
+                    .Err(e) => assert e.kind == .InvalidRequest && e.certainty == .NothingCreated && e.code == "amount_too_large"
+                }
+            }
+        }
+    }
+}
+
+test "checkout: the documented Checkout Session request carries our reference everywhere it can, and bounds the expiry" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick()
+        let key = providers.new_key(1700000000, "co")
+        provide { provider_http.Replay([ex("POST", "/v1/checkout/sessions", 200, checkout_session())]) } {
+            provide { Stripe(cfg()?) } {
+                let r = providers.CheckoutRequest { reference: "ORD-9", amount: 2500, currency: money.Currency.INR, description: "Shirt", expires_in: 3600 }
+                let c = providers.Provider.create_checkout(key, r)?
+                assert c.id == "cs_test_Documented1" && c.reference == "ORD-9" && c.amount == 2500 && c.url.starts_with("https://checkout.stripe.com/")
+                assert c.expires_at == 1700003600 * 1000000000
+                for bad in [1799u64, 86401, 0] {
+                    let e = err_of2(try { providers.Provider.create_checkout(key, providers.CheckoutRequest { reference: "ORD-9", amount: 2500, currency: money.Currency.INR, description: "", expires_in: bad })? })
+                    assert e.kind == .InvalidRequest && e.certainty == .NothingCreated
+                }
+            }
+            let b = provider_http.HttpTap.sent()[0].body
+            assert b.contains("client_reference_id=ORD-9") && b.contains("payment_intent_data%5Bmetadata%5D%5Bbp_reference%5D=ORD-9") && b.contains("mode=payment")
+            assert b.contains("line_items%5B0%5D%5Bprice_data%5D%5Bunit_amount%5D=2500") && b.contains("success_url=https%3A%2F%2Fshop.example%2Fok")
+            assert provider_http.HttpTap.sent().len() == 1
+        }
+    }
+}
+
+priv fn err_of2(r: Result<providers.Checkout, providers.ProviderError>) -> providers.ProviderError {
+    match r {
+        .Ok(_) => providers.ProviderError.new(.Declined, .NothingCreated, "expected an error", "")
+        .Err(e) => e.clone()
+    }
+}
+
+// ── lookup by our reference ──────────────────────────────────────────────────
+

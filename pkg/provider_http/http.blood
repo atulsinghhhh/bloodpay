@@ -1,0 +1,177 @@
+namespace provider_http
+
+// One request/response shape for every provider, and what can go wrong on the wire.
+//
+// A KEY RULE for money: whether a failed call may have changed anything on the provider's side.
+//   NotSent   the request provably never left (bad URL, host not allowed, DNS, connect, a TLS
+//             certificate failure): nothing was created.
+//   Unknown   it may have reached the provider (a timeout after sending, a connection reset, a
+//             response we could not finish reading): the outcome is UNKNOWN, never "nothing happened".
+//   Redirect  the provider answered with a redirect. It is NEVER followed: a redirect to another host
+//             could carry our API key there.
+
+/// A request. `headers` never hold secrets: the Authorization value is in `auth` (redacted) and is
+/// attached by the transport at the last moment. There is deliberately no `Show` for this type.
+pub struct HttpRequest {
+    /// "GET", "POST" or "DELETE"
+    method: str
+    /// Full https URL; the host must be on the transport's allow-list.
+    url: str
+    headers: Vec<providers.Header>
+    body: Vec<u8>
+    auth: Option<std.Redacted<str>>
+}
+
+/// What may be printed about a request: never headers, body or auth.
+pub fn HttpRequest.describe(r: HttpRequest) -> str { "${r.method} ${r.url}" }
+
+@derive(Eq, Show)
+pub struct HttpResponse { status: u16, headers: Vec<providers.Header>, body: Vec<u8> }
+
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    for h in r.headers { if h.name.lower() == name.lower() { return .Some(h.value.clone()) } }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum TransportError {
+    NotSent { why: str }
+    Unknown { why: str }
+    Redirect { to: str }
+    TooLarge
+}
+
+pub service Http {
+    fn send(req: HttpRequest) -> HttpResponse fails { TransportError }
+}
+
+// ── URL allow-list ───────────────────────────────────────────────────────────
+
+/// Why a URL may not be used, or None if it is fine: https only, no user-info, no spaces or control
+/// characters, an exact host from the allow-list (case-insensitive), port absent or 443, a path.
+pub fn url_problem(url: str, hosts: [str]) -> Option<str> {
+    if !url.starts_with("https://") { return .Some("not https") }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32 || b == 127 { return .Some("control or space character in the URL") }
+    }
+    let rest = url[8..url.len()].clone()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == 47 || b == 63 || b == 35 { end = i; break }
+    }
+    let authority = rest[0..end].clone()
+    for i in 0..authority.len() { if authority.byte(i) == 64 { return .Some("user-info in the URL") } }
+    let host = authority.clone()
+    let colon = std.text.split(authority, ":")
+    if colon.len() == 2 {
+        if colon[1] != "443" { return .Some("port other than 443") }
+        host = colon[0].clone()
+    } else if colon.len() > 2 { return .Some("malformed host") }
+    let ok = false
+    for h in hosts { if h.lower() == host.lower() { ok = true } }
+    if !ok { return .Some("host ${host} is not on the allow-list") }
+    if end >= rest.len() || rest.byte(end) != 47 { return .Some("no path") }
+    .None
+}
+
+// ── mapping a status to a provider error ─────────────────────────────────────
+
+/// What a non-success status means for MONEY. `write` is true for calls that change something.
+///   401/403 AuthFailed, 404 NotFound, 409 InProgress (another request with the same key is still running),
+///   429 RateLimited (the provider refused before processing: nothing happened),
+///   5xx on a WRITE is UNKNOWN (the provider may have acted before failing), on a read NothingCreated.
+/// 2xx returns None. Any other 4xx is left to the provider's own error mapping (None here is NOT success:
+/// the caller checks `status` too).
+pub fn classify_status(status: u16, write: bool) -> Option<providers.ProviderError> {
+    if status >= 200 && status < 300 { return .None }
+    if status == 401 || status == 403 { return .Some(providers.ProviderError.new(.AuthFailed, .NothingCreated, "http_${status}", "the provider refused our credentials")) }
+    if status == 404 { return .Some(providers.ProviderError.new(.NotFound, .NothingCreated, "http_404", "not found")) }
+    if status == 409 { return .Some(providers.ProviderError.new(.InProgress, .Unknown, "http_409", "another request with this key is still running; retry the same key later")) }
+    if status == 429 { return .Some(providers.ProviderError.new(.RateLimited, .NothingCreated, "http_429", "rate limited; the request was not processed")) }
+    if status >= 500 && status < 600 {
+        if write { return .Some(providers.ProviderError.new(.Unavailable, .Unknown, "http_${status}", "server error on a write: the outcome is unknown")) }
+        return .Some(providers.ProviderError.new(.Unavailable, .NothingCreated, "http_${status}", "server error on a read"))
+    }
+    if status >= 300 && status < 400 { return .Some(providers.ProviderError.new(.Unavailable, .NothingCreated, "http_${status}", "unexpected redirect")) }
+    .None
+}
+
+/// A failed transport call as a provider error: NotSent is NothingCreated, Unknown is Unknown (always,
+/// for writes AND reads: a read creates nothing either way, but the same rule keeps callers simple).
+pub fn transport_error(e: TransportError, write: bool) -> providers.ProviderError {
+    match e {
+        .NotSent { why } => providers.ProviderError.new(.Unavailable, .NothingCreated, "not_sent", why)
+        .Unknown { why } => providers.ProviderError.new(.Timeout, if write { providers.Certainty.Unknown } else { providers.Certainty.NothingCreated }, "no_answer", why)
+        .Redirect { to } => providers.ProviderError.new(.Unavailable, .NothingCreated, "redirect_refused", "refused a redirect to another location")
+        .TooLarge => providers.ProviderError.new(.Unparseable, if write { providers.Certainty.Unknown } else { providers.Certainty.NothingCreated }, "too_large", "the response was larger than allowed")
+    }
+}
+
+// ── retries ──────────────────────────────────────────────────────────────────
+
+/// Retry policy. Only SAFE retries happen: a 429 (the provider did not process it) always; a 5xx or
+/// a lost answer only when `retry_unknown` is true, i.e. the request carries an idempotency key the
+/// provider honours, or it is a read. Retries reuse the SAME request, so the same key.
+@derive(Copy)
+pub struct Retry { max_attempts: u64, base_ms: u64, cap_ms: u64 }
+
+pub fn Retry.standard() -> Retry { Retry { max_attempts: 4, base_ms: 500, cap_ms: 30000 } }
+
+/// Delay before retry number `attempt` (1-based): exponential from `base_ms`, capped; a provider's
+/// `Retry-After` (seconds) is honoured but also capped.
+pub fn backoff_ms(r: Retry, attempt: u64, retry_after_secs: Option<u64>) -> u64 {
+    let d = r.base_ms
+    let i: u64 = 1
+    while i < attempt && d < r.cap_ms {
+        d = d * 2
+        i += 1
+    }
+    if d > r.cap_ms { d = r.cap_ms }
+    if retry_after_secs is .Some(s) {
+        let ms = s * 1000
+        if ms > d { d = ms }
+        if d > r.cap_ms { d = r.cap_ms }
+    }
+    d
+}
+
+/// Send, retrying safely. Returns the last response, or the last transport error.
+pub fn send_retrying(req: HttpRequest, r: Retry, retry_unknown: bool) -> HttpResponse needs { Http, std.sys.Clock } fails { TransportError } {
+    let attempt: u64 = 1
+    while true {
+        let res = try { Http.send(req)? }
+        let again = false
+        let wait: u64 = 0
+        match res {
+            .Ok(resp) => {
+                if attempt < r.max_attempts && (resp.status == 429 || (retry_unknown && resp.status >= 500 && resp.status < 600)) {
+                    again = true
+                    let ra = HttpResponse.header(resp, "retry-after")
+                    let secs: Option<u64> = if ra is .Some(t) { try { Option.Some(std.text.parse_u64(t)?) } catch {
+                        std.Malformed { .. } => Option.None
+                        std.Overflow { .. } => Option.None
+                    } } else { .None }
+                    wait = backoff_ms(r, attempt, secs)
+                } else {
+                    return resp
+                }
+            }
+            .Err(e) => {
+                let unknown = e is .Unknown { .. }
+                if attempt < r.max_attempts && unknown && retry_unknown {
+                    again = true
+                    wait = backoff_ms(r, attempt, .None)
+                } else {
+                    fail e
+                }
+            }
+        }
+        if again {
+            std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+            attempt += 1
+        }
+    }
+    fail TransportError.Unknown { why: "unreachable" }
+}
