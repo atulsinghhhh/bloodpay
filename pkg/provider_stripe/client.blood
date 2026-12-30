@@ -106,9 +106,9 @@ pub layer Stripe(cfg: Config): providers.Provider needs { provider_http.Http, st
     fn name() -> str { "stripe" }
 
     fn capabilities() -> providers.Capabilities {
-        // server_side_payments is false: this client creates the PaymentIntent; the customer completes it
-        // (confirming with a payment method server-side is a later addition).
-        providers.Capabilities { create: .Native, capture: .Native, cancel: .Native, refund: .Native, checkout: .Native, partial_capture: true, server_side_payments: false }
+        // server_side_payments is true only when a Stripe TEST PaymentMethod is configured (create + confirm
+        // server-side); otherwise the client creates the PaymentIntent and the customer completes it.
+        providers.Capabilities { create: .Native, capture: .Native, cancel: .Native, refund: .Native, checkout: .Native, partial_capture: true, server_side_payments: cfg.test_payment_method.len() > 0 }
     }
 
     fn create_payment(key: str, req: providers.CreateRequest) -> providers.Payment fails { providers.ProviderError } {
@@ -124,6 +124,12 @@ pub layer Stripe(cfg: Config): providers.Provider needs { provider_http.Http, st
             ("metadata[bp_reference]", req.reference.clone())
         ].to_vec()
         if req.description.len() > 0 { pairs.push(("description", req.description.clone())) }
+        if cfg.test_payment_method.len() > 0 {
+            // create AND confirm server-side with a Stripe test PaymentMethod; no return URL is needed with allow_redirects=never
+            pairs.push(("payment_method", cfg.test_payment_method.clone()))
+            pairs.push(("confirm", "true"))
+            pairs.push(("automatic_payment_methods[allow_redirects]", "never"))
+        }
         let resp = call(cfg, "POST", "/v1/payment_intents", provider_http.form(pairs), .Some(key.clone()))?
         payment_of(ok_object(resp, true)?, cfg, true)?
     }

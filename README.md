@@ -4,16 +4,18 @@
 
 BloodPay is a payments toolkit for the [Blood](https://github.com/anomalyco/blood) language: exact money arithmetic, a double-entry ledger that survives crashes, a provider interface, and a payment simulator you can break on purpose. The long-term vision (billing, invoices, reconciliation, a server and dashboard) is in [SPEC.md](SPEC.md). Only the foundation is built so far.
 
+> **The Razorpay and Stripe clients are verified OFFLINE ONLY.** They are tested against hand-written samples of the providers' documented request and response shapes (no key, no network). They have **never been run against either provider's test mode**, and no real provider response has been recorded yet. The only real traffic so far is a no-credentials request that gets HTTP 401 over verified TLS (`blood run livecheck.main -- probe`). A first live test-mode run (`blood run livecheck.main -- razorpay` / `stripe`, needs test keys, see [docs/provider-test-keys.md](docs/provider-test-keys.md)) is still to be done, and the list of provider details to confirm then is in [docs/phases/phase-5.md](docs/phases/phase-5.md) ("Deviations").
+
 ## Test mode only
 
 - Live mode is **locked by design** (SPEC section 7, rules 9 and 10). It stays locked until every item in [docs/live-readiness.md](docs/live-readiness.md) is closed with evidence and the owner signs off.
-- The code is meant to refuse live keys (`rzp_live_`, `sk_live_`, `rk_live_`). Never put a live key anywhere near this project.
+- The code refuses live keys (`rzp_live_`, `sk_live_`, `rk_live_`) and accepts only recognised test keys; live mode cannot be switched on from any flag or config (`mode.LIVE_UNLOCKED`). Never put a live key anywhere near this project.
 - Never put card numbers, CVVs, UPI PINs or bank passwords in anything here. BloodPay does not collect or store them.
-- Provider test keys, once the provider clients exist, are read from environment variables. Never paste keys into code, config files or chat.
+- Provider test keys are read from environment variables only. Never paste keys into code, config files or chat.
 
 ## What works today
 
-Stage 1 (Foundation), phases 0 to 4, each built as a separate package under `pkg/`:
+Stage 1 (Foundation), phases 0 to 5, each built as a separate package under `pkg/`:
 
 | Package | What it does |
 |---|---|
@@ -23,16 +25,20 @@ Stage 1 (Foundation), phases 0 to 4, each built as a separate package under `pkg
 | `ledger_store` | Durable ledger on SQLite (`bsqlite`): append-only hash-chained journal, one writer per file, recovery after a crash, crash tests. |
 | `providers` | One interface over payment providers, shared payment states with allowed transitions only, and a shared conformance suite every provider must pass. |
 | `sim` | A fake provider with a controllable clock and seeded failure scenarios (decline, timeout, delayed success, duplicate and out-of-order webhooks, refunds, disputes). Every run is repeatable from its seed. |
+| `mode` | Test or live. The one place that says live mode is locked; carried by the ledger, store file, payments, events and webhooks. |
+| `webhooks` | Stripe and Razorpay webhook signature checks: raw body, constant time, timestamp tolerance where the provider sends one. |
+| `provider_http` | HTTPS transport for provider clients (verified TLS, host allow-list, no redirects, safe retries) and a replay transport for tests. |
+| `provider_stripe`, `provider_razorpay` | Test-mode clients for each provider. **Verified offline only** (see the note above). |
 | `payments` | Applies provider events to payments and posts them to the ledger, idempotently, even when events arrive duplicated or out of order. Suspicious events are flagged for review, never silently applied. |
 
 Design choices and their reasons are in [docs/decisions.md](docs/decisions.md). Each phase has a plan in [docs/phases/](docs/phases/).
 
 ## What does NOT work yet
 
-- **No real provider clients.** Razorpay and Stripe test-mode clients (phase 5) are planned, not written. Only the simulator exists.
+- **The Razorpay and Stripe clients exist but are verified offline only** (documented-shape samples; never run against a provider's test mode).
 - No events/outbox, billing, invoices, reconciliation, marketplace splits, risk rules, HTTP server, dashboard or CLI.
-- **TLS certificate verification is not yet proven.** An earlier check was inconclusive; a local gate (`tools/tlsgate.sh`) is the first step of phase 5, before any provider call.
-- Only run on macOS (Darwin, Blood 0.0.27). Linux is untested; see [NOTES.md](NOTES.md) for known risks.
+- TLS certificate verification is proven by a local gate (`tools/tlsgate.sh`: rejects self-signed, wrong-host, expired and unknown-CA certificates), but Blood's TLS and crypto are still unaudited.
+- Developed on macOS (Darwin, Blood 0.0.27). The phase 4 code was also run on Linux by the owner (195 tests, the demo and a 20-round crash test passed); the full Linux check of everything (including the durability settings) is still planned before phase 9. See [NOTES.md](NOTES.md).
 - Known gaps in Blood itself (no audited crypto on macOS, no PDF writer) are logged in [NOTES.md](NOTES.md).
 
 ## Requirements

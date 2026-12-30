@@ -18,6 +18,7 @@ pub enum ConfigError {
     Malformed
     BadWebhookSecret
     BadUrl
+    BadPaymentMethod
 }
 
 pub struct Config {
@@ -31,6 +32,10 @@ pub struct Config {
     cancel_url: str
     /// How far back `find_payment` scans PaymentIntents (seconds). Default 2 days.
     lookback_secs: u64
+    /// A Stripe TEST PaymentMethod id (`pm_card_visa`...). When set, `create_payment` creates AND confirms the
+    /// PaymentIntent server-side with it (documented: confirm=true + payment_method, no return URL needed with
+    /// allow_redirects=never). "" = the customer completes the payment on their device.
+    test_payment_method: str
 }
 
 priv fn map_key(e: provider_http.KeyError) -> ConfigError {
@@ -45,7 +50,7 @@ priv fn map_key(e: provider_http.KeyError) -> ConfigError {
 /// A Stripe config in Test mode from a secret key (`sk_test_...` or `rk_test_...`).
 pub fn Config.test(secret_key: str) -> Config fails { ConfigError } {
     try { provider_http.check_test_key(secret_key, ["sk_test_", "rk_test_"])? } catch { e => fail map_key(e) }
-    Config { mode: .Test, key: std.Redacted.new(secret_key.clone()), webhook_secret: .None, success_url: "", cancel_url: "", lookback_secs: 172800 }
+    Config { mode: .Test, key: std.Redacted.new(secret_key.clone()), webhook_secret: .None, success_url: "", cancel_url: "", lookback_secs: 172800, test_payment_method: "" }
 }
 
 /// Same, for an explicit mode. Live fails with LiveLocked before the key is even looked at.
@@ -56,7 +61,20 @@ pub fn Config.for_mode(secret_key: str, m: mode.Mode) -> Config fails { ConfigEr
 
 pub fn Config.with_webhook_secret(c: Config, secret: str) -> Config fails { ConfigError } {
     let s = try { webhooks.Secret.stripe(secret)? } catch { _ => fail .BadWebhookSecret }
-    Config { mode: c.mode, key: std.Redacted.new(std.Redacted.expose(c.key).to_owned()), webhook_secret: .Some(s), success_url: c.success_url.clone(), cancel_url: c.cancel_url.clone(), lookback_secs: c.lookback_secs }
+    Config { mode: c.mode, key: std.Redacted.new(std.Redacted.expose(c.key).to_owned()), webhook_secret: .Some(s), success_url: c.success_url.clone(), cancel_url: c.cancel_url.clone(), lookback_secs: c.lookback_secs, test_payment_method: c.test_payment_method.clone() }
+}
+
+/// Pay server-side with a Stripe TEST PaymentMethod id. Only ids that start with `pm_card_` are accepted
+/// (Stripe's documented test PaymentMethods such as pm_card_visa); a raw card number, a token or anything
+/// else is refused, so card data can never pass through BloodPay.
+pub fn Config.with_test_payment_method(c: Config, pm: str) -> Config fails { ConfigError } {
+    if !pm.starts_with("pm_card_") || pm.len() > 100 { fail .BadPaymentMethod }
+    for i in 0..pm.len() {
+        let b = pm.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !ok { fail .BadPaymentMethod }
+    }
+    Config { mode: c.mode, key: std.Redacted.new(std.Redacted.expose(c.key).to_owned()), webhook_secret: c.webhook_secret.clone(), success_url: c.success_url.clone(), cancel_url: c.cancel_url.clone(), lookback_secs: c.lookback_secs, test_payment_method: pm.clone() }
 }
 
 pub fn Config.with_urls(c: Config, success_url: str, cancel_url: str) -> Config fails { ConfigError } {
@@ -65,7 +83,7 @@ pub fn Config.with_urls(c: Config, success_url: str, cancel_url: str) -> Config 
         if !u.starts_with("https://") || u.len() > 2048 { fail .BadUrl }
         for i in 0..u.len() { if u.byte(i) <= 32 || u.byte(i) == 127 { fail .BadUrl } }
     }
-    Config { mode: c.mode, key: std.Redacted.new(std.Redacted.expose(c.key).to_owned()), webhook_secret: c.webhook_secret.clone(), success_url: success_url.clone(), cancel_url: cancel_url.clone(), lookback_secs: c.lookback_secs }
+    Config { mode: c.mode, key: std.Redacted.new(std.Redacted.expose(c.key).to_owned()), webhook_secret: c.webhook_secret.clone(), success_url: success_url.clone(), cancel_url: cancel_url.clone(), lookback_secs: c.lookback_secs, test_payment_method: c.test_payment_method.clone() }
 }
 
 /// Read `STRIPE_TEST_SECRET_KEY` (and `STRIPE_TEST_WEBHOOK_SECRET` if set) from the environment.

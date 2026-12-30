@@ -89,3 +89,8 @@
 ## For Phase 9 / before live
 - First live test-mode run (Razorpay keys when you have them): `blood run livecheck.main -- razorpay`; record real responses as `recorded` fixtures and confirm the items listed under "Unverified".
 - Stripe: server-side confirmation with a test PaymentMethod so the shared suite can run its payment cases.
+
+## Linux (owner's report, 2026-12-30)
+The owner ran the Phase 4 code on Linux with Blood 0.0.27: 195 tests, the Stage 1 demo and a 20-round crash test passed. Still planned before Phase 9: the FULL Linux check on the final code (build, all tests, the lock and crash scripts, the TLS gate, and the durability settings: `Store.configure` still refuses to open unless `fullfsync` reads back 1, which is macOS-only; relax that to best-effort on non-macOS). Phase 5 added packages (HTTP, TLS, crypto) that have not been run on Linux at all.
+## Stripe server-side confirm (2026-12-30)
+Docs confirm a PaymentIntent can be created and confirmed server-side with a test PaymentMethod such as `pm_card_visa` (`confirm=true`, `payment_method`, and `automatic_payment_methods[allow_redirects]=never` so no return URL is needed). Built as an opt-in config (`Config.with_test_payment_method`, only `pm_card_*` ids accepted; raw card numbers refused) and used by `livecheck stripe`. Not documented, so to confirm on a live run: whether `pm_card_visa` can ever return `requires_action`; the exact status code of a declined create+confirm (we map any 402 card_error carrying a payment_intent to Declined/ObjectCreated). The Stripe decline case stays skipped in the shared suite because it picks a decline by amount, and Stripe picks it by PaymentMethod (`pm_card_visa_chargeDeclined`).

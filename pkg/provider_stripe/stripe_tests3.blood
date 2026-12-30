@@ -1,0 +1,127 @@
+namespace provider_stripe
+
+// Server-side confirmation with a Stripe TEST PaymentMethod, and the 429 retry limits.
+
+priv fn cfg3() -> Config fails { ConfigError } {
+    Config.with_test_payment_method(Config.test("sk_test_CANARY51HabcdefXYZ0123456789")?, "pm_card_visa")?
+}
+
+priv fn ex3(method: str, path: str, status: u16, body: str) -> provider_http.Exchange {
+    provider_http.Exchange.ok(method, "https://api.stripe.com${path}", status, body)
+}
+
+priv fn tick3() needs { std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.seconds(1700000000))
+}
+
+priv fn creq3(reference: str, auto: bool) -> providers.CreateRequest {
+    providers.CreateRequest { reference: reference.clone(), amount: 1000, currency: money.Currency.INR, method: providers.Method.Card, auto_capture: auto, description: "" }
+}
+
+priv fn perr3(r: Result<providers.Payment, providers.ProviderError>) -> providers.ProviderError {
+    match r {
+        .Ok(_) => providers.ProviderError.new(.Declined, .NothingCreated, "expected an error", "")
+        .Err(e) => e.clone()
+    }
+}
+
+test "test PaymentMethod: only Stripe's pm_card_ test ids are accepted; card numbers and other tokens are refused" {
+    let c = Config.test("sk_test_51Habcdefghijklmnop")?
+    assert (try { Config.with_test_payment_method(c, "pm_card_visa")? }) is .Ok(_)
+    assert (try { Config.with_test_payment_method(c, "pm_card_visa_chargeDeclined")? }) is .Ok(_)
+    for bad in ["4242424242424242", "tok_visa", "pm_1Habcdefgh", "pm_live_card_visa", "", "pm_card_visa; drop", "pm_card_", "pm_card_visa\n", "src_card_visa"] {
+        let r = try { Config.with_test_payment_method(c, bad)? }
+        // "pm_card_" alone has no suffix but starts correctly: allowed shape-wise; everything else must be refused
+        if bad != "pm_card_" { assert r is .Err(ConfigError.BadPaymentMethod) }
+    }
+}
+
+test "server-side confirm: create_payment sends the documented create+confirm parameters and maps requires_capture and succeeded" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick3()
+        provide { provider_http.Replay([ex3("POST", "/v1/payment_intents", 200, pi_authorized()), ex3("POST", "/v1/payment_intents", 200, pi_succeeded())]) } {
+            provide { Stripe(cfg3()?) } {
+                assert providers.Provider.capabilities().server_side_payments
+                let a = providers.Provider.create_payment(providers.new_key(1700000000, "c1"), creq3("ORD-2", false))?
+                assert a.state == .Authorized && a.authorized == 1000
+                let b = providers.Provider.create_payment(providers.new_key(1700000000, "c2"), creq3("ORD-1", true))?
+                assert b.state == .Captured && b.captured == 1000
+            }
+            let s = provider_http.HttpTap.sent()
+            assert s[0].body.contains("capture_method=manual") && s[1].body.contains("capture_method=automatic")
+            for x in s {
+                assert x.body.contains("payment_method=pm_card_visa") && x.body.contains("confirm=true")
+                assert x.body.contains("automatic_payment_methods%5Ballow_redirects%5D=never") && x.body.contains("automatic_payment_methods%5Benabled%5D=true")
+            }
+        }
+        // without the setting nothing is confirmed and the customer must pay
+        provide { provider_http.Replay([ex3("POST", "/v1/payment_intents", 200, pi_created())]) } {
+            provide { Stripe(Config.test("sk_test_CANARY51HabcdefXYZ0123456789")?) } {
+                assert !providers.Provider.capabilities().server_side_payments
+                providers.Provider.create_payment(providers.new_key(1700000000, "c3"), creq3("ORD-1", true))?
+            }
+            let b = provider_http.HttpTap.sent()[0].body
+            assert !b.contains("confirm") && !b.contains("payment_method=")
+        }
+    }
+}
+
+test "server-side confirm: a decline is an error that keeps the created PaymentIntent (ObjectCreated), insufficient funds likewise" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick3()
+        provide { provider_http.Replay([ex3("POST", "/v1/payment_intents", 402, error_card_declined()), ex3("POST", "/v1/payment_intents", 402, error_insufficient_funds())]) } {
+            provide { Stripe(cfg3()?) } {
+                let e = perr3(try { providers.Provider.create_payment(providers.new_key(1700000000, "d1"), creq3("ORD-3", true))? })
+                assert e.kind == .Declined && e.certainty == .ObjectCreated
+                let f = perr3(try { providers.Provider.create_payment(providers.new_key(1700000000, "d2"), creq3("ORD-3", true))? })
+                assert f.kind == .InsufficientFunds && f.certainty == .ObjectCreated
+            }
+        }
+    }
+}
+
+test "429 retries: bounded (4 attempts), exponential backoff with Retry-After honoured, the SAME idempotency key every time" {
+    provide { std.sys.Clock.Test, crypto.Unaudited } {
+        tick3()
+        let key = providers.new_key(1700000000, "r429")
+        let t0 = std.sys.Clock.Test.reading()
+        // 429, 429 (Retry-After 3), 429, then success: waits 0.5 s, then 3 s (Retry-After beats 1 s), then 2 s
+        provide { provider_http.Replay([
+            ex3("POST", "/v1/payment_intents", 429, "{}")
+            provider_http.Exchange.with_header(ex3("POST", "/v1/payment_intents", 429, "{}"), "Retry-After", "3")
+            ex3("POST", "/v1/payment_intents", 429, "{}")
+            ex3("POST", "/v1/payment_intents", 200, pi_created())
+        ]) } {
+            provide { Stripe(Config.test("sk_test_CANARY51HabcdefXYZ0123456789")?) } {
+                assert providers.Provider.create_payment(key, creq3("ORD-1", true))?.state == .Created
+            }
+            let s = provider_http.HttpTap.sent()
+            assert s.len() == 4
+            for x in s { assert x.url == "https://api.stripe.com/v1/payment_intents" && x.body == s[0].body }
+            for x in s {
+                let k = "<none>"
+                for h in x.headers { if h.name == "idempotency-key" { k = h.value.clone() } }
+                assert k == key
+            }
+        }
+        let waited = std.sys.Clock.Test.reading() - t0
+        assert waited == 500000000 + 3000000000 + 2000000000
+        // never more than 4 attempts, and the last 429 is reported as a refusal (nothing was created)
+        provide { provider_http.Replay([ex3("POST", "/v1/payment_intents", 429, "{}"), ex3("POST", "/v1/payment_intents", 429, "{}"), ex3("POST", "/v1/payment_intents", 429, "{}"), ex3("POST", "/v1/payment_intents", 429, "{}"), ex3("POST", "/v1/payment_intents", 200, pi_created())]) } {
+            provide { Stripe(Config.test("sk_test_CANARY51HabcdefXYZ0123456789")?) } {
+                let e = perr3(try { providers.Provider.create_payment(key, creq3("ORD-1", true))? })
+                assert e.kind == .RateLimited && e.certainty == .NothingCreated
+            }
+            assert provider_http.HttpTap.sent().len() == 4
+            assert provider_http.HttpTap.remaining() == 1
+        }
+        // a huge Retry-After is capped at 30 s
+        let t1 = std.sys.Clock.Test.reading()
+        provide { provider_http.Replay([provider_http.Exchange.with_header(ex3("POST", "/v1/payment_intents", 429, "{}"), "Retry-After", "99999"), ex3("POST", "/v1/payment_intents", 200, pi_created())]) } {
+            provide { Stripe(Config.test("sk_test_CANARY51HabcdefXYZ0123456789")?) } {
+                providers.Provider.create_payment(key, creq3("ORD-1", true))?
+            }
+        }
+        assert std.sys.Clock.Test.reading() - t1 == 30000000000
+    }
+}

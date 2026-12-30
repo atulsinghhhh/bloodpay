@@ -68,12 +68,19 @@ pub fn main() {
                         .Err(e) => say("REFUSED: the Stripe key in the environment was not accepted (${e}). Only sk_test_/rk_test_ keys are ever used.\n")
                         .Ok(o) => match o {
                             .None => say("SKIPPED: STRIPE_TEST_SECRET_KEY is not set, so no live Stripe test-mode run was made.\n")
-                            .Some(cfg) => {
+                            .Some(c0) => {
+                                // pay server-side with Stripe's documented TEST PaymentMethod so the payment cases can run
+                                let cfg = try { provider_stripe.Config.with_test_payment_method(c0, "pm_card_visa")? }
+                                match cfg {
+                                    .Err(_) => say("REFUSED: could not configure the Stripe test PaymentMethod\n")
+                                    .Ok(cfg) => {
                                 say("Stripe test mode (API ${provider_stripe.API_VERSION}), shared provider suite:\n")
                                 provide { provider_http.Live([provider_stripe.HOST]) } {
                                     provide { provider_stripe.Stripe(cfg) } {
                                         let n = report(providers.run_all(fixtures(run_id(), 1000)))
                                         say("${n} failure(s)\n")
+                                    }
+                                }
                                     }
                                 }
                             }
