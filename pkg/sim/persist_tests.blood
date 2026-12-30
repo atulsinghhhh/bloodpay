@@ -1,0 +1,87 @@
+namespace sim
+
+priv fn mem() -> std.sync.Shared<std.sync.Mutex<Vec<str>>> { std.sync.Shared.new_mutex<Vec<str>>([]) }
+
+priv layer MemJournal(): SimJournal {
+    let lines_: std.sync.Shared<std.sync.Mutex<Vec<str>>> = mem()
+    fn lines() -> Vec<str> { lines_.with_mutex { l => l.clone() } }
+    fn append(line: str) { lines_.with_mutex { l => l.push(line.clone()) } }
+}
+
+priv fn world_log() -> str needs { Worlds } {
+    match try { Worlds.exec("w", Cmd.Transcript)? } {
+        .Ok(r) => match r { .Text { t } => t.clone(), _ => "?" }
+        .Err(_) => "err"
+    }
+}
+
+priv fn req(reference: str, amount: i64) -> providers.CreateRequest {
+    providers.CreateRequest { reference: reference.clone(), amount, currency: money.Currency.INR, method: .Upi, auto_capture: true, description: "a|b%c\nd" }
+}
+
+priv fn drive() -> u64 needs { Worlds } fails { providers.ProviderError } {
+    Worlds.exec("w", Cmd.SetMix { m: Mix { decline: 0, insufficient: 0, timeout: 0, delayed: 0 } })?
+    Worlds.exec("w", Cmd.Script { s: Scenario.DelayedSuccess { after: 5 * SECOND } })?
+    let p1 = provide { Sim("w") } { providers.Provider.create_payment("k1", req("ORD-1", 1000))? }
+    Worlds.exec("w", Cmd.Advance { ns: 6 * SECOND })?
+    let p2 = provide { Sim("w") } { providers.Provider.create_payment("k2", req("ORD-2", 2000))? }
+    Worlds.exec("w", Cmd.Script { s: Scenario.TimeoutProcessed })?
+    let t = try { provide { Sim("w") } { providers.Provider.create_payment("k3", req("ORD-3", 3000))? } }
+    assert t is .Err(_)
+    Worlds.exec("w", Cmd.ScriptRefund { s: RefundScenario.Delayed { after: 3 * SECOND } })?
+    provide { Sim("w") } { providers.Provider.refund("rk1", p2.id, providers.RefundRequest { reference: "ORD-2", amount: 500 })? }
+    Worlds.exec("w", Cmd.Poll)?
+    p1.amount.to_u64() + p2.amount.to_u64()
+}
+
+test "persisted simulator: replaying the journal gives back the same world, and it keeps going" {
+    provide { MemJournal() } {
+        let before = provide { Worlds.Persisted(7) } {
+            let n = drive()?
+            assert n == 3000
+            world_log()
+        }
+        assert before != "err" && before.len() > 0
+        // a "restart": a fresh registry over the same journal
+        let after = provide { Worlds.Persisted(7) } {
+            let t = world_log()
+            // the world keeps going from where it was: the timed-out payment exists (the answer was lost, not the payment)
+            let f = provide { Sim("w") } { providers.Provider.find_payment("ORD-3")? }
+            assert f is .Found { .. }
+            // and idempotent replay still works across the restart: same key, same payment
+            let again = provide { Sim("w") } { providers.Provider.create_payment("k1", req("ORD-1", 1000))? }
+            assert again.reference == "ORD-1"
+            t
+        }
+        assert before == after
+    }
+}
+
+test "persisted simulator: every journal line decodes back to the command that wrote it" {
+    let cmds: Vec<Cmd> = [
+        Cmd.Create { key: "k|1", req: req("R%1", 5) }
+        Cmd.Capture { key: "k", id: "p", amount: 5 }
+        Cmd.Refund { key: "k", id: "p", req: providers.RefundRequest { reference: "r", amount: 2 } }
+        Cmd.Checkout { key: "k", req: providers.CheckoutRequest { reference: "r", amount: 9, currency: money.Currency.INR, description: "d", expires_in: 60 } }
+        Cmd.Cancel { key: "k", id: "p" }
+        Cmd.Script { s: Scenario.LateSuccess { fail_after: 1, success_after: 2 } }
+        Cmd.Script { s: Scenario.InFlight { after: 3 } }
+        Cmd.ScriptRefund { s: RefundScenario.Fails { after: 4 } }
+        Cmd.SetMix { m: Mix { decline: 1, insufficient: 2, timeout: 3, delayed: 4 } }
+        Cmd.SetDelivery { d: Delivery.DuplicateShuffled }
+        Cmd.SetWebhookDelay { ns: 7 }
+        Cmd.Advance { ns: 8 }
+        Cmd.Poll
+        Cmd.OpenDispute { id: "p", amount: 3 }
+        Cmd.ResolveDispute { id: "d", won: true }
+        Cmd.CancelPayment { id: "p" }
+    ].to_vec()
+    for c in cmds {
+        let line = encode_cmd("w|x", c) ?? ""
+        assert line.len() > 0
+        let back = decode_cmd(line) ?? ("", Cmd.Now)
+        assert back.0 == "w|x" && back.1 == c
+    }
+    // reads are never journaled
+    assert encode_cmd("w", Cmd.Now) is .None && encode_cmd("w", Cmd.Transcript) is .None
+}

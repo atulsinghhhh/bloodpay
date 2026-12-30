@@ -2,13 +2,21 @@ namespace events
 
 // Waiting events: bounded, never dropped, with a review path; rebuilding state from the saved steps.
 
-priv fn cfg_small() -> HubConfig { HubConfig { max_age: 1000, max_attempts: 3, grace: 500, body_limit: 262144, queue_cap: 10000 } }
+priv fn cfg_small() -> HubConfig { HubConfig { max_age: 1000, grace: 500, body_limit: 262144, queue_cap: 10000 } }
 
 priv fn status_of(mut h: Hub, id: str) -> str needs { std.sys.Fs } fails { HubError } {
     let rows = Hub.query(mut h, "SELECT status FROM events_in WHERE event_id = ?", [ledger_store.Param.Text { v: id.clone() }])?
     match rows[0][0] {
         .Text { v } => v.clone()
         _ => "?"
+    }
+}
+
+priv fn lookups_of(mut h: Hub, id: str) -> i64 needs { std.sys.Fs } fails { HubError } {
+    let rows = Hub.query(mut h, "SELECT attempts FROM events_in WHERE event_id = ?", [ledger_store.Param.Text { v: id.clone() }])?
+    match rows[0][0] {
+        .Int { v } => v
+        _ => -1
     }
 }
 
@@ -53,16 +61,25 @@ priv fn sweep_body(mut h: Hub) -> () needs { std.sys.Fs, sim.Worlds } fails { Hu
     // only a stuck or ignored event can be requeued
     assert try { Hub.requeue(mut h, "sim", "r1", 3400)? } is .Err(HubError.NotRequeueable)
     assert try { Hub.requeue(mut h, "sim", "nope", 3400)? } is .Err(HubError.NotFound)
-    // (c) the attempt limit: three sweeps, however young the event is
-    Hub.receive(mut h, rev("r2", "pay_1", "rf_2", 10, 3), raw("r2"), 4000)?
-    // r2 applies at once (the capture is there), so use a second unpaid payment for the waiting case
+    // (c) the number of sweeps does not shorten the wait: many sweeps in a row leave a known payment's event waiting
     Hub.register_payment(mut h, pay("pay_3", "ORD-3"), 5)?
-    Hub.receive(mut h, rev("r3", "pay_3", "rf_3", 10, 3), raw("r3"), 4001)?
-    sweep_at(mut h, 4002)?
-    sweep_at(mut h, 4003)?
+    Hub.receive(mut h, rev("r3", "pay_3", "rf_3", 10, 3), raw("r3"), 4000)?
+    for i in 0..40 { sweep_at(mut h, 4001 + i)? }
     assert status_of(mut h, "r3")? == "waiting"
-    let s5 = sweep_at(mut h, 4004)?
-    assert s5.stuck == 1 && status_of(mut h, "r3")? == "stuck"
+    // lookups for an unknown payment are SPACED: first at once, then after 1 min, 3 min ...
+    Hub.receive(mut h, ev("u1", .PaymentCaptured, "unknown_x", 500, 1), raw("u1"), 5000)?
+    let lk = lookups_of(mut h, "u1")?
+    assert lk == 0
+    sweep_at(mut h, 5000)?
+    sweep_at(mut h, 5010)?
+    sweep_at(mut h, 5059)?
+    assert lookups_of(mut h, "u1")? == 1
+    sweep_at(mut h, 5060)?
+    sweep_at(mut h, 5100)?
+    assert lookups_of(mut h, "u1")? == 2
+    sweep_at(mut h, 5180)?
+    assert lookups_of(mut h, "u1")? == 3
+    assert lookup_offset(0) == 0 && lookup_offset(1) == 60 && lookup_offset(2) == 180 && lookup_offset(5) == 4980 && lookup_offset(6) == 4980 + 21600
     assert Hub.missing_postings(mut h)?.len() == 0
     Hub.audit(mut h)?
     ()
@@ -211,6 +228,63 @@ test "rebuild: a different money result refuses to open; a different non-money r
     provide { std.sys.Host } {
         let d = std.test.TempDir.with_prefix("hub")?
         let r = try { t_rebuild(std.test.TempDir.path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_week(path: str) -> () needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { week_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn week_body(mut h: Hub) -> () needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    Hub.receive(mut h, rev("r1", "pay_1", "rf_1", 300, 2), raw("r1"), 1000)?
+    // sweeping every 30 seconds for hours does not make it stuck
+    for i in 0..200 { sweep_at(mut h, 1000 + i * 30)? }
+    assert status_of(mut h, "r1")? == "waiting"
+    sweep_at(mut h, 1000 + 3 * 86400)?
+    sweep_at(mut h, 1000 + 7 * 86400 - 1)?
+    assert status_of(mut h, "r1")? == "waiting" && Hub.open_reviews(mut h)?.len() == 0
+    // only the 7 days of TIME make it stuck
+    let s = sweep_at(mut h, 1000 + 7 * 86400 + 1)?
+    assert s.stuck == 1 && status_of(mut h, "r1")? == "stuck"
+    ()
+}
+
+test "waiting events: a known payment's event waits the full 7 days whatever the number of sweeps, then is stuck" {
+    provide { std.sys.Host, sim.Worlds.Memory(3) } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_week(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_early(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { early_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn early_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    // the webhook for OUR payment arrives BEFORE the payment is saved: it waits, and is applied the moment the payment is registered
+    let r = Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_9", 1000, 1), raw("e1"), 10)?
+    assert r.handled[0].outcome == providers.Outcome.NeedsEarlier && Hub.waiting_count(h) == 1
+    Hub.register_payment(mut h, pay("pay_9", "ORD-9"), 20)?
+    assert Hub.waiting_count(h) == 0 && bal(h, "income:sales:INR") == 0 - 1000
+    assert count(mut h, "SELECT count(*) FROM events_in WHERE status = 'applied'")? == 1
+    ()
+}
+
+test "waiting events: registering the payment applies its waiting events right away" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_early(tmp_path(d))? }
         std.test.TempDir.close_quiet(move d)
         assert r is .Ok(_)
     }

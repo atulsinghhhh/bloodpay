@@ -1,0 +1,72 @@
+namespace server
+
+// The route table: the single list of what the API serves. The server registers exactly these; the OpenAPI
+// file must describe exactly these (a test compares them both ways).
+
+@derive(Eq, Show)
+pub struct Route {
+    /// "GET", "POST" or "DELETE"
+    method: str
+    path: str
+    /// none | read | write | admin
+    auth: str
+    /// requires an Idempotency-Key header
+    idem: bool
+    name: str
+}
+
+priv fn r(method: str, path: str, auth: str, idem: bool, name: str) -> Route {
+    Route { method: method.clone(), path: path.clone(), auth: auth.clone(), idem, name: name.clone() }
+}
+
+pub fn route_table() -> Vec<Route> {
+    [
+        r("GET", "/healthz", "none", false, "healthz")
+        r("GET", "/readyz", "none", false, "readyz")
+        r("GET", "/v1/openapi.json", "none", false, "openapi")
+        r("POST", "/v1/payments", "write", true, "payments.create")
+        r("GET", "/v1/payments", "read", false, "payments.list")
+        r("GET", "/v1/payments/{id}", "read", false, "payments.get")
+        r("POST", "/v1/payments/{id}/capture", "write", true, "payments.capture")
+        r("POST", "/v1/payments/{id}/cancel", "write", true, "payments.cancel")
+        r("POST", "/v1/payments/{id}/refunds", "write", true, "refunds.create")
+        r("GET", "/v1/payments/{id}/refunds", "read", false, "refunds.list")
+        r("GET", "/v1/refunds/{id}", "read", false, "refunds.get")
+        r("GET", "/v1/summary", "read", false, "summary")
+        r("GET", "/v1/ledger/accounts", "read", false, "ledger.accounts")
+        r("GET", "/v1/ledger/accounts/{id}/entries", "read", false, "ledger.entries")
+        r("GET", "/v1/ledger/transactions/{id}", "read", false, "ledger.tx")
+        r("GET", "/v1/ledger/trial-balance", "read", false, "ledger.trial_balance")
+        r("POST", "/v1/ledger/audit", "admin", false, "ledger.audit")
+        r("GET", "/v1/events", "read", false, "events.list")
+        r("GET", "/v1/events/{id}", "read", false, "events.get")
+        r("POST", "/v1/events/{id}/requeue", "write", false, "events.requeue")
+        r("GET", "/v1/reviews", "read", false, "reviews.list")
+        r("POST", "/v1/reviews/{id}/resolve", "write", false, "reviews.resolve")
+        r("GET", "/v1/intents", "read", false, "intents.list")
+        r("POST", "/v1/intents/{id}/settle", "admin", false, "intents.settle")
+        r("GET", "/v1/endpoints", "read", false, "endpoints.list")
+        r("POST", "/v1/endpoints", "admin", false, "endpoints.create")
+        r("POST", "/v1/endpoints/{id}/enable", "admin", false, "endpoints.enable")
+        r("POST", "/v1/endpoints/{id}/disable", "admin", false, "endpoints.disable")
+        r("GET", "/v1/outbox", "read", false, "outbox.list")
+        r("GET", "/v1/dead-letters", "read", false, "dead_letters.list")
+        r("POST", "/v1/dead-letters/{event_id}/replay", "write", false, "dead_letters.replay")
+        r("GET", "/v1/jobs", "read", false, "jobs")
+        r("GET", "/v1/keys", "admin", false, "keys.list")
+        r("POST", "/v1/keys", "admin", false, "keys.create")
+        r("DELETE", "/v1/keys/{id}", "admin", false, "keys.revoke")
+        r("POST", "/webhooks/sim", "none", false, "webhooks.sim")
+        r("POST", "/v1/sim/scenarios", "write", false, "sim.scenarios")
+        r("POST", "/v1/sim/advance", "write", false, "sim.advance")
+        r("POST", "/v1/sim/mix", "write", false, "sim.mix")
+        r("POST", "/v1/sim/disputes", "write", false, "sim.disputes")
+        r("POST", "/v1/sim/disputes/{id}/resolve", "write", false, "sim.dispute_resolve")
+        r("POST", "/v1/sim/deliver", "write", false, "sim.deliver")
+    ].to_vec()
+}
+
+pub fn route_named(name: str) -> Option<Route> {
+    for x in route_table() { if x.name == name { return .Some(x.clone()) } }
+    .None
+}

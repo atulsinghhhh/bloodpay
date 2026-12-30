@@ -164,6 +164,33 @@ priv fn run(a: Vec<str>) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio,
         }
         return
     }
+    if mode_name == "bulk" {
+        // bulk <db> <n>: build a history of n events FAST (relaxed durability; test data only)
+        let n = num(a[2])
+        let opened = try { events.Hub.open_unsafe_fast(a[1].clone(), hk(), events.HubConfig.standard())? }
+        match opened {
+            .Err(e) => fail_run(e)
+            .Ok(h) => {
+                let r = try { bulk_build(mut h, n)? }
+                events.Hub.close(move h)
+                if r is .Err(e) { fail_run(e) }
+            }
+        }
+        return
+    }
+    if mode_name == "measure" {
+        // measure <db>: time a normal open (journal check + read + verify + replay of every step)
+        let t0 = std.sys.Clock.now()
+        match try { events.Hub.open(a[1].clone(), hk(), events.HubConfig.standard())? } {
+            .Err(e) => fail_run(e)
+            .Ok(h) => {
+                let t1 = std.sys.Clock.now()
+                say("# open_ms=${(t1 - t0) / 1000000} payments=${events.Hub.payments(h).len()} waiting=${events.Hub.waiting_count(h)}\n")
+                events.Hub.close(move h)
+            }
+        }
+        return
+    }
     if mode_name == "check" {
         check(a)
         return
@@ -181,6 +208,16 @@ priv fn flush(mut h: events.Hub) -> () needs { std.sys.Fs, provider_http.Http, c
         n += 1
     }
     say("# FLUSH pending=${events.Hub.outbox(mut h, "pending")?.len()} dead=${events.Hub.outbox(mut h, "dead")?.len()}\n")
+}
+
+priv fn bulk_build(mut h: events.Hub, n: u64) -> () needs { std.sys.Fs } fails { events.HubError } {
+    for a in payments.accounts_for("sim", inr()) {
+        events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+    }
+    for i in 0..n {
+        events.Hub.register_payment(mut h, pay_of(i), 5)?
+        events.Hub.receive(mut h, gen(i), body_of(i).view_of(), now_of(i))?
+    }
 }
 
 priv fn build_ref(mut h: events.Hub, n: u64) -> () needs { std.sys.Fs } fails { events.HubError } {

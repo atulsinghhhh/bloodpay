@@ -1,0 +1,118 @@
+namespace server
+
+// Background jobs, run on a timer inside the server. Each one is made of short steps under the lane and
+// network steps outside it. A failing pass is recorded and tried again at the next tick; it never stops
+// the server.
+
+@derive(Copy, Eq, Show)
+pub struct Intervals { sweep: u64, deliver: u64, expire: u64, recover: u64, sim: u64, cleanup: u64 }
+
+pub fn Intervals.standard() -> Intervals { Intervals { sweep: 30, deliver: 5, expire: 10, recover: 10, sim: 5, cleanup: 3600 } }
+
+/// How long an API idempotency record is kept (7 days). A record whose call is still open is NEVER removed:
+/// this is the one place SPEC rule 3 ("the same key never moves money twice") is bounded by time, so it is
+/// bounded only for finished calls.
+pub const IDEM_KEEP_SECS: u64 = 604800
+
+pub fn job_sweep(now: u64) -> u64 needs { Lane, sim.Worlds } fails { ApiError } {
+    let plan = match lane(Cmd.SweepPlan { now })? {
+        .Events { v } => v.clone()
+        _ => fail err_internal()
+    }
+    if plan.len() == 0 { return 0 }
+    // the provider is asked WITHOUT the lane
+    let results: Vec<events.LookupResult> = []
+    for ev in plan {
+        match p_get(ev.provider, ev.payment_id) {
+            .Ok(p) => results.push(events.LookupResult { event: ev.clone(), payment: .Some(p.clone()), failed: false })
+            .Err(_) => results.push(events.LookupResult { event: ev.clone(), payment: .None, failed: true })
+        }
+    }
+    match lane(Cmd.SweepFinish { now, results })? {
+        .Sweep { v } => v.checked
+        _ => 0
+    }
+}
+
+pub fn job_deliver(now: u64, policy: provider_http.OutboundPolicy) -> u64 needs { Lane, provider_http.Http, crypto.Crypto } fails { ApiError } {
+    let plan = match lane(Cmd.DeliveryPlan { now, limit: 100 })? {
+        .Jobs { v } => v.clone()
+        _ => fail err_internal()
+    }
+    if plan.len() == 0 { return 0 }
+    // the receivers are called WITHOUT the lane: a hanging endpoint cannot block reads or writes
+    let outcomes = events.deliver_jobs(plan, now, policy)
+    match lane(Cmd.DeliveryRecord { outcomes: outcomes.clone(), now })? {
+        .Delivery { v } => v.delivered + v.retried + v.dead
+        _ => 0
+    }
+}
+
+pub fn job_expire(now: u64) -> u64 needs { Lane } fails { ApiError } {
+    match lane(Cmd.ExpireDue { now })? {
+        .Count { v } => v
+        _ => 0
+    }
+}
+
+pub fn job_cleanup(now: u64) -> () needs { Lane } fails { ApiError } {
+    let cutoff = if now > IDEM_KEEP_SECS { now - IDEM_KEEP_SECS } else { 0 }
+    lane(Cmd.Exec { stmts: [exec_stmt("DELETE FROM idempotency WHERE created_at < ? AND state = 'done' AND NOT EXISTS (SELECT 1 FROM intents i WHERE i.id = idempotency.intent AND i.state IN ('pending', 'accepted', 'stuck'))", [uint(cutoff)].to_vec())].to_vec() })?
+    ()
+}
+
+/// Move the simulator's clock by the real time that passed, then push what became due through the webhook path.
+pub fn job_sim(now: u64, elapsed: u64) -> u64 needs { Lane, sim.Worlds } fails { ApiError } {
+    if elapsed > 0 {
+        try { sim.Worlds.exec("sim", sim.Cmd.Advance { ns: elapsed * sim.SECOND })? } catch { e => fail from_provider(e) }
+    }
+    sim_pump(now)?
+}
+
+priv fn record(name: str, now: u64, ms: u64, result: str, failed: bool) -> () needs { Lane } {
+    let _r = Lane.run(Cmd.Exec { stmts: [exec_stmt("INSERT INTO jobs(name, last_at, last_ms, last_result, runs, failures) VALUES (?, ?, ?, ?, 1, ?) ON CONFLICT(name) DO UPDATE SET last_at = excluded.last_at, last_ms = excluded.last_ms, last_result = excluded.last_result, runs = runs + 1, failures = failures + excluded.failures", [txt(name), uint(now), uint(ms), txt(result), int(if failed { 1 } else { 0 })].to_vec())].to_vec() })
+}
+
+/// When each job last ran (seconds), kept by the timer loop.
+pub struct Clocks { last: Vec<(str, u64)> }
+
+pub fn Clocks.new() -> Clocks { Clocks { last: [] } }
+
+priv fn due(mut c: Clocks, name: str, every: u64, now: u64) -> Option<u64> {
+    for i in 0..c.last.len() {
+        if c.last[i].0 == name {
+            let prev = c.last[i].1
+            if now < prev + every { return .None }
+            c.last[i] = (name.clone(), now)
+            return .Some(now - prev)
+        }
+    }
+    c.last.push((name.clone(), now))
+    // the first time: run now (the sim has no elapsed time to catch up)
+    .Some(0)
+}
+
+priv fn job_done(name: str, r: Result<u64, ApiError>, now: u64) -> () needs { Lane } {
+    match r {
+        .Ok(n) => record(name, now, 0, "ok: ${n}", false)
+        .Err(e) => record(name, now, 0, "error: ${e.code}", true)
+    }
+}
+
+/// One tick of the timer: run every job whose time has come, one after another.
+pub fn run_due_jobs(mut c: Clocks, iv: Intervals, policy: provider_http.OutboundPolicy, now: u64) -> u64 needs { Lane, sim.Worlds, provider_http.Http, crypto.Crypto } {
+    let ran: u64 = 0
+    if due(mut c, "sim", iv.sim, now) is .Some(el) { job_done("sim", try { job_sim(now, el)? }, now); ran += 1 }
+    if due(mut c, "recover", iv.recover, now) is .Some(_) { job_done("recover", try { recover_due(now)? }, now); ran += 1 }
+    if due(mut c, "sweep", iv.sweep, now) is .Some(_) { job_done("sweep", try { job_sweep(now)? }, now); ran += 1 }
+    if due(mut c, "deliver", iv.deliver, now) is .Some(_) { job_done("deliver", try { job_deliver(now, policy)? }, now); ran += 1 }
+    if due(mut c, "expire", iv.expire, now) is .Some(_) { job_done("expire", try { job_expire(now)? }, now); ran += 1 }
+    if due(mut c, "cleanup", iv.cleanup, now) is .Some(_) {
+        match try { job_cleanup(now)? } {
+            .Ok(_) => record("cleanup", now, 0, "ok", false)
+            .Err(e) => record("cleanup", now, 0, "error: ${e.code}", true)
+        }
+        ran += 1
+    }
+    ran
+}

@@ -1,0 +1,61 @@
+namespace server
+
+// Cursor pagination: ?limit= (default 50, at most 200) and ?cursor=. A cursor is opaque text bound to the
+// listing (and its filter) it came from, so one listing's cursor cannot be used on another.
+
+pub const DEFAULT_LIMIT: u64 = 50
+pub const MAX_LIMIT: u64 = 200
+
+pub fn unhex(s: str) -> Option<str> {
+    if s.len() % 2 != 0 { return .None }
+    let o = std.bytes.Bytes.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while i < s.len() {
+        let hi = std.enc.hex_nibble(s.byte(i))
+        let lo = std.enc.hex_nibble(s.byte(i + 1))
+        if hi is .None || lo is .None { return .None }
+        o.push_byte(((hi ?? 0) << 4) | (lo ?? 0))
+        i += 2
+    }
+    .Some(o.to_str() ?? "")
+}
+
+pub fn cursor_make(listing: str, pos: i64) -> str { hex(std.bytes.of_str("v1|${listing}|${pos}")) }
+
+/// The position a cursor names, or None if it is malformed or belongs to another listing.
+pub fn cursor_parse(listing: str, cursor: str) -> Option<i64> {
+    let text = unhex(cursor) ?? return .None
+    let p = std.text.split(text, "|")
+    if p.len() != 3 || p[0] != "v1" || p[1] != listing { return .None }
+    match parse_u(p[2]) {
+        .Some(v) => .Some(v.to_i64())
+        .None => .None
+    }
+}
+
+/// The page size asked for, or an error text.
+pub fn limit_of(query: str) -> Result<u64, str> {
+    match query_param(query, "limit") {
+        .None => Result.Ok(DEFAULT_LIMIT)
+        .Some(s) => match parse_u(s) {
+            .Some(v) => if v < 1 || v > MAX_LIMIT { Result.Err("limit must be between 1 and ${MAX_LIMIT}") } else { Result.Ok(v) }
+            .None => Result.Err("limit must be a whole number")
+        }
+    }
+}
+
+/// {"data":[...],"has_more":bool,"next_cursor":"..."|null}
+pub fn page_json(items: Vec<str>, has_more: bool, next: Option<str>) -> str {
+    let o = std.bytes.Bytes.with_capacity(256)
+    o.push_str("{\"data\":[")
+    let first = true
+    for it in items {
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str(it)
+    }
+    o.push_str("],\"has_more\":${if has_more { "true" } else { "false" }},\"next_cursor\":")
+    if next is .Some(c) { o.push_str(q(c)) } else { o.push_str("null") }
+    o.push_str("}")
+    o.to_str() ?? "{}"
+}

@@ -1,0 +1,74 @@
+namespace server
+
+// The HTTP face. Every API route runs on the WORKER lane (BodyPlan.Worker): the reactor thread only moves
+// bytes, so a slow provider call, a lookup or a delivery can never stall health checks or reads. Excess
+// concurrent requests are shed with 503 + Retry-After instead of queueing without limit.
+
+pub const API_BODY_MAX: u64 = 65536
+pub const WEBHOOK_BODY_MAX: u64 = 262144
+
+priv fn method_of(m: str) -> http.Method {
+    if m == "POST" { return http.Method.Post }
+    if m == "DELETE" { return http.Method.Delete }
+    http.Method.Get
+}
+
+priv fn to_ctx(meta: http.RequestMeta, mut req: http.Request) -> Ctx {
+    let params: Vec<str> = []
+    for i in 0..4 { if req.param(i) is .Some(p) { params.push(p.clone()) } }
+    let q = std.bytes.Bytes.from_vec(req.query().to_vec()).to_str() ?? ""
+    Ctx {
+        route: meta.route_id
+        params
+        query: q
+        body: req.body_bytes().to_vec()
+        authorization: req.header("Authorization") ?? ""
+        idem_key: req.header("Idempotency-Key") ?? ""
+        content_type: req.header("Content-Type") ?? ""
+        host: req.header("Host") ?? ""
+        request_id: meta.request_id
+        signature: req.header(sim.SIGNATURE_HEADER) ?? ""
+    }
+}
+
+priv fn to_response(r: Resp) -> http.Response {
+    let out = http.Response.text(r.status, r.body.clone()).with_content_type("application/json")
+    for h in r.headers { out = out.with_header(h.0, h.1) }
+    out = out.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff")
+    out
+}
+
+/// What the router answers when no route matches (404) or the method is wrong (405).
+priv fn unmatched(meta: http.RequestMeta) -> http.Response {
+    if meta.match_status == 405 { return to_response(error_resp(ApiError.new(405, "method_not_allowed", "that method is not allowed on this path"), meta.request_id)) }
+    to_response(error_resp(err_not_found("route"), meta.request_id))
+}
+
+/// One request, start to finish. Used on the worker lane in production and inline by the in-process test harness.
+priv fn process(meta: http.RequestMeta, mut req: http.Request, settings: Settings) -> http.Outcome needs { Lane, sim.Worlds, std.sys.Random, std.sys.Clock } {
+    if meta.route_id == 0 { return http.Outcome.Reply(unmatched(meta)) }
+    let c = to_ctx(meta, mut req)
+    http.Outcome.Reply(to_response(handle_ctx(c, settings, now_secs())))
+}
+
+pub layer Api(settings: Settings): http.Exchange needs { Lane, sim.Worlds, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let table = route_table()
+        for i in 0..table.len() {
+            let rt = table[i].clone()
+            let max = if rt.name.starts_with("webhooks.") { WEBHOOK_BODY_MAX } else { API_BODY_MAX }
+            b.add_with_plan(method_of(rt.method), rt.path, (i + 1).to_u32(), http.BodyPlan.Worker { max_bytes: Option.Some(max) })?
+        }
+    }
+    /// Reached for requests that matched no route, and (under the in-process test harness, which has no
+    /// worker lane) for every route.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        process(meta, mut req, settings)
+    }
+}
+
+pub layer ApiWorker(settings: Settings): http.WorkerHandler needs { Lane, sim.Worlds, std.sys.Random, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        process(meta, mut req, settings)
+    }
+}

@@ -233,7 +233,7 @@ test "hub: a late or out-of-order event never fails because the ledger clock can
 // ── the waiting queue is bounded and never drops ─────────────────────────────
 
 priv fn t_cap(path: str) -> () needs { std.sys.Fs } fails { HubError } {
-    let cfg = HubConfig { max_age: 604800, max_attempts: 50, grace: 86400, body_limit: 262144, queue_cap: 2 }
+    let cfg = HubConfig { max_age: 604800, grace: 86400, body_limit: 262144, queue_cap: 2 }
     let h = start(path, cfg)?
     let r = try { cap_body(mut h)? }
     Hub.close(move h)

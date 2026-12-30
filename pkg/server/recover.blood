@@ -1,0 +1,116 @@
+namespace server
+
+// Recovery of calls whose outcome is unknown (a timeout, or a crash between the call and its record).
+// It respects what the provider says about itself (`capabilities`):
+//
+//   Native idempotency key  -> ask for the object first (create), then repeat the call with the SAME key
+//   NaturalKey (create)     -> look the payment up by our reference first; if it is not there, repeating is safe
+//                              (a duplicate reference is refused by the provider)
+//   NoProtection (capture, cancel, refund) -> NEVER repeat blindly: read the payment's status first. A capture
+//                              or cancel that is visibly not applied may be repeated (the provider refuses a
+//                              second one); a refund that is not visible is left for a person.
+//   Unsupported             -> a person decides.
+// Retries back off (10 s ... 1 h) for 6 hours; only then does the intent become stuck with a review.
+
+/// What recovery did with one intent.
+@derive(Copy, Eq, Show)
+pub enum Recovered { Done, Waiting, Stuck, Failed }
+
+priv fn wait(it: events.Intent, now: u64, why: str) -> Recovered needs { Lane } fails { ApiError } {
+    lane(Cmd.RetryLater { id: it.id, why: why.clone(), now, next_at: now + recovery_wait(it.attempts), resp: .None })?
+    Recovered.Waiting
+}
+
+priv fn stuck(it: events.Intent, now: u64, why: str) -> Recovered needs { Lane } fails { ApiError } {
+    lane(Cmd.Stuck { id: it.id, why: why.clone(), now })?
+    Recovered.Stuck
+}
+
+priv fn provider_id_of_intent(it: events.Intent) -> str {
+    match try { provider_http.json_object(std.bytes.of_str(it.request).view_of(), false)? } {
+        .Ok(o) => match try { provider_http.jstr(o, "provider_id", false)? } {
+            .Ok(v) => v ?? ""
+            .Err(_) => ""
+        }
+        .Err(_) => ""
+    }
+}
+
+priv fn finish(it: events.Intent, r: Result<CallOk, providers.ProviderError>, now: u64) -> Recovered needs { Lane } fails { ApiError } {
+    let resp = settle(it, r, now, 0)?
+    if resp.status >= 200 && resp.status < 300 { return Recovered.Done }
+    if resp.status == 202 { return Recovered.Waiting }
+    Recovered.Failed
+}
+
+/// Decide and act for one pending intent. `caps` is what the provider reports (tests pass their own).
+pub fn recover_one(it: events.Intent, caps: providers.Capabilities, now: u64) -> Recovered needs { Lane, sim.Worlds } fails { ApiError } {
+    let age = if now > it.created_at { now - it.created_at } else { 0 }
+    if age > STUCK_AFTER { return stuck(it, now, "no clear answer after ${age} seconds of retrying")? }
+    // a provider key too old to be replayed must not be used again
+    let key_age = providers.key_age(it.provider_key, now) ?? 0
+    if key_age >= 23 * 3600 && it.kind != "create" { return stuck(it, now, "the provider key is too old to repeat safely and the outcome is still unknown")? }
+    if it.kind == "create" || it.kind == "checkout" {
+        match p_find(it.provider, it.reference) {
+            .Err(e) => return wait(it, now, "lookup failed: ${e.code}")?
+            .Ok(l) => match l.clone() {
+                .Found { p } => return finish(it, Result.Ok(CallOk.Pay { p: p.clone() }), now)?
+                .NotFound { .. } => ()
+            }
+        }
+        match caps.create {
+            .Native => return finish(it, perform(it), now)?
+            .NaturalKey => return finish(it, perform(it), now)?
+            _ => return stuck(it, now, "the provider has no idempotency protection for creating payments and the payment was not found by its reference")?
+        }
+    }
+    if it.kind == "capture" || it.kind == "cancel" {
+        let idem = if it.kind == "capture" { caps.capture } else { caps.cancel }
+        if idem == providers.Idem.Native { return finish(it, perform(it), now)? }
+        if idem == providers.Idem.Unsupported { return stuck(it, now, "the provider cannot do this")? }
+        // no protection: read the status first
+        let pid = provider_id_of_intent(it)
+        match p_get(it.provider, pid) {
+            .Err(e) => return wait(it, now, "status check failed: ${e.code}")?
+            .Ok(p) => {
+                let applied = if it.kind == "capture" { p.captured > 0 || providers.PaymentState.has_money(p.state) } else { p.state == providers.PaymentState.Cancelled }
+                if applied { return finish(it, Result.Ok(CallOk.Pay { p: p.clone() }), now)? }
+                // visibly not applied: repeating a capture or cancel is safe (the provider refuses a second one)
+                return finish(it, perform(it), now)?
+            }
+        }
+    }
+    if it.kind == "refund" {
+        if caps.refund == providers.Idem.Native { return finish(it, perform(it), now)? }
+        let pid = provider_id_of_intent(it)
+        match p_get(it.provider, pid) {
+            .Err(e) => return wait(it, now, "status check failed: ${e.code}")?
+            .Ok(p) => {
+                for r in p.refunds {
+                    if r.reference == it.reference {
+                        return finish(it, Result.Ok(CallOk.Ref { r: providers.Refund { id: r.id.clone(), payment_id: p.id.clone(), reference: r.reference.clone(), amount: r.amount, state: providers.RefundState.Succeeded, created_at: r.at } }), now)?
+                    }
+                }
+                // not visible, and a second refund would be real money: only a person may decide
+                if it.attempts < 3 { return wait(it, now, "refund not visible yet")? }
+                return stuck(it, now, "the refund is not visible at the provider and this provider has no idempotency protection for refunds: check its dashboard before repeating")?
+            }
+        }
+    }
+    stuck(it, now, "unknown kind of call")?
+}
+
+/// One pass of the recovery job: every pending intent whose time has come.
+pub fn recover_due(now: u64) -> u64 needs { Lane, sim.Worlds } fails { ApiError } {
+    let due = match lane(Cmd.IntentsDue { now, limit: 50 })? {
+        .Intents { v } => v.clone()
+        _ => fail err_internal()
+    }
+    let n: u64 = 0
+    for it in due {
+        let caps = p_caps(it.provider)
+        recover_one(it, caps, now)?
+        n += 1
+    }
+    n
+}

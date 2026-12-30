@@ -1,0 +1,193 @@
+namespace server
+
+// The writer lane. The ledger file allows one process and one connection, so every Hub operation (reads
+// too) goes through ONE lock. Operations here are short and do no network: a provider call, a lookup or a
+// delivery is made by the caller BEFORE and AFTER taking the lane, never while holding it, so a slow
+// receiver cannot freeze the server.
+
+pub enum Cmd {
+    IdemLookup { account: str, key: str }
+    Begin { ni: events.NewIntent, payment: Option<providers.Payment>, idem: Option<events.IdemRef>, now: u64 }
+    Accept { id: i64, provider_ref: str, now: u64, resp: Option<events.IdemResp> }
+    Fail { id: i64, error: str, now: u64, resp: Option<events.IdemResp> }
+    RetryLater { id: i64, why: str, now: u64, next_at: u64, resp: Option<events.IdemResp> }
+    Stuck { id: i64, why: str, now: u64 }
+    Settle { id: i64, state: str, now: u64 }
+    Intent { id: i64 }
+    IntentsDue { now: u64, limit: u64 }
+    GetPayment { id: str }
+    PaymentJson { id: str }
+    ReferenceTaken { provider: str, reference: str }
+    Receive { ev: providers.Event, raw: Vec<u8>, now: u64 }
+    RecordOther { provider: str, parsed: providers.Parsed, raw: Vec<u8>, now: u64 }
+    SweepPlan { now: u64 }
+    SweepFinish { now: u64, results: Vec<events.LookupResult> }
+    DeliveryPlan { now: u64, limit: u64 }
+    DeliveryRecord { outcomes: Vec<events.DeliveryOutcome>, now: u64 }
+    ExpireDue { now: u64 }
+    ResolveReview { id: i64, how: str, now: u64 }
+    Requeue { provider: str, event_id: str, now: u64 }
+    Replay { event_id: str, now: u64 }
+    AddEndpoint { spec: events.EndpointSpec, policy: provider_http.OutboundPolicy }
+    SetEndpoint { id: str, on: bool }
+    Exec { stmts: Vec<ledger_store.Stmt> }
+    Query { sql: str, params: Vec<ledger_store.Param> }
+    /// A JSON view: what = payments, refunds, events, reviews, outbox, endpoints, keys, jobs, accounts, entries, tx, trial_balance, summary, refund, event
+    Read { what: str, a: str, after: i64, limit: u64 }
+    Audit
+    Status
+}
+
+pub enum Out {
+    Unit
+    Id { v: i64 }
+    Idem { v: Option<events.IdemRow> }
+    Intent { v: events.Intent }
+    Intents { v: Vec<events.Intent> }
+    Payment { v: Option<providers.Payment> }
+    Text { v: str }
+    Rows { v: Vec<Vec<ledger_store.Param>> }
+    Received { v: events.Received }
+    Events { v: Vec<providers.Event> }
+    Sweep { v: events.SweepReport }
+    Jobs { v: Vec<events.DeliveryJob> }
+    Delivery { v: events.DeliveryReport }
+    Count { v: u64 }
+    Handled { v: Vec<payments.Handled> }
+    Kind { v: events.ReceiveKind }
+    Bool { v: bool }
+    Err { e: events.HubError }
+}
+
+priv fn unit(r: Result<(), events.HubError>) -> Out {
+    match r {
+        .Ok(_) => Out.Unit
+        .Err(e) => Out.Err { e: e.clone() }
+    }
+}
+
+priv fn text_or(r: Result<Option<str>, events.HubError>) -> Out {
+    match r {
+        .Ok(o) => match o {
+            .Some(t) => Out.Text { v: t.clone() }
+            .None => Out.Err { e: events.HubError.NotFound }
+        }
+        .Err(e) => Out.Err { e: e.clone() }
+    }
+}
+
+priv fn read_view(mut hub: events.Hub, what: str, a: str, after: i64, limit: u64) -> Out needs { std.sys.Fs } {
+    if what == "payments" { return match try { payments_page(mut hub, a, after, limit)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "refunds" { return match try { refunds_page(mut hub, a, after, limit)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "events" { return match try { events_page(mut hub, a, after, limit)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "reviews" { return match try { reviews_page(mut hub, a, after, limit)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "outbox" { return match try { outbox_page(mut hub, a, after, limit)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "endpoints" { return match try { endpoints_page(mut hub, after, limit)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "keys" { return match try { keys_json(mut hub)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "jobs" { return match try { jobs_json(mut hub)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "summary" { return match try { summary_json(mut hub)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "accounts" { return Out.Text { v: ledger_accounts(hub, after, limit) } }
+    if what == "trial_balance" { return Out.Text { v: trial_balance(hub) } }
+    if what == "entries" {
+        return match ledger_entries(hub, parse_u(a) ?? 0, after, limit) {
+            .Some(t) => Out.Text { v: t }
+            .None => Out.Err { e: events.HubError.NotFound }
+        }
+    }
+    if what == "tx" {
+        return match ledger_tx(hub, parse_u(a) ?? 0) {
+            .Some(t) => Out.Text { v: t }
+            .None => Out.Err { e: events.HubError.NotFound }
+        }
+    }
+    if what == "refund" { return text_or(try { refund_by_id(mut hub, parse_i(a) ?? 0)? }) }
+    if what == "event" { return text_or(try { event_by_id(mut hub, parse_i(a) ?? 0)? }) }
+    Out.Err { e: events.HubError.NotFound }
+}
+
+priv fn run_cmd(mut hub: events.Hub, cmd: Cmd) -> Out needs { std.sys.Fs } {
+    match cmd {
+        .IdemLookup { account, key } => match try { events.Hub.idem_lookup(mut hub, account, key)? } { .Ok(v) => Out.Idem { v }, .Err(e) => Out.Err { e } }
+        .Begin { ni, payment, idem, now } => match try { events.Hub.intent_begin(mut hub, ni, payment, idem, now)? } { .Ok(v) => Out.Id { v }, .Err(e) => Out.Err { e } }
+        .Accept { id, provider_ref, now, resp } => unit(try { events.Hub.intent_accept(mut hub, id, provider_ref, now, resp)? })
+        .Fail { id, error, now, resp } => unit(try { events.Hub.intent_fail(mut hub, id, error, now, resp)? })
+        .RetryLater { id, why, now, next_at, resp } => unit(try { events.Hub.intent_retry_later(mut hub, id, why, now, next_at, resp)? })
+        .Stuck { id, why, now } => unit(try { events.Hub.intent_stuck(mut hub, id, why, now)? })
+        .Settle { id, state, now } => unit(try { events.Hub.intent_settle(mut hub, id, state, now)? })
+        .Intent { id } => match try { events.Hub.intent(mut hub, id)? } { .Ok(v) => Out.Intent { v }, .Err(e) => Out.Err { e } }
+        .IntentsDue { now, limit } => match try { events.Hub.intents_due(mut hub, now, limit)? } { .Ok(v) => Out.Intents { v }, .Err(e) => Out.Err { e } }
+        .GetPayment { id } => {
+            // by OUR id, or by the provider's id (an alias of ours)
+            let p = events.Hub.payment(hub, "sim", id)
+            Out.Payment { v: p }
+        }
+        .PaymentJson { id } => {
+            match events.Hub.payment(hub, "sim", id) {
+                .Some(p) => match try { payment_json(mut hub, p)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } }
+                .None => Out.Err { e: events.HubError.NotFound }
+            }
+        }
+        .ReferenceTaken { provider, reference } => {
+            let taken = false
+            for p in events.Hub.payments(hub) { if p.provider == provider && p.reference == reference { taken = true } }
+            Out.Bool { v: taken }
+        }
+        .Receive { ev, raw, now } => match try { events.Hub.receive(mut hub, ev, raw.view_of(), now)? } { .Ok(v) => Out.Received { v }, .Err(e) => Out.Err { e } }
+        .RecordOther { provider, parsed, raw, now } => match try { events.Hub.record_other(mut hub, provider, parsed, raw.view_of(), now)? } { .Ok(v) => Out.Kind { v }, .Err(e) => Out.Err { e } }
+        .SweepPlan { now } => match try { events.Hub.sweep_plan(mut hub, now)? } { .Ok(v) => Out.Events { v }, .Err(e) => Out.Err { e } }
+        .SweepFinish { now, results } => match try { events.Hub.sweep_finish(mut hub, now, results)? } { .Ok(v) => Out.Sweep { v }, .Err(e) => Out.Err { e } }
+        .DeliveryPlan { now, limit } => match try { events.Hub.delivery_plan(mut hub, now, limit)? } { .Ok(v) => Out.Jobs { v }, .Err(e) => Out.Err { e } }
+        .DeliveryRecord { outcomes, now } => match try { events.Hub.delivery_record(mut hub, outcomes, now)? } { .Ok(v) => Out.Delivery { v }, .Err(e) => Out.Err { e } }
+        .ExpireDue { now } => match try { events.Hub.expire_due(mut hub, now)? } { .Ok(v) => Out.Count { v }, .Err(e) => Out.Err { e } }
+        .ResolveReview { id, how, now } => unit(try { events.Hub.resolve_review(mut hub, id, how, now)? })
+        .Requeue { provider, event_id, now } => match try { events.Hub.requeue(mut hub, provider, event_id, now)? } { .Ok(v) => Out.Handled { v }, .Err(e) => Out.Err { e } }
+        .Replay { event_id, now } => match try { events.Hub.replay(mut hub, event_id, now)? } { .Ok(v) => Out.Count { v }, .Err(e) => Out.Err { e } }
+        .AddEndpoint { spec, policy } => unit(try { events.Hub.add_endpoint(mut hub, spec, policy)? })
+        .SetEndpoint { id, on } => unit(try { events.Hub.set_endpoint_enabled(mut hub, id, on)? })
+        .Exec { stmts } => unit(try { events.Hub.exec(mut hub, stmts)? })
+        .Query { sql, params } => match try { events.Hub.query(mut hub, sql, params.view_of())? } { .Ok(v) => Out.Rows { v }, .Err(e) => Out.Err { e } }
+        .Read { what, a, after, limit } => read_view(mut hub, what, a, after, limit)
+        .Audit => unit(try { events.Hub.audit(mut hub)? })
+        .Status => Out.Bool { v: !events.Hub.is_failed(hub) }
+    }
+}
+
+priv fn run_in(mut o: Option<events.Hub>, cmd: Cmd) -> Out needs { std.sys.Fs } {
+    match move o {
+        .Some(hub) => {
+            let r = run_cmd(mut hub, cmd)
+            o = .Some(move hub)
+            r
+        }
+        .None => {
+            o = .None
+            Out.Err { e: events.HubError.Failed }
+        }
+    }
+}
+
+priv fn mk_cell(move h: events.Hub) -> std.sync.Shared<std.sync.Mutex<Option<events.Hub>>> {
+    std.sync.Shared.new_mutex(Option.Some(move h))
+}
+
+priv fn drop_cell(move c: std.sync.Shared<std.sync.Mutex<Option<events.Hub>>>) needs { std.sys.Fs } {
+    std.sync.Shared.release_mutex_with(move c, { move o =>
+        match o {
+            .Some(hub) => events.Hub.close(move hub)
+            .None => ()
+        }
+    })
+}
+
+/// The one door to the Hub. Callable from any task.
+pub shareable service Lane {
+    fn run(cmd: Cmd) -> Out
+}
+
+pub layer Lane.Hub(move hub: events.Hub): Lane needs { std.sys.Fs } {
+    let cell: std.sync.Shared<std.sync.Mutex<Option<events.Hub>>> = mk_cell(move hub)
+    defer drop_cell(move cell)
+    fn run(cmd: Cmd) -> Out {
+        std.sync.Shared.with_mutex(cell, { mut o => run_in(mut o, cmd) })
+    }
+}

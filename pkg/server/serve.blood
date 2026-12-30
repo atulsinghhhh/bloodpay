@@ -1,0 +1,75 @@
+namespace server
+
+// Running the server: bind to 127.0.0.1, serve on the worker lane, run the timer, and shut down gracefully
+// on SIGINT or SIGTERM (stop accepting, let in-flight requests finish within the drain time, stop the timer
+// after its current pass, close the ledger cleanly).
+
+pub struct ServeCfg { port: u16, drain_ms: u64, workers: u64, max_in_flight: u64, intervals: Intervals, policy: provider_http.OutboundPolicy }
+
+pub fn ServeCfg.standard(port: u16) -> ServeCfg {
+    ServeCfg { port, drain_ms: 10000, workers: 4, max_in_flight: 32, intervals: Intervals.standard(), policy: provider_http.OutboundPolicy.standard() }
+}
+
+/// Seconds-resolution timer loop. Stops when `stop` is notified (checked every half second).
+priv fn timer_loop(cfg: ServeCfg, stop: std.sync.WaitFlag, done: std.sync.Atomic<u8>) -> () needs { Lane, sim.Worlds, provider_http.Http, crypto.Crypto, std.sys.Clock } {
+    let clocks = Clocks.new()
+    while done.load(std.sync.Ordering.Acquire) == 0u8 {
+        run_due_jobs(mut clocks, cfg.intervals, cfg.policy, now_secs())
+        if stop.wait_timeout(500000000) { break }
+    }
+}
+
+/// Wait for SIGINT or SIGTERM, then ask the server to drain. Also ends when `done` is set.
+priv fn signal_loop(handle: http.ServerHandle, done: std.sync.Atomic<u8>) -> () needs { std.sys.Signals } {
+    match try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } {
+        .Err(_) => ()
+        .Ok(w) => {
+            while done.load(std.sync.Ordering.Acquire) == 0u8 {
+                let got = try { std.sys.Signals.wait(w, Option.Some(500000000))? }
+                if got is .Ok(.Some(_)) {
+                    handle.shutdown()
+                    break
+                }
+            }
+            let _c = try { std.sys.Signals.close(move w)? }
+        }
+    }
+}
+
+/// Serve until a signal arrives; prints the address it bound.
+pub fn serve(cfg: ServeCfg, settings: Settings) -> () needs { Lane, sim.Worlds, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, provider_http.Http, crypto.Crypto, std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: cfg.max_in_flight, retry_after_secs: Option.Some(2) }, workers: cfg.workers, max_response_bytes: 0 })?
+    defer pool.release()
+    let done = std.sync.Atomic.new<u8>(0u8)
+    let stop = std.sync.WaitFlag.new()
+    provide { ApiWorker(settings), http.SseHub.None } {
+        scope {
+            let t_pool = fork { pool.run() }
+            let inner: Option<()> = try {
+                provide { http.WorkerLane.FromPool(pool) } {
+                    // 127.0.0.1 only: the address is never taken from configuration in this phase
+                    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: http.LOOPBACK, port: cfg.port, drain_ms: cfg.drain_ms })?
+                    defer handle.release()
+                    let _w = try { std.sys.Stdio.write_out("bloodpay: test mode only. Listening on http://127.0.0.1:${srv.port()}\n")? }
+                    let h_sig = handle.share()
+                    defer h_sig.release()
+                    let t_sig = fork { signal_loop(h_sig, done) }
+                    let t_jobs = fork { timer_loop(cfg, stop, done) }
+                    let ran: Option<()> = provide { Api(settings), http.Ticker.None, http.PipeLane.None } {
+                        try srv.run()
+                    }
+                    // draining is over: stop the timer (it finishes its current pass), then the signal watcher
+                    done.store(1u8, std.sync.Ordering.Release)
+                    stop.notify_all()
+                    std.tasks.Task.join_ok<()>(move t_jobs)
+                    std.tasks.Task.join_ok<()>(move t_sig)
+                    if ran is .None { std.sys.Stdio.eprintln("the server stopped because of an error") }
+                }
+            }
+            pool.close()
+            std.tasks.Task.join_ok<()>(move t_pool)
+            if inner is .None { std.sys.Stdio.eprintln("the server could not start") }
+        }
+    }
+    stop.close()
+}

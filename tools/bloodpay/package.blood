@@ -1,0 +1,26 @@
+/// The `bloodpay` binary: `serve` (the local test-mode API server), `init` (first API key) and the client
+/// commands that talk to a running server. Test mode only.
+Package {
+    name: "bloodpay"
+    version: "0.1.0"
+    entry: "bloodpay.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "server", source: .Path { path: "../../pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "events", source: .Path { path: "../../pkg/events" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "sim", source: .Path { path: "../../pkg/sim" }, caps: [] }
+        Dep { name: "providers", source: .Path { path: "../../pkg/providers" }, caps: [] }
+        Dep { name: "payments", source: .Path { path: "../../pkg/payments" }, caps: [] }
+        Dep { name: "ledger", source: .Path { path: "../../pkg/ledger" }, caps: [] }
+        Dep { name: "ledger_store", source: .Path { path: "../../pkg/ledger_store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "money", source: .Path { path: "../../pkg/money" }, caps: [] }
+        Dep { name: "mode", source: .Path { path: "../../pkg/mode" }, caps: [] }
+        Dep { name: "upi", source: .Path { path: "../../pkg/upi" }, caps: [] }
+        Dep { name: "qr", source: .Path { path: "../../pkg/qr" }, caps: [] }
+        Dep { name: "provider_http", source: .Path { path: "../../pkg/provider_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

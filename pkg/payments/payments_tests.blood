@@ -582,3 +582,17 @@ test "tracker: Razorpay-style events (order id for payments, attempt id for refu
     assert bal(l, "asset:provider_receivable:razorpay:INR") == 1000 + 1000 - 1000 - 400
     ledger.Ledger.audit(l)?
 }
+
+test "tracker: an event that keeps waiting is queued ONCE, however many times the waiting events are retried" {
+    let t = Tracker.new()
+    let e = dev("rz", "e_wait", .RefundSucceeded, "", 100, 5)
+    e.refund_id = "rf_1"
+    for h in Tracker.receive(mut t, e) { assert h.outcome == providers.Outcome.NeedsEarlier }
+    assert Tracker.waiting_count(t) == 1
+    for i in 0..20 { Tracker.retry_waiting(mut t) }
+    assert Tracker.waiting_count(t) == 1
+    // another unrelated event applying retries the queue too, and still leaves exactly one copy
+    Tracker.add(mut t, pay("rz", 1000))
+    let _x = Tracker.receive(mut t, ev("rz", "e_ok", .PaymentPending, 0, 3))
+    assert Tracker.waiting_count(t) <= 1
+}

@@ -1,0 +1,235 @@
+namespace server
+
+// Calls that move money: save the intent, call the provider (no lock), record the answer. The same
+// `perform` and `settle` serve the first attempt and the recovery job.
+
+pub enum CallOk {
+    Pay { p: providers.Payment }
+    Ref { r: providers.Refund }
+    Chk { c: providers.Checkout }
+}
+
+/// Seconds before the next recovery attempt after `attempts` tries.
+pub fn recovery_wait(attempts: u64) -> u64 {
+    let t: [u64; 8] = [10, 30, 60, 120, 300, 900, 1800, 3600]
+    t[if attempts > 7 { 7 } else { attempts }]
+}
+
+/// After this long without a clear answer the intent becomes stuck and a person is asked (6 hours).
+pub const STUCK_AFTER: u64 = 21600
+
+priv fn field(it: events.Intent, key: str) -> str {
+    match try { provider_http.json_object(std.bytes.of_str(it.request).view_of(), false)? } {
+        .Ok(o) => match try { provider_http.jstr(o, key, false)? } {
+            .Ok(v) => v ?? ""
+            .Err(_) => ""
+        }
+        .Err(_) => ""
+    }
+}
+
+priv fn currency_of(it: events.Intent) -> money.Currency {
+    match try { money.Currency.from_code(it.currency)? } {
+        .Ok(c) => c
+        .Err(_) => money.Currency.INR
+    }
+}
+
+/// Make the call an intent describes (with its saved provider key). No lock is held.
+pub fn perform(it: events.Intent) -> Result<CallOk, providers.ProviderError> needs { sim.Worlds } {
+    let pid = field(it, "provider_id")
+    if it.kind == "create" {
+        let req = providers.CreateRequest { reference: it.reference.clone(), amount: it.amount, currency: currency_of(it), method: providers.Method.parse(field(it, "method")), auto_capture: field(it, "auto") == "1", description: field(it, "description") }
+        return match p_create(it.provider, it.provider_key, req) {
+            .Ok(p) => Result.Ok(CallOk.Pay { p: p.clone() })
+            .Err(e) => Result.Err(e.clone())
+        }
+    }
+    if it.kind == "capture" {
+        return match p_capture(it.provider, it.provider_key, pid, it.amount) {
+            .Ok(p) => Result.Ok(CallOk.Pay { p: p.clone() })
+            .Err(e) => Result.Err(e.clone())
+        }
+    }
+    if it.kind == "cancel" {
+        return match p_cancel(it.provider, it.provider_key, pid) {
+            .Ok(p) => Result.Ok(CallOk.Pay { p: p.clone() })
+            .Err(e) => Result.Err(e.clone())
+        }
+    }
+    if it.kind == "refund" {
+        return match p_refund(it.provider, it.provider_key, pid, providers.RefundRequest { reference: it.reference.clone(), amount: it.amount }) {
+            .Ok(r) => Result.Ok(CallOk.Ref { r: r.clone() })
+            .Err(e) => Result.Err(e.clone())
+        }
+    }
+    Result.Err(providers.ProviderError.new(.Unsupported, .NothingCreated, "bad_intent", "unknown intent kind"))
+}
+
+/// The body an API client gets for a finished (or unknown) call.
+priv fn body_for(it: events.Intent, provider_id: str, outcome: str) -> str needs { Lane } fails { ApiError } {
+    if it.kind == "refund" {
+        let r = lane_text(Cmd.Read { what: "refund", a: "${it.id}", after: 0, limit: 1 })?
+        return with_field(r, "outcome", q(outcome))
+    }
+    let pj = lane_text(Cmd.PaymentJson { id: it.payment.clone() })?
+    let withid = if provider_id != "" { pj.replace("\"provider_id\":\"\"", "\"provider_id\":${q(provider_id)}") } else { pj.clone() }
+    with_field(withid, "outcome", q(outcome))
+}
+
+priv fn ok_status(it: events.Intent) -> u16 { if it.kind == "create" || it.kind == "refund" || it.kind == "checkout" { 201 } else { 200 } }
+
+/// Record what the provider said and say what to answer the client.
+///   success            -> accept (the provider's id becomes an alias), answer 2xx
+///   a definite refusal -> fail the intent (releases a refund's reservation), answer the error
+///   unknown outcome    -> stay pending with a backoff, answer 202 (the recovery job finishes it)
+pub fn settle(it: events.Intent, r: Result<CallOk, providers.ProviderError>, now: u64, request_id: u64) -> Resp needs { Lane } fails { ApiError } {
+    match r {
+        .Ok(ok) => {
+            let pid = match ok {
+                .Pay { p } => p.id.clone()
+                .Ref { r: rf } => rf.id.clone()
+                .Chk { c } => c.id.clone()
+            }
+            let body = body_for(it, pid, "accepted")?
+            lane(Cmd.Accept { id: it.id, provider_ref: pid, now, resp: .Some(events.IdemResp { status: ok_status(it).to_i64(), body: std.bytes.of_str(body) }) })?
+            Resp.json(ok_status(it), body)
+        }
+        .Err(e) => {
+            if e.certainty == providers.Certainty.Unknown {
+                let body = body_for(it, "", "unknown")?
+                lane(Cmd.RetryLater { id: it.id, why: "${e.code}: no clear answer", now, next_at: now + recovery_wait(it.attempts), resp: .Some(events.IdemResp { status: 202, body: std.bytes.of_str(body) }) })?
+                return Resp.json(202, body)
+            }
+            let ae = from_provider(e)
+            let rr = error_resp(ae, request_id)
+            lane(Cmd.Fail { id: it.id, error: "${e.code}", now, resp: .Some(events.IdemResp { status: rr.status.to_i64(), body: std.bytes.of_str(rr.body) }) })?
+            rr
+        }
+    }
+}
+
+// ── the idempotency check shared by every money-moving POST ─────────────────
+
+/// What to do about an Idempotency-Key: Replay a finished answer, or Go on.
+pub enum IdemCheck {
+    Replay { r: Resp }
+    Go { idem: events.IdemRef }
+}
+
+pub fn idem_check(c: Ctx, w: Who, method: str, path: str) -> IdemCheck needs { Lane } fails { ApiError } {
+    let key = c.idem_key.clone()
+    if key.len() == 0 { fail ApiError.new(400, "idempotency_key_required", "send an Idempotency-Key header (any unique text up to 255 bytes) on this request") }
+    if !plain_text_ok(key, 255) { fail err_bad("the Idempotency-Key must be plain text up to 255 bytes") }
+    let signed = std.bytes.Bytes.with_capacity(c.body.len() + 64)
+    signed.push_str("${method} ${path}\n")
+    signed.push_bytes(c.body.view_of())
+    let sha = std.crypto.sha256(signed.view_of())
+    let ref_ = events.IdemRef { account: w.account.clone(), key: key.clone(), method: method.clone(), path: path.clone(), req_sha: sha.to_vec() }
+    match lane(Cmd.IdemLookup { account: w.account.clone(), key })? {
+        .Idem { v } => {
+            if v is .Some(row) {
+                if row.req_sha != sha.to_vec() { fail ApiError.new(422, "idempotency_key_reused", "this Idempotency-Key was already used with a different request") }
+                if row.state != "done" { fail ApiError.new(409, "request_in_progress", "a request with this Idempotency-Key is still being processed; retry shortly") }
+                let body = std.bytes.Bytes.from_vec(row.response.clone()).to_str() ?? "{}"
+                return IdemCheck.Replay { r: Resp.json(row.status.to_u16(), body).with("Idempotent-Replayed", "true") }
+            }
+        }
+        _ => ()
+    }
+    IdemCheck.Go { idem: ref_ }
+}
+
+// ── the flows ────────────────────────────────────────────────────────────────
+
+priv fn new_payment_id() -> str needs { std.sys.Random } fails { ApiError } {
+    "bpay_${random_b32(10) ?? fail err_internal()}"
+}
+
+priv fn provider_key(id: str, now: u64) -> str { providers.new_key(now, id) }
+
+pub struct CreateIn { amount: i64, currency: money.Currency, reference: str, method: str, auto: bool, description: str, provider: str }
+
+pub fn parse_create(c: Ctx) -> CreateIn fails { ApiError } {
+    let o = body_object(c)?
+    let amount = f_int(o, "amount")? ?? fail err_invalid("amount is required (a whole number of minor units, e.g. 49900 for INR 499.00)")
+    if amount < 1 || amount > 100000000000 { fail err_invalid("amount must be between 1 and 100000000000") }
+    let cur = f_str(o, "currency")? ?? "INR"
+    if cur != "INR" && cur != "USD" { fail err_invalid("currency must be INR or USD") }
+    let currency = try { money.Currency.from_code(cur)? } catch { _ => fail err_invalid("unknown currency") }
+    let reference = f_str(o, "reference")? ?? ""
+    if reference.len() > 0 && !plain_text_ok(reference, 100) { fail err_invalid("reference must be plain text up to 100 bytes") }
+    let method = f_str(o, "method")? ?? "card"
+    if method != "card" && method != "upi" && method != "netbanking" && method != "wallet" && method != "other" { fail err_invalid("method must be card, upi, netbanking, wallet or other") }
+    let description = f_str(o, "description")? ?? ""
+    if !plain_text_ok(description, 200) { fail err_invalid("description must be plain text up to 200 bytes") }
+    let provider = f_str(o, "provider")? ?? "sim"
+    if !provider_ok(provider) { fail ApiError.new(422, "provider_not_configured", "provider ${provider} is not configured on this server (only sim is available)") }
+    CreateIn { amount, currency, reference, method, auto: f_bool(o, "auto_capture")? ?? true, description, provider }
+}
+
+pub fn create_payment(c: Ctx, w: Who, path: str, now: u64) -> Resp needs { Lane, sim.Worlds, std.sys.Random } fails { ApiError } {
+    need(w, "write")?
+    let in_ = parse_create(c)?
+    let chk = idem_check(c, w, "POST", path)?
+    let idem = match chk {
+        .Replay { r } => return r
+        .Go { idem } => idem
+    }
+    let id = new_payment_id()?
+    let reference = if in_.reference != "" { in_.reference.clone() } else { id.clone() }
+    if lane(Cmd.ReferenceTaken { provider: in_.provider.clone(), reference: reference.clone() })? is .Bool { v } {
+        if v { fail ApiError.new(409, "reference_in_use", "a payment with this reference already exists") }
+    }
+    let skeleton = providers.Payment.new(id, in_.provider, reference, in_.currency, in_.amount, providers.Method.parse(in_.method), in_.auto, now)
+    let ni = events.NewIntent { kind: "create", provider: in_.provider.clone(), payment: id.clone(), reference: reference.clone(), amount: in_.amount, currency: money.Currency.code(in_.currency), provider_key: provider_key(id, now), fp: "create", account: w.account.clone(), request: "{\"method\":${q(in_.method)},\"auto\":${q(if in_.auto { "1" } else { "0" })},\"description\":${q(in_.description)}}" }
+    let iid = match lane(Cmd.Begin { ni, payment: .Some(skeleton), idem: .Some(idem), now })? {
+        .Id { v } => v
+        _ => fail err_internal()
+    }
+    let it = match lane(Cmd.Intent { id: iid })? {
+        .Intent { v } => v.clone()
+        _ => fail err_internal()
+    }
+    // the provider is called here, with no lock held
+    settle(it, perform(it), now, c.request_id)?
+}
+
+/// capture / cancel / refund of an existing payment.
+pub fn change_payment(c: Ctx, w: Who, path: str, kind: str, payment: str, now: u64) -> Resp needs { Lane, sim.Worlds, std.sys.Random } fails { ApiError } {
+    need(w, "write")?
+    let o = if c.body.len() > 0 { body_object(c)? } else { provider_http.json_object(std.bytes.of_str("{}").view_of(), false) ?? fail err_internal() }
+    let chk = idem_check(c, w, "POST", path)?
+    let idem = match chk {
+        .Replay { r } => return r
+        .Go { idem } => idem
+    }
+    let p = match lane(Cmd.GetPayment { id: payment.clone() })? {
+        .Payment { v } => v ?? fail err_not_found("payment")
+        _ => fail err_internal()
+    }
+    let pid = lane(Cmd.Query { sql: "SELECT provider_ref FROM intents WHERE kind IN ('create', 'checkout') AND payment = ? AND state IN ('done', 'applied')", params: [txt(p.id)].to_vec() })?
+    let provider_id = match pid {
+        .Rows { v } => if v.len() > 0 { cell_text(v[0], 0) } else { "" }
+        _ => ""
+    }
+    if provider_id == "" { fail err_state("the provider has not answered the payment's creation yet; try again shortly") }
+    let amount = f_int(o, "amount")? ?? 0
+    if kind == "capture" && amount == 0 { amount = p.authorized }
+    if kind == "refund" && amount == 0 { amount = providers.Payment.refundable(p) }
+    if (kind == "capture" || kind == "refund") && (amount < 1 || amount > 100000000000) { fail err_invalid("amount must be a positive whole number of minor units") }
+    let reference = f_str(o, "reference")? ?? ""
+    if reference.len() > 0 && !plain_text_ok(reference, 100) { fail err_invalid("reference must be plain text up to 100 bytes") }
+    if kind == "refund" && reference == "" { reference = "bpay_rf_${random_b32(6) ?? fail err_internal()}" }
+    let tag = random_b32(6) ?? fail err_internal()
+    let ni = events.NewIntent { kind: kind.clone(), provider: p.provider.clone(), payment: p.id.clone(), reference: if kind == "refund" { reference } else { p.reference.clone() }, amount, currency: money.Currency.code(p.currency), provider_key: provider_key("${kind}_${tag}", now), fp: kind.clone(), account: w.account.clone(), request: "{\"provider_id\":${q(provider_id)}}" }
+    let iid = match lane(Cmd.Begin { ni, payment: .None, idem: .Some(idem), now })? {
+        .Id { v } => v
+        _ => fail err_internal()
+    }
+    let it = match lane(Cmd.Intent { id: iid })? {
+        .Intent { v } => v.clone()
+        _ => fail err_internal()
+    }
+    settle(it, perform(it), now, c.request_id)?
+}

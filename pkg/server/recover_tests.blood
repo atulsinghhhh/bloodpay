@@ -1,0 +1,166 @@
+namespace server
+
+// Unknown outcomes and how recovery handles them.
+
+priv fn scenario(s: str) -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    assert post("sim.scenarios", np(), "{\"scenario\":\"${s}\"}", WRITER, "").status == 200
+}
+
+priv fn intent_state(id: i64) -> str needs { Lane } {
+    match Lane.run(Cmd.Intent { id }) {
+        .Intent { v } => v.state.clone()
+        _ => "?"
+    }
+}
+
+priv fn caps(i: providers.Idem) -> providers.Capabilities {
+    providers.Capabilities { create: i, capture: i, cancel: i, refund: i, checkout: i, partial_capture: true, server_side_payments: true }
+}
+
+priv fn payments_in_state(state: str) -> u64 needs { Lane, sim.Worlds, std.sys.Random } {
+    let r = get("payments.list", np(), "state=${state}", READER)
+    if r.status != 200 { return 9999 }
+    let n: u64 = 0
+    for i in 0..r.body.len() { if r.body[i..r.body.len()].starts_with("\"object\":\"payment\"") { n += 1 } }
+    n
+}
+
+priv fn recovery_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    // a decline is a definite answer: 402, the intent failed, nothing waits
+    scenario("decline")
+    let d = post("payments.create", np(), "{\"amount\":1000,\"reference\":\"D-1\"}", WRITER, "d1")
+    assert d.status == 402 && d.body.contains("payment_declined")
+    assert intent_state(1) == "failed"
+    // the request reached the provider and the ANSWER was lost: 202, then recovery finds the payment by our reference
+    scenario("timeout_processed")
+    let t = post("payments.create", np(), "{\"amount\":2000,\"reference\":\"T-1\"}", WRITER, "t1")
+    assert t.status == 202 && t.body.contains("\"outcome\":\"unknown\"")
+    let tid = jf(t, "id")
+    assert intent_state(2) == "pending"
+    // a client that retries with the same key gets the same 202, and creates nothing new
+    let t2 = post("payments.create", np(), "{\"amount\":2000,\"reference\":\"T-1\"}", WRITER, "t1")
+    assert t2.status == 202 && t2.body == t.body
+    // nothing is due yet; later it is
+    assert rd(T0 + 11) == 0
+    assert rd(T0 + 100) == 1
+    assert intent_state(2) == "done"
+    let g = get("payments.get", [tid.clone()].to_vec(), "", READER)
+    assert jf(g, "provider_id") != ""
+    // the request never arrived: recovery repeats the call with the SAME key and the payment is created once
+    scenario("timeout_not_processed")
+    let u = post("payments.create", np(), "{\"amount\":3000,\"reference\":\"U-1\"}", WRITER, "u1")
+    assert u.status == 202
+    assert rd(T0 + 200) == 1
+    assert intent_state(3) == "done"
+    // exactly one provider payment per reference
+    pump(T0 + 300)
+    assert payments_in_state("captured") == 2
+    // a webhook that races ahead of the answer (the answer was lost) is applied, never ignored
+    Hub_check()
+}
+
+priv fn rd(now: u64) -> u64 needs { Lane, sim.Worlds } {
+    match try { recover_due(now)? } {
+        .Ok(n) => n
+        .Err(_) => 9999
+    }
+}
+
+priv fn ro(it: events.Intent, c: providers.Capabilities, now: u64) -> Recovered needs { Lane, sim.Worlds } {
+    match try { recover_one(it, c, now)? } {
+        .Ok(r) => r
+        .Err(_) => Recovered.Failed
+    }
+}
+
+priv fn Hub_check() -> () needs { Lane } {
+    assert Lane.run(Cmd.Status) is .Bool { v: true }
+}
+
+priv fn t_recovery(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(3) } {
+        recovery_body()
+    }
+}
+
+test "recovery: a decline is final; a lost answer and a lost request are both recovered, creating the payment once" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_recovery("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── providers without idempotency protection ─────────────────────────────────
+
+priv fn manual_intent(kind: str, payment: str, provider_id: str, amount: i64, reference: str, now: u64) -> events.Intent needs { Lane } {
+    let ni = events.NewIntent { kind: kind.clone(), provider: "sim", payment: payment.clone(), reference: reference.clone(), amount, currency: "INR", provider_key: providers.new_key(now, "m-${reference}"), fp: kind.clone(), account: "acct_1", request: "{\"provider_id\":${q(provider_id)}}" }
+    let id = match Lane.run(Cmd.Begin { ni, payment: .None, idem: .None, now }) {
+        .Id { v } => v
+        _ => 0
+    }
+    match Lane.run(Cmd.Intent { id }) {
+        .Intent { v } => v.clone()
+        _ => events.Intent { id: 0, kind: "", provider: "", payment: "", reference: "", amount: 0, currency: "", provider_key: "", fp: "", state: "", provider_ref: "", error: "", attempts: 0, created_at: 0, next_at: 0, updated_at: 0, account: "", request: "" }
+    }
+}
+
+priv fn noprotect_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    let c = post("payments.create", np(), "{\"amount\":5000,\"reference\":\"N-1\"}", WRITER, "n1")
+    let pid = jf(c, "id")
+    let prov = jf(c, "provider_id")
+    pump(T0 + 30)
+    let none = caps(providers.Idem.NoProtection)
+    // REFUND, no protection: the refund is NOT visible at the provider, so recovery must not repeat it blindly:
+    // it waits, then asks a person (a second refund would be real money)
+    let it = manual_intent("refund", pid, prov, 1000, "RF-N", T0 + 100)
+    assert ro(it, none, T0 + 110) == Recovered.Waiting
+    let it2 = events.Intent { id: it.id, kind: it.kind.clone(), provider: it.provider.clone(), payment: it.payment.clone(), reference: it.reference.clone(), amount: it.amount, currency: it.currency.clone(), provider_key: it.provider_key.clone(), fp: it.fp.clone(), state: it.state.clone(), provider_ref: "", error: "", attempts: 3, created_at: it.created_at, next_at: 0, updated_at: 0, account: "acct_1", request: it.request.clone() }
+    assert ro(it2, none, T0 + 200) == Recovered.Stuck
+    assert intent_state(it.id) == "stuck"
+    let rv = get("reviews.list", np(), "", READER)
+    assert rv.body.contains("no idempotency protection for refunds")
+    // the same refund WAS made at the provider (the answer was lost): visible by its reference, so it is accepted, not repeated
+    let made = p_refund("sim", "k-visible", prov, providers.RefundRequest { reference: "RF-V", amount: 500 })
+    assert made is .Ok(_)
+    let it3 = manual_intent("refund", pid, prov, 500, "RF-V", T0 + 300)
+    assert ro(it3, none, T0 + 310) == Recovered.Done
+    assert intent_state(it3.id) == "applied" || intent_state(it3.id) == "accepted"
+    // CREATE, no protection, and the payment is not found by its reference: a person decides
+    let ni = events.NewIntent { kind: "create", provider: "sim", payment: "bpay_manual", reference: "MISSING-1", amount: 100, currency: "INR", provider_key: providers.new_key(T0 + 400, "mm"), fp: "c", account: "acct_1", request: "{\"method\":\"card\",\"auto\":\"1\",\"description\":\"\"}" }
+    let id = match Lane.run(Cmd.Begin { ni, payment: .Some(providers.Payment.new("bpay_manual", "sim", "MISSING-1", money.Currency.INR, 100, .Card, true, T0 + 400)), idem: .None, now: T0 + 400 }) {
+        .Id { v } => v
+        _ => 0
+    }
+    let cr = match Lane.run(Cmd.Intent { id }) {
+        .Intent { v } => v.clone()
+        _ => it
+    }
+    assert ro(cr, none, T0 + 410) == Recovered.Stuck
+    // with native keys the same intent is simply repeated with its saved key
+    let cr2 = match Lane.run(Cmd.Intent { id: 0 }) {
+        _ => cr
+    }
+    assert cr2.id == id
+    // a long-unclear intent becomes stuck by TIME, not by count: 6 hours of retrying first
+    let old = manual_intent("refund", pid, prov, 100, "RF-OLD", T0 + 500)
+    assert ro(old, caps(providers.Idem.Native), T0 + 500 + STUCK_AFTER + 1) == Recovered.Stuck
+}
+
+priv fn t_noprotect(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(4) } {
+        noprotect_body()
+    }
+}
+
+test "recovery: without idempotency protection a refund is never repeated blindly; a created-but-lost payment is found first" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_noprotect("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

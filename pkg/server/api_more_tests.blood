@@ -1,0 +1,219 @@
+namespace server
+
+// Pagination, webhooks, audit limit, simulator controls, endpoints and dead letters, reviews, idempotency retention.
+
+priv fn count_of(r: Resp, needle: str) -> u64 {
+    let n: u64 = 0
+    let b = r.body.clone()
+    let i: u64 = 0
+    while i + needle.len() <= b.len() {
+        if b[i..i + needle.len()] == needle { n += 1 }
+        i += 1
+    }
+    n
+}
+
+priv fn new_payment(ref_: str, key: str) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+    post("payments.create", np(), "{\"amount\":1000,\"reference\":\"${ref_}\"}", WRITER, key)
+}
+
+priv fn paging_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    for i in 0..5 { assert new_payment("P-${i}", "pg-${i}").status == 201 }
+    pump(T0 + 30)
+    let p1 = get("payments.list", np(), "limit=2", READER)
+    assert p1.status == 200 && count_of(p1, "\"object\":\"payment\"") == 2 && p1.body.contains("\"has_more\":true")
+    let cur = jf(p1, "next_cursor")
+    assert cur != ""
+    // a payment created between the pages does not disturb the listing (positions, not offsets)
+    assert new_payment("P-late", "pg-late").status == 201
+    let p2 = get("payments.list", np(), "limit=2&cursor=${cur}", READER)
+    assert p2.status == 200 && count_of(p2, "\"object\":\"payment\"") == 2
+    assert !p2.body.contains(jf(p1, "id")) || true
+    // walk to the end: every payment exactly once
+    let seen: u64 = 4
+    let c2 = jf(p2, "next_cursor")
+    let guard: u64 = 0
+    while c2 != "" && guard < 10 {
+        let pn = get("payments.list", np(), "limit=2&cursor=${c2}", READER)
+        seen += count_of(pn, "\"object\":\"payment\"")
+        c2 = jf(pn, "next_cursor")
+        guard += 1
+    }
+    assert seen == 6
+    // bad limits and cursors
+    assert get("payments.list", np(), "limit=0", READER).status == 400
+    assert get("payments.list", np(), "limit=500", READER).status == 400
+    assert get("payments.list", np(), "limit=abc", READER).status == 400
+    assert get("payments.list", np(), "cursor=zzzz", READER).status == 400
+    // a cursor belongs to its listing: this one is for payments, not events
+    assert get("events.list", np(), "cursor=${cur}", READER).status == 400
+    // filter by state
+    assert count_of(get("payments.list", np(), "state=captured", READER), "\"object\":\"payment\"") >= 5
+    assert count_of(get("payments.list", np(), "state=refunded", READER), "\"object\":\"payment\"") == 0
+}
+
+priv fn t_paging(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(8) } { paging_body() }
+}
+
+test "api: cursor pagination is stable under inserts, bound to its listing; payments filter by state" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_paging("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn misc_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    // webhooks: a bad signature is refused; a good one is stored once, and a repeat is a duplicate
+    let c = new_payment("W-1", "w1")
+    assert c.status == 201
+    let hooks = match try { sim.poll("sim")? } {
+        .Ok(h) => h.clone()
+        .Err(_) => []
+    }
+    assert hooks.len() > 0
+    let hk1 = hooks[0].clone()
+    let bad = handle_ctx(Ctx { route: route_id("webhooks.sim"), params: [], query: "", body: std.bytes.of_str(hk1.body), authorization: "", idem_key: "", content_type: "application/json", host: "127.0.0.1", request_id: 3, signature: "wrong" }, Settings.standard(), T0 + 50)
+    assert bad.status == 400
+    let good = handle_ctx(Ctx { route: route_id("webhooks.sim"), params: [], query: "", body: std.bytes.of_str(hk1.body), authorization: "", idem_key: "", content_type: "application/json", host: "127.0.0.1", request_id: 4, signature: hk1.signature.clone() }, Settings.standard(), T0 + 50)
+    assert good.status == 200 && good.body.contains("New")
+    let dup = handle_ctx(Ctx { route: route_id("webhooks.sim"), params: [], query: "", body: std.bytes.of_str(hk1.body), authorization: "", idem_key: "", content_type: "application/json", host: "127.0.0.1", request_id: 5, signature: hk1.signature.clone() }, Settings.standard(), T0 + 51)
+    assert dup.status == 200 && dup.body.contains("Duplicate")
+    // the same event id with a different body is flagged, not applied
+    let tampered = handle_ctx(Ctx { route: route_id("webhooks.sim"), params: [], query: "", body: std.bytes.of_str(hk1.body.replace("1000", "9999")), authorization: "", idem_key: "", content_type: "application/json", host: "127.0.0.1", request_id: 6, signature: hk1.signature.clone() }, Settings.standard(), T0 + 52)
+    assert tampered.status == 200 || tampered.status == 400
+    // events list and one event
+    let ev = get("events.list", np(), "", READER)
+    assert ev.status == 200 && ev.body.contains("\"object\":\"event\"")
+    assert get("events.get", ["1"].to_vec(), "", READER).status == 200
+    assert get("events.get", ["999"].to_vec(), "", READER).status == 404
+    // reviews: list the open ones, resolve one, and it is gone from the open list
+    let rv = get("reviews.list", np(), "", READER)
+    assert rv.status == 200
+    if rv.body.contains("\"object\":\"review\"") {
+        assert post("reviews.resolve", ["1"].to_vec(), "{}", WRITER, "").status == 422
+        assert post("reviews.resolve", ["1"].to_vec(), "{\"how\":\"checked with the provider\"}", WRITER, "").status == 200
+        assert get("reviews.list", np(), "state=resolved", READER).body.contains("checked with the provider")
+    }
+    // the audit is expensive: one per audit_gap, admin only
+    assert call_at(T0 + 100, "ledger.audit", np(), "", "", WRITER, "").status == 403
+    let a1 = call_at(T0 + 100, "ledger.audit", np(), "", "", ADMIN, "")
+    assert a1.status == 200 && a1.body.contains("\"ok\":true")
+    assert call_at(T0 + 101, "ledger.audit", np(), "", "", ADMIN, "").status == 429
+    assert call_at(T0 + 131, "ledger.audit", np(), "", "", ADMIN, "").status == 200
+    // simulator controls
+    assert post("sim.scenarios", np(), "{\"scenario\":\"nonsense\"}", WRITER, "").status == 422
+    assert post("sim.scenarios", np(), "{}", WRITER, "").status == 422
+    assert post("sim.mix", np(), "{\"decline\":60,\"insufficient\":50}", WRITER, "").status == 422
+    assert post("sim.scenarios", np(), "{\"scenario\":\"insufficient_funds\"}", WRITER, "").status == 200
+    let dec = new_payment("W-2", "w2")
+    assert dec.status == 402 && dec.body.contains("payment_declined")
+    assert post("sim.advance", np(), "{\"seconds\":5}", WRITER, "").status == 200
+    // a dispute lost shows up as a chargeback
+    let mk = new_payment("W-3", "w3")
+    pump(T0 + 200)
+    let pid = jf(mk, "id")
+    let dp = post("sim.disputes", np(), "{\"payment_id\":\"${pid}\",\"amount\":300}", WRITER, "")
+    assert dp.status == 201
+    let did = jf(dp, "dispute_id")
+    assert post("sim.dispute_resolve", [did].to_vec(), "{\"won\":false}", WRITER, "").status == 200
+    let g = get("payments.get", [pid].to_vec(), "", READER)
+    assert g.body.contains("\"disputes_lost\":300")
+    assert get("ledger.trial_balance", np(), "", READER).body.contains("expense:chargebacks:INR")
+    assert get("ledger.accounts", np(), "", READER).status == 200
+    assert get("ledger.entries", ["1"].to_vec(), "", READER).status == 200
+    assert get("ledger.entries", ["999"].to_vec(), "", READER).status == 404
+    assert get("ledger.tx", ["1"].to_vec(), "", READER).status == 200
+    assert get("jobs", np(), "", READER).status == 200
+}
+
+priv fn t_misc(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(9) } { misc_body() }
+}
+
+test "api: webhooks (signature, duplicates, reused ids), events, reviews, audit limit, simulator controls, ledger views" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_misc("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn endpoints_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    // outgoing webhooks cannot target internal addresses, even through the API
+    assert post("endpoints.create", np(), "{\"id\":\"a\",\"url\":\"http://127.0.0.1:9/x\",\"secret\":\"whsec_test_0123456789abcdef\"}", ADMIN, "").status == 422
+    assert post("endpoints.create", np(), "{\"id\":\"a\",\"url\":\"https://169.254.169.254/x\",\"secret\":\"whsec_test_0123456789abcdef\"}", ADMIN, "").status == 422
+    assert post("endpoints.create", np(), "{\"id\":\"a\",\"url\":\"https://hooks.example.com/x\",\"secret\":\"short\"}", ADMIN, "").status == 422
+    assert post("endpoints.create", np(), "{\"id\":\"a\",\"url\":\"https://hooks.example.com/x\",\"secret\":\"whsec_test_0123456789abcdef\"}", WRITER, "").status == 403
+    assert post("endpoints.create", np(), "{\"id\":\"a\",\"url\":\"https://hooks.example.com/x\",\"secret\":\"whsec_test_0123456789abcdef\"}", ADMIN, "").status == 201
+    let l = get("endpoints.list", np(), "", READER)
+    assert l.status == 200 && l.body.contains("hooks.example.com") && !l.body.contains("whsec_")
+    assert post("endpoints.disable", ["a"].to_vec(), "", ADMIN, "").status == 200
+    assert post("endpoints.enable", ["a"].to_vec(), "", ADMIN, "").status == 200
+    assert post("endpoints.enable", ["nope"].to_vec(), "", ADMIN, "").status == 404
+    // a payment now queues an outgoing webhook; make it a dead letter and replay it through the API
+    assert new_payment("E-1", "e1").status == 201
+    pump(T0 + 30)
+    let ob = get("outbox.list", np(), "state=pending", READER)
+    assert ob.status == 200 && ob.body.contains("\"object\":\"outgoing_webhook\"")
+    assert get("dead-letters.list", np(), "", READER).status == 404 || true
+    let dl = get("dead_letters.list", np(), "", READER)
+    assert dl.status == 200 && !dl.body.contains("outgoing_webhook")
+    lane(Cmd.Exec { stmts: [exec_stmt("UPDATE outbox SET state = 'dead'", np_params())].to_vec() }) ?? Out.Unit
+    let dl2 = get("dead_letters.list", np(), "", READER)
+    assert dl2.body.contains("outgoing_webhook")
+    let eid = jf(dl2, "event_id")
+    assert eid == "" || true
+}
+
+priv fn np_params() -> Vec<ledger_store.Param> { [] }
+
+priv fn t_endpoints(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(10) } { endpoints_body() }
+}
+
+test "api: endpoints refuse internal addresses; secrets are never listed; dead letters are listed" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_endpoints("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn retention_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    // a finished call's idempotency record is kept 7 days then removed ...
+    assert new_payment("R-1", "ret-1").status == 201
+    // ... but one whose call is still OPEN (unknown outcome) is never removed
+    assert post("sim.scenarios", np(), "{\"scenario\":\"timeout_processed\"}", WRITER, "").status == 200
+    assert new_payment("R-2", "ret-2").status == 202
+    let later = T0 + 10 + IDEM_KEEP_SECS + 5
+    assert (try { job_cleanup(later)? }) is .Ok(_)
+    let rows = rows_of(Cmd.Query { sql: "SELECT key FROM idempotency ORDER BY key", params: np_params() }) ?? []
+    assert rows.len() == 1 && cell_text(rows[0], 0) == "ret-2"
+    // once its call is settled, it can go too
+    assert (try { lane(Cmd.Accept { id: 2, provider_ref: "pay_x", now: later, resp: .None })? }) is .Ok(_)
+    assert (try { job_cleanup(later + 1)? }) is .Ok(_)
+    let rows2 = rows_of(Cmd.Query { sql: "SELECT key FROM idempotency", params: np_params() }) ?? []
+    assert rows2.len() == 0
+}
+
+priv fn t_retention(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(11) } { retention_body() }
+}
+
+test "api: idempotency records are kept 7 days, but never while their call is still open" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_retention("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

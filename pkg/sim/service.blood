@@ -63,7 +63,7 @@ priv fn name_hash(s: str) -> u64 {
     h
 }
 
-priv struct Registry { seed: u64, worlds: Vec<World> }
+pub struct Registry { seed: u64, worlds: Vec<World> }
 
 priv fn dispatch(mut w: World, cmd: Cmd) -> Reply fails { providers.ProviderError } {
     match cmd {
@@ -99,7 +99,7 @@ priv fn dispatch(mut w: World, cmd: Cmd) -> Reply fails { providers.ProviderErro
     }
 }
 
-priv fn Registry.exec(mut r: Registry, world: str, cmd: Cmd) -> Reply fails { providers.ProviderError } {
+pub fn Registry.exec(mut r: Registry, world: str, cmd: Cmd) -> Reply fails { providers.ProviderError } {
     let at: Option<u64> = .None
     for i in 0..r.worlds.len() { if r.worlds[i].name == world { at = .Some(i) } }
     if at is .None {
@@ -109,7 +109,7 @@ priv fn Registry.exec(mut r: Registry, world: str, cmd: Cmd) -> Reply fails { pr
     dispatch(mut r.worlds[at ?? 0], cmd)?
 }
 
-priv fn new_registry(seed: u64) -> std.sync.Shared<std.sync.Mutex<Registry>> {
+pub fn new_registry(seed: u64) -> std.sync.Shared<std.sync.Mutex<Registry>> {
     std.sync.Shared.new_mutex(Registry { seed, worlds: [] })
 }
 

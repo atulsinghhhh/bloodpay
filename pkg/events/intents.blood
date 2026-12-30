@@ -1,0 +1,193 @@
+namespace events
+
+// Intents: what we are about to ask a provider to do, saved BEFORE the call.
+//
+//   begin    one transaction: the intent (state pending), for a new payment the payment under OUR id and OUR
+//            reference, a refund's reservation (it counts against what may still be refunded), and the API
+//            idempotency record. Nothing has been sent to the provider yet.
+//   (the caller now calls the provider, with the provider key saved in the intent, WITHOUT holding any lock)
+//   accept   the provider answered: the provider's id becomes an alias of our payment; state done (create,
+//            capture, cancel) or accepted (refund: until its succeeded/failed event arrives)
+//   fail     a definite refusal (a decline): state failed, the reservation is released
+//   retry_later / stuck   the outcome is unknown: it stays pending with a backoff, and becomes stuck (with a
+//            review) only after a long time. Recovery decides what to do by the provider's capabilities.
+// A webhook can arrive at any moment after `begin`: it finds the payment by our reference.
+
+@derive(Eq, Show)
+pub struct NewIntent { kind: str, provider: str, payment: str, reference: str, amount: i64, currency: str, provider_key: str, fp: str, account: str, request: str }
+
+/// An API idempotency key, scoped to the ACCOUNT (and the mode), never to the API key: a retry made with a
+/// rotated key is still the same request.
+@derive(Eq, Show)
+pub struct IdemRef { account: str, key: str, method: str, path: str, req_sha: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct IdemRow { state: str, status: i64, response: Vec<u8>, req_sha: Vec<u8>, intent: i64 }
+
+/// The answer to remember for an idempotency key.
+@derive(Eq, Show)
+pub struct IdemResp { status: i64, body: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct Intent {
+    id: i64, kind: str, provider: str, payment: str, reference: str, amount: i64, currency: str
+    provider_key: str, fp: str, state: str, provider_ref: str, error: str, attempts: u64
+    created_at: u64, next_at: u64, updated_at: u64, account: str, request: str
+}
+
+priv const INTENT_COLS: str = "id, kind, provider, payment, reference, amount, currency, provider_key, fp, state, provider_ref, error, attempts, created_at, next_at, updated_at, account, request"
+
+priv fn intent_of(r: Vec<ledger_store.Param>) -> Intent {
+    Intent {
+        id: cell_i(r, 0), kind: cell_s(r, 1), provider: cell_s(r, 2), payment: cell_s(r, 3), reference: cell_s(r, 4), amount: cell_i(r, 5), currency: cell_s(r, 6)
+        provider_key: cell_s(r, 7), fp: cell_s(r, 8), state: cell_s(r, 9), provider_ref: cell_s(r, 10), error: cell_s(r, 11), attempts: cell_i(r, 12).to_u64()
+        created_at: cell_i(r, 13).to_u64(), next_at: cell_i(r, 14).to_u64(), updated_at: cell_i(r, 15).to_u64(), account: cell_s(r, 16), request: cell_s(r, 17)
+    }
+}
+
+/// The saved answer for an idempotency key, if any.
+pub fn Hub.idem_lookup(mut h: Hub, account: str, key: str) -> Option<IdemRow> needs { std.sys.Fs } fails { HubError } {
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT state, status, response, req_sha, intent FROM idempotency WHERE account = ? AND mode = 'test' AND key = ?", [t(account), t(key)])? } catch { e => fail store_err(e) }
+    if rows.len() == 0 { return .None }
+    .Some(IdemRow { state: cell_s(rows[0], 0), status: cell_i(rows[0], 1), response: cell_b(rows[0], 2), req_sha: cell_b(rows[0], 3), intent: cell_i(rows[0], 4) })
+}
+
+priv fn idem_finish(resp: Option<IdemResp>, intent: i64, now: u64) -> Vec<ledger_store.Stmt> {
+    let out: Vec<ledger_store.Stmt> = []
+    if resp is .Some(r) {
+        out.push(st("UPDATE idempotency SET state = 'done', status = ?, response = ? WHERE intent = ? AND state = 'in_progress'", [n(r.status), ledger_store.Param.Blob { v: r.body.clone() }, n(intent)].to_vec()))
+    }
+    out
+}
+
+priv fn reserved(mut h: Hub, payment: str) -> i64 needs { std.sys.Fs } fails { HubError } {
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT COALESCE(SUM(amount), 0) FROM intents WHERE kind = 'refund' AND payment = ? AND state IN ('pending', 'accepted', 'stuck')", [t(payment)])? } catch { e => fail store_err(e) }
+    cell_i(rows[0], 0)
+}
+
+/// Save an intent before the provider is called. For `create` pass the new payment (it is registered under our
+/// id and reference in the same transaction). Returns the intent id.
+pub fn Hub.intent_begin(mut h: Hub, ni: NewIntent, new_payment: Option<providers.Payment>, idem: Option<IdemRef>, now: u64) -> i64 needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    let stmts: Vec<ledger_store.Stmt> = []
+    if idem is .Some(i) {
+        if Hub.idem_lookup(mut h, i.account, i.key)? is .Some(_) { fail .IdemConflict }
+    }
+    let kind = ni.kind.clone()
+    if kind == "create" || kind == "checkout" {
+        let p = new_payment ?? fail HubError.NotFound
+        try { mode.Mode.require_unlocked(p.mode)? } catch { e => fail HubError.Mode { e } }
+        if payments.Tracker.get(h.t, p.provider, p.id) is .Some(_) { fail .IdemConflict }
+        stmts.push(payment_row(p, "payment", now))
+        stmts.push(st("INSERT INTO steps(fmt, kind, ref, at) VALUES (?, 'reg', (SELECT seq FROM payments_reg WHERE provider = ? AND id = ?), ?)", [n(STEP_FMT), t(p.provider), t(p.id), u(now)].to_vec()))
+    } else {
+        let p = payments.Tracker.get(h.t, ni.provider, ni.payment) ?? fail HubError.NotFound
+        if kind == "capture" && p.state != providers.PaymentState.Authorized { fail HubError.InvalidState { why: "only an authorized payment can be captured (it is ${providers.PaymentState.name(p.state)})" } }
+        if kind == "cancel" && (providers.PaymentState.has_money(p.state) || providers.PaymentState.is_final(p.state) || p.state == providers.PaymentState.Failed) { fail HubError.InvalidState { why: "a payment in state ${providers.PaymentState.name(p.state)} cannot be cancelled" } }
+        if kind == "refund" {
+            if !providers.PaymentState.has_money(p.state) { fail HubError.InvalidState { why: "nothing was captured, so nothing can be refunded" } }
+            if ni.amount <= 0 { fail HubError.InvalidState { why: "a refund amount must be positive" } }
+            if ni.amount > providers.Payment.refundable(p) - reserved(mut h, ni.payment)? { fail HubError.RefundExceeds }
+        }
+    }
+    stmts.push(st("INSERT INTO intents(fmt, kind, provider, payment, reference, amount, currency, provider_key, fp, state, provider_ref, error, attempts, created_at, next_at, updated_at, account, mode, request, response) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', 0, ?, ?, ?, ?, 'test', ?, '')",
+        [n(STEP_FMT), t(ni.kind), t(ni.provider), t(ni.payment), t(ni.reference), n(ni.amount), t(ni.currency), t(ni.provider_key), t(ni.fp), u(now), u(now), u(now), t(ni.account), t(ni.request)].to_vec()))
+    if idem is .Some(i) {
+        stmts.push(st("INSERT INTO idempotency(account, mode, key, method, path, req_sha, state, status, response, intent, created_at) VALUES (?, 'test', ?, ?, ?, ?, 'in_progress', 0, x'', (SELECT max(id) FROM intents), ?)",
+            [t(i.account), t(i.key), t(i.method), t(i.path), ledger_store.Param.Blob { v: i.req_sha.clone() }, u(now)].to_vec()))
+    }
+    commit(mut h, stmts)?
+    if kind == "create" || kind == "checkout" {
+        if new_payment is .Some(p) { payments.Tracker.add(mut h.t, p) }
+    }
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT max(id) FROM intents", [])? } catch { e => fail store_err(e) }
+    cell_i(rows[0], 0)
+}
+
+pub fn Hub.intent(mut h: Hub, id: i64) -> Intent needs { std.sys.Fs } fails { HubError } {
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT ${INTENT_COLS} FROM intents WHERE id = ?", [n(id)])? } catch { e => fail store_err(e) }
+    if rows.len() == 0 { fail .NotFound }
+    intent_of(rows[0].clone())
+}
+
+/// Intents still pending whose time has come, oldest first.
+pub fn Hub.intents_due(mut h: Hub, now: u64, limit: u64) -> Vec<Intent> needs { std.sys.Fs } fails { HubError } {
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT ${INTENT_COLS} FROM intents WHERE state = 'pending' AND next_at <= ? ORDER BY id LIMIT ?", [u(now), u(limit)])? } catch { e => fail store_err(e) }
+    let out: Vec<Intent> = []
+    for r in rows { out.push(intent_of(r)) }
+    out
+}
+
+pub fn Hub.intents_list(mut h: Hub, state: str, after: i64, limit: u64) -> Vec<Intent> needs { std.sys.Fs } fails { HubError } {
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT ${INTENT_COLS} FROM intents WHERE (? = '' OR state = ?) AND id > ? ORDER BY id LIMIT ?", [t(state), t(state), n(after), u(limit)])? } catch { e => fail store_err(e) }
+    let out: Vec<Intent> = []
+    for r in rows { out.push(intent_of(r)) }
+    out
+}
+
+/// The provider answered. `provider_ref` is its id for the object (the payment, checkout or refund).
+pub fn Hub.intent_accept(mut h: Hub, id: i64, provider_ref: str, now: u64, resp: Option<IdemResp>) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    let it = Hub.intent(mut h, id)?
+    let stmts: Vec<ledger_store.Stmt> = []
+    let new_state = "done"
+    let alias = it.kind == "create" || it.kind == "checkout"
+    if alias {
+        stmts.push(alias_row(it.provider, provider_ref, it.payment, now))
+        stmts.push(st("INSERT INTO steps(fmt, kind, ref, at) VALUES (?, 'reg', (SELECT seq FROM payments_reg WHERE provider = ? AND kind = 'alias' AND id = ?), ?)", [n(STEP_FMT), t(it.provider), t(provider_ref), u(now)].to_vec()))
+    }
+    if it.kind == "refund" {
+        new_state = "accepted"
+        // the refund's own event may have raced ahead of this answer: then there is nothing left to wait for
+        let p = payments.Tracker.get(h.t, it.provider, it.payment)
+        if p is .Some(q) { for r in q.refunds { if r.id == provider_ref { new_state = "applied" } } }
+        let failed = try { ledger_store.Store.query(mut h.s, "SELECT count(*) FROM events_in WHERE kind = 'refund.failed' AND ev LIKE ?", [t("%|${provider_ref}|%")])? } catch { e => fail store_err(e) }
+        if cell_i(failed[0], 0) > 0 { new_state = "failed" }
+    }
+    stmts.push(st("UPDATE intents SET state = ?, provider_ref = ?, error = '', updated_at = ? WHERE id = ?", [t(new_state), t(provider_ref), u(now), n(id)].to_vec()))
+    for x in idem_finish(resp, id, now) { stmts.push(x.clone()) }
+    commit(mut h, stmts)?
+    if alias {
+        payments.Tracker.add_alias(mut h.t, it.provider, provider_ref, it.payment)
+        retry_pass(mut h, now)?
+    }
+    ()
+}
+
+/// A definite refusal (for example a decline): nothing was created; the reservation is released.
+pub fn Hub.intent_fail(mut h: Hub, id: i64, error: str, now: u64, resp: Option<IdemResp>) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    let stmts: Vec<ledger_store.Stmt> = [st("UPDATE intents SET state = 'failed', error = ?, updated_at = ? WHERE id = ?", [t(error), u(now), n(id)].to_vec())].to_vec()
+    for x in idem_finish(resp, id, now) { stmts.push(x.clone()) }
+    commit(mut h, stmts)?
+}
+
+/// The outcome is unknown: stay pending, try again at `next_at`, count the attempt.
+pub fn Hub.intent_retry_later(mut h: Hub, id: i64, why: str, now: u64, next_at: u64, resp: Option<IdemResp>) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    let stmts: Vec<ledger_store.Stmt> = [st("UPDATE intents SET attempts = attempts + 1, error = ?, next_at = ?, updated_at = ? WHERE id = ?", [t(why), u(next_at), u(now), n(id)].to_vec())].to_vec()
+    for x in idem_finish(resp, id, now) { stmts.push(x.clone()) }
+    commit(mut h, stmts)?
+}
+
+/// Still unclear after the long retry period: stop retrying and ask a person.
+pub fn Hub.intent_stuck(mut h: Hub, id: i64, why: str, now: u64) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    let it = Hub.intent(mut h, id)?
+    commit(mut h, [
+        st("UPDATE intents SET state = 'stuck', error = ?, updated_at = ? WHERE id = ?", [t(why), u(now), n(id)].to_vec())
+        review_stmt(now, "intent", "intent:${id}", "the ${it.kind} for payment ${it.payment} (reference ${it.reference}) sent to ${it.provider} is still unclear after ${it.attempts} tries: ${why}. Check the provider's dashboard, then resolve this review")
+    ].to_vec())?
+}
+
+/// A person says how a stuck intent ended (`done` or `failed`), and the review is resolved.
+pub fn Hub.intent_settle(mut h: Hub, id: i64, state: str, now: u64) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    if state != "done" && state != "failed" { fail HubError.InvalidState { why: "state must be done or failed" } }
+    let it = Hub.intent(mut h, id)?
+    if it.state != "stuck" { fail HubError.InvalidState { why: "the intent is not stuck" } }
+    commit(mut h, [
+        st("UPDATE intents SET state = ?, updated_at = ? WHERE id = ?", [t(state), u(now), n(id)].to_vec())
+        st("INSERT INTO review_resolutions(review_id, at, how) SELECT r.id, ?, ? FROM reviews r WHERE r.kind = 'intent' AND r.ref = ? AND NOT EXISTS (SELECT 1 FROM review_resolutions x WHERE x.review_id = r.id)", [u(now), t("settled as ${state}"), t("intent:${id}")].to_vec())
+    ].to_vec())?
+}

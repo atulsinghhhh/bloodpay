@@ -16,7 +16,7 @@ priv fn count(mut s: Store, table: str) -> i64 needs { std.sys.Fs } fails { Stor
 
 /// Turn a format-2 file into what an old (format 1) file looks like: only meta and journal.
 priv fn downgrade(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
-    for t in ["payments_reg", "events_in", "steps", "event_outcomes", "reviews", "review_resolutions", "endpoints", "outbox", "outbox_attempts"] {
+    for t in ["payments_reg", "events_in", "steps", "event_outcomes", "reviews", "review_resolutions", "endpoints", "outbox", "outbox_attempts", "intents", "api_keys", "idempotency", "jobs"] {
         raw_exec(path, "DROP TABLE IF EXISTS ${t}")?
     }
     raw_exec(path, "UPDATE meta SET v = 1 WHERE k = 'format'")?
@@ -32,7 +32,7 @@ priv fn t_migrate(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
     // opening an old file migrates it, after a BACKUP of the old file
     let s = Store.open(path, hk())?
     let r = try {
-        assert Store.format(mut s)? == 2
+        assert Store.format(mut s)? == 3
         assert digest(s) == want && Store.rows_saved(s) == n
         Store.audit(mut s)?
         // the new tables exist and are empty
@@ -47,13 +47,13 @@ priv fn t_migrate(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
     assert backup.len() > 0 && backup.len() == size_before
     // a second open does not migrate again and makes no second backup
     let s2 = Store.open(path, hk())?
-    let r2 = try { assert Store.format(mut s2)? == 2 }
+    let r2 = try { assert Store.format(mut s2)? == 3 }
     Store.close(move s2)
     r2?
     assert !(std.sys.Fs.exists("${path}.format1.bak.1") ?? true)
 }
 
-test "migration: a format-1 file is backed up, then moved to format 2 with the ledger untouched" {
+test "migration: a format-1 file is backed up, then moved to the current format with the ledger untouched" {
     provide { std.sys.Host } {
         let d = std.test.TempDir.with_prefix("lstore")?
         let r = try { t_migrate("${std.test.TempDir.path(d)}/a.db")? }
@@ -64,7 +64,7 @@ test "migration: a format-1 file is backed up, then moved to format 2 with the l
 
 priv fn t_future_format(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
     make_file(path)?
-    raw_exec(path, "UPDATE meta SET v = 3 WHERE k = 'format'")?
+    raw_exec(path, "UPDATE meta SET v = 4 WHERE k = 'format'")?
     expect_open_error(path, StoreError.BadFormat)
     assert !(std.sys.Fs.exists("${path}.format1.bak") ?? true)
 }
@@ -151,8 +151,8 @@ priv layer MigrationCutTarget(): std.sim.CutSweepTarget needs { std.sim.Disk, st
                 if r is .Err(_) { fail pw_err() }
             }
         }
-        // make it an OLD file
-        let d = try { downgrade("/ledger.db")? }
+        // make it an OLD file (format 2: the migration creates the four server tables)
+        let d = try { downgrade_to_2("/ledger.db")? }
         if d is .Err(_) { fail pw_err() }
     }
     fn run() fails { std.sys.IoError } {
@@ -175,7 +175,7 @@ priv layer MigrationCutTarget(): std.sim.CutSweepTarget needs { std.sim.Disk, st
                 let rows = Store.rows_saved(s)
                 Store.close(move s)
                 if audit is .Err(_) { return false }
-                let f_ok = match fmt { .Ok(x) => x == 2, .Err(_) => false }
+                let f_ok = match fmt { .Ok(x) => x == 3, .Err(_) => false }
                 f_ok && d == want.before && rows == want.rows_before
             }
         }
@@ -254,4 +254,38 @@ test "power loss during a unit of work: the ledger records and the event row are
     assert sweep.baseline()
     assert sweep.passed()
     assert sweep.edges() >= 10
+}
+
+/// A format-2 file (the events tables, no server tables).
+priv fn downgrade_to_2(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    for t in ["intents", "api_keys", "idempotency", "jobs"] { raw_exec(path, "DROP TABLE IF EXISTS ${t}")? }
+    raw_exec(path, "UPDATE meta SET v = 2 WHERE k = 'format'")?
+}
+
+priv fn t_migrate2(path: str) -> () needs { std.sys.Fs } fails { StoreError } {
+    let n = make_file(path)?
+    let s0 = Store.open(path, hk())?
+    let want = digest(s0)
+    Store.close(move s0)
+    downgrade_to_2(path)?
+    let s = Store.open(path, hk())?
+    let r = try {
+        assert Store.format(mut s)? == 3
+        assert digest(s) == want && Store.rows_saved(s) == n
+        assert count(mut s, "intents")? == 0 && count(mut s, "api_keys")? == 0 && count(mut s, "idempotency")? == 0
+        Store.audit(mut s)?
+    }
+    Store.close(move s)
+    r?
+    // the backup of the format-2 file exists
+    assert std.sys.Fs.exists("${path}.format2.bak") ?? false
+}
+
+test "migration: a format-2 file is backed up and gets the server tables, ledger untouched" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("lstore")?
+        let r = try { t_migrate2("${std.test.TempDir.path(d)}/a.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
 }

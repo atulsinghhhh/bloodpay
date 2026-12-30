@@ -1,0 +1,150 @@
+namespace server
+
+// The HTTP layer (in-process, no sockets) and the "a hanging delivery must not freeze the server" test.
+
+priv fn body_of(r: http.TestRes) -> str { std.bytes.Bytes.from_vec(r.body.clone()).to_str() ?? "" }
+
+priv fn http_body() -> () needs { Lane, sim.Worlds, std.sys.Random, std.sys.Clock } fails { http.RouteConflict } {
+    provide { Api(Settings.standard()) } {
+        let ts = http.TestServer.new()?
+        let h = ts.call(http.TestReq.get("/healthz").host("127.0.0.1:8787"))
+        assert h.status == 200 && h.has_header("X-Request-Id") && h.has_header("Cache-Control")
+        // unknown path and wrong method answer in the API's own error shape
+        let nf = ts.call(http.TestReq.get("/nope").host("127.0.0.1:8787"))
+        assert nf.status == 404 && body_of(nf).contains("\"code\":\"not_found\"")
+        let mm = ts.call(http.TestReq.delete("/v1/payments").host("127.0.0.1:8787"))
+        assert mm.status == 405 || mm.status == 404
+        // a Host header that is not a loopback name is refused (DNS rebinding)
+        let bad = ts.call(http.TestReq.get("/healthz").host("evil.example.com"))
+        assert bad.status == 400
+        // auth through the whole pipeline
+        let noauth = ts.call(http.TestReq.get("/v1/payments").host("127.0.0.1:8787"))
+        assert noauth.status == 401
+        let okr = ts.call(http.TestReq.get("/v1/payments").host("127.0.0.1:8787").bearer(READER))
+        assert okr.status == 200
+        // a body over the API limit is refused before it is read
+        let big: Vec<u8> = []
+        for i in 0..70000 { big.push(97) }
+        let tooBig = ts.call(http.TestReq.post("/v1/payments").host("127.0.0.1:8787").bearer(WRITER).header("Idempotency-Key", "big").header("Content-Type", "application/json").body_bytes(big.view_of()))
+        assert tooBig.status == 413
+        // the content type must be JSON
+        let ct = ts.call(http.TestReq.post("/v1/payments").host("127.0.0.1:8787").bearer(WRITER).header("Idempotency-Key", "ct1").header("Content-Type", "text/plain").body_text("{\"amount\":100}"))
+        assert ct.status == 415
+        // a full create through HTTP, then the same request again: the stored answer
+        let mk = http.TestReq.post("/v1/payments").host("127.0.0.1:8787").bearer(WRITER).header("Idempotency-Key", "http-1").header("Content-Type", "application/json").body_text("{\"amount\":2500,\"reference\":\"H-1\"}")
+        let first = ts.call(mk)
+        assert first.status == 201 && body_of(first).contains("\"id\":\"bpay_")
+        let mk2 = http.TestReq.post("/v1/payments").host("127.0.0.1:8787").bearer(WRITER).header("Idempotency-Key", "http-1").header("Content-Type", "application/json").body_text("{\"amount\":2500,\"reference\":\"H-1\"}")
+        let second = ts.call(mk2)
+        assert second.status == 201 && body_of(second) == body_of(first) && second.has_header("Idempotent-Replayed")
+    }
+}
+
+priv fn t_http(path: str) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(1) } {
+        let r = try { http_body()? }
+        assert r is .Ok(_)
+    }
+}
+
+test "http: error shapes, Host check, auth, size and type limits, idempotent replay, through the real request pipeline" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_http("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── a hanging delivery does not freeze the server ────────────────────────────
+
+pub shareable service Gate {
+    fn started() -> u64
+    fn mark()
+    fn wait()
+    fn open()
+}
+
+priv layer GateMem: Gate {
+    let st: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let go: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+    let flag: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    fn started() -> u64 { st.load(std.sync.Ordering.Acquire) }
+    fn mark() { let _ = st.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn wait() {
+        while go.load(std.sync.Ordering.Acquire) == 0u8 {
+            let _w = flag.wait_timeout(20000000)
+        }
+    }
+    fn open() {
+        go.store(1u8, std.sync.Ordering.Release)
+        flag.notify_all()
+    }
+}
+
+/// A receiver that never answers until the gate opens.
+priv layer HangingReceiver: provider_http.Http needs { Gate } {
+    fn send(req: provider_http.HttpRequest) -> provider_http.HttpResponse fails { provider_http.TransportError } {
+        Gate.mark()
+        Gate.wait()
+        provider_http.HttpResponse { status: 200, headers: [], body: [] }
+    }
+}
+
+priv fn sleep_ms(ms: u64) {
+    let f: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let _ = f.wait_timeout(ms * 1000000)
+}
+
+priv fn deliver_once() -> u64 needs { Lane, provider_http.Http, crypto.Crypto } {
+    match try { job_deliver(T0 + 100, provider_http.OutboundPolicy.standard())? } {
+        .Ok(n) => n
+        .Err(_) => 9999
+    }
+}
+
+priv fn hang_prepare(mut h: events.Hub) -> () needs { std.sys.Fs } fails { events.HubError } {
+    events.Hub.add_endpoint(mut h, events.EndpointSpec { id: "slow", url: "https://hooks.example.com/slow", secret: "whsec_test_0123456789abcdef", filter: "" }, provider_http.OutboundPolicy.standard())?
+    events.Hub.register_payment(mut h, providers.Payment.new("pay_h", "sim", "ORD-H", money.Currency.INR, 1000, .Upi, true, 5), 5)?
+    let e = providers.Event { id: "eh", provider: "sim", kind: .PaymentCaptured, payment_id: "pay_h", refund_id: "", dispute_id: "", amount: 1000, currency: money.Currency.INR, occurred_at: 9, code: "", attempt_id: "", reference: "", mode: mode.Mode.Test }
+    events.Hub.receive(mut h, e, std.bytes.of_str("b").view_of(), T0 + 50)?
+    ()
+}
+
+priv fn t_hang(path: str) -> () needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { events.HubError } {
+    let h = setup(path)?
+    let prep = try { hang_prepare(mut h)? }
+    if prep is .Err(e) {
+        events.Hub.close(move h)
+        fail e
+    }
+    provide { Lane.Hub(move h), sim.Worlds.Memory(1), GateMem, HangingReceiver, crypto.Unaudited } {
+        let ok: bool = scope {
+            let t = fork { deliver_once() }
+            let waited: u64 = 0
+            while Gate.started() == 0 && waited < 3000 {
+                sleep_ms(5)
+                waited += 5
+            }
+            // the delivery is now stuck inside the receiver. Reads AND writes must still be served.
+            let started = Gate.started() == 1
+            let rd = get("payments.list", np(), "", READER)
+            let wr = post("payments.create", np(), "{\"amount\":100,\"reference\":\"WHILE-HANGING\"}", WRITER, "hang-1")
+            let ok = started && rd.status == 200 && wr.status == 201
+            Gate.open()
+            let delivered = std.tasks.Task.join_ok<u64>(move t)
+            ok && delivered == 1
+        }
+        assert ok
+    }
+}
+
+test "lane: while a webhook delivery hangs in a slow receiver, reads and writes are still served" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_hang("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

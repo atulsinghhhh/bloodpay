@@ -7,8 +7,14 @@ namespace payments
 pub struct Tracker {
     priv payments: Vec<providers.Payment>
     priv waiting: Vec<providers.Event>
-    /// provider object ids that mean one of our payments: (provider, their id, our payment id).
-    priv aliases: Vec<(str, str, str)>
+    /// provider object ids that mean one of our payments: (provider, their id) -> our payment id.
+    priv aliases: std.SecureMap<str, str>
+    /// Lookups by name, so one event costs a few hash probes however many payments there are (a replay
+    /// of 100,000 events used to scan every payment for every event). The key seed is fixed: these maps
+    /// hold OUR OWN ids and references, and a fixed seed only weakens hash-flooding resistance.
+    priv by_id: std.SecureMap<str, u64>
+    priv by_ref: std.SecureMap<str, u64>
+    priv by_attempt: std.SecureMap<str, u64>
     /// Most events that may wait at once. A full queue never drops an event: `would_wait` lets the
     /// caller refuse the one that would not fit, so the provider sends it again.
     priv cap: u64
@@ -19,9 +25,16 @@ pub struct Tracker {
 /// The default limit on waiting events.
 pub const WAITING_CAP: u64 = 10000
 
-pub fn Tracker.new() -> Tracker { Tracker { payments: [], waiting: [], aliases: [], cap: WAITING_CAP, overflowed: false } }
+priv fn seed() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8]) }
 
-pub fn Tracker.with_cap(cap: u64) -> Tracker { Tracker { payments: [], waiting: [], aliases: [], cap, overflowed: false } }
+/// A map key that cannot be confused between providers (the provider's length comes first).
+priv fn pkey(provider: str, x: str) -> str { "${provider.len()}:${provider}${x}" }
+
+pub fn Tracker.new() -> Tracker { Tracker.with_cap(WAITING_CAP) }
+
+pub fn Tracker.with_cap(cap: u64) -> Tracker {
+    Tracker { payments: [], waiting: [], aliases: std.SecureMap.with_key(seed()), by_id: std.SecureMap.with_key(seed()), by_ref: std.SecureMap.with_key(seed()), by_attempt: std.SecureMap.with_key(seed()), cap, overflowed: false }
+}
 
 pub fn Tracker.is_full(t: Tracker) -> bool { t.waiting.len() >= t.cap }
 
@@ -37,8 +50,9 @@ pub fn Tracker.waiting_events(t: Tracker) -> Vec<providers.Event> { t.waiting.cl
 
 /// Learn that the provider's object `their_id` is our payment `ours` (found by asking the provider).
 pub fn Tracker.add_alias(mut t: Tracker, provider: str, their_id: str, ours: str) {
-    for a in t.aliases { if a.0 == provider && a.1 == their_id { return } }
-    t.aliases.push((provider.clone(), their_id.clone(), ours.clone()))
+    let k = pkey(provider, their_id)
+    if std.SecureMap.contains_str(t.aliases, k) { return }
+    t.aliases.insert(k, ours.clone())
 }
 
 /// Stop holding an event (it was marked stuck or ignored). True if it was waiting.
@@ -71,7 +85,10 @@ pub fn Tracker.would_wait(mut t: Tracker, ev: providers.Event) -> bool {
 /// Register a payment from a provider response (create_payment, get_payment or find_payment).
 /// Registering the same id again is ignored.
 pub fn Tracker.add(mut t: Tracker, p: providers.Payment) {
-    for q in t.payments { if q.provider == p.provider && q.id == p.id { return } }
+    let k = pkey(p.provider, p.id)
+    if std.SecureMap.contains_str(t.by_id, k) { return }
+    t.by_id.insert(k, t.payments.len())
+    if p.reference != "" { t.by_ref.insert(pkey(p.provider, p.reference), t.payments.len()) }
     t.payments.push(p.clone())
 }
 
@@ -84,16 +101,16 @@ pub fn Tracker.add_checkout(mut t: Tracker, provider: str, c: providers.Checkout
 }
 
 pub fn Tracker.get(t: Tracker, provider: str, id: str) -> Option<providers.Payment> {
-    for p in t.payments { if p.provider == provider && p.id == id { return .Some(p.clone()) } }
-    .None
+    match index_of(t, provider, id) {
+        .Some(i) => .Some(t.payments[i].clone())
+        .None => .None
+    }
 }
 
 pub fn Tracker.waiting_count(t: Tracker) -> u64 { t.waiting.len() }
 
 priv fn index_of(t: Tracker, provider: str, id: str) -> Option<u64> {
-    for i in 0..t.payments.len() {
-        if t.payments[i].provider == provider && t.payments[i].id == id { return .Some(i) }
-    }
+    if std.SecureMap.get_view_str(t.by_id, pkey(provider, id)) is .Some(i) { return .Some(i) }
     .None
 }
 
@@ -126,7 +143,8 @@ pub fn Tracker.retry_waiting(mut t: Tracker) -> Vec<Handled> {
             }
         }
         // events that arrived while retrying stay too
-        for w in still { t.waiting.push(w.clone()) }
+        // `one` already parked every event that still waits: add only the ones that are not there yet
+        for w in still { Tracker.park(mut t, w) }
     }
     out
 }
@@ -140,6 +158,7 @@ priv fn Tracker.one(mut t: Tracker, ev0: providers.Event) -> Handled {
         return Handled { event_id: ev.id.clone(), outcome: .NeedsEarlier, posting: .None, review: .None }
     }
     let h = handle(mut t.payments[at ?? 0], ev)
+    Tracker.index_attempts(mut t, at ?? 0)
     if h.outcome == providers.Outcome.NeedsEarlier { Tracker.park(mut t, ev) }
     h
 }
@@ -150,20 +169,15 @@ priv fn Tracker.one(mut t: Tracker, ev0: providers.Event) -> Handled {
 priv fn Tracker.resolve(mut t: Tracker, ev: providers.Event) -> providers.Event {
     if index_of(t, ev.provider, ev.payment_id) is .Some(_) { return ev.clone() }
     let ours = ""
-    for a in t.aliases { if a.0 == ev.provider && a.1 == ev.payment_id { ours = a.2.clone() } }
+    if std.SecureMap.get_view_str(t.aliases, pkey(ev.provider, ev.payment_id)) is .Some(o) { ours = o.to_owned() }
     // an event that names the customer ATTEMPT (a Razorpay pay_ id) instead of the order: find the payment that attempt belongs to
     if ours == "" {
-        for p in t.payments {
-            if p.provider == ev.provider && p.attempt_id != "" && p.attempt_id == ev.payment_id { ours = p.id.clone() }
-            for d in p.duplicates { if p.provider == ev.provider && d.attempt_id == ev.payment_id { ours = p.id.clone() } }
-        }
+        if std.SecureMap.get_view_str(t.by_attempt, pkey(ev.provider, ev.payment_id)) is .Some(i) { ours = t.payments[i].id.clone() }
     }
     if ours == "" && ev.reference != "" {
-        for p in t.payments {
-            if p.provider == ev.provider && p.reference == ev.reference {
-                ours = p.id.clone()
-                t.aliases.push((ev.provider.clone(), ev.payment_id.clone(), p.id.clone()))
-            }
+        if std.SecureMap.get_view_str(t.by_ref, pkey(ev.provider, ev.reference)) is .Some(i) {
+            ours = t.payments[i].id.clone()
+            t.aliases.insert(pkey(ev.provider, ev.payment_id), ours.clone())
         }
     }
     if ours == "" { return ev.clone() }
@@ -171,6 +185,13 @@ priv fn Tracker.resolve(mut t: Tracker, ev: providers.Event) -> providers.Event 
     if e2.attempt_id == "" { e2.attempt_id = ev.payment_id.clone() }
     e2.payment_id = ours
     e2
+}
+
+/// Remember the customer attempts a payment has seen, so an event that names only an attempt finds it.
+priv fn Tracker.index_attempts(mut t: Tracker, i: u64) {
+    let p = t.payments[i].clone()
+    if p.attempt_id != "" { t.by_attempt.insert(pkey(p.provider, p.attempt_id), i) }
+    for d in p.duplicates { if d.attempt_id != "" { t.by_attempt.insert(pkey(p.provider, d.attempt_id), i) } }
 }
 
 priv fn Tracker.park(mut t: Tracker, ev: providers.Event) {

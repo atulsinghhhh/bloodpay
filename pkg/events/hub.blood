@@ -36,14 +36,18 @@ pub enum HubError {
     NotFound
     /// The event is not stuck or ignored, so there is nothing to put back.
     NotRequeueable
+    /// A refund would exceed what is still refundable (captured, minus refunded, lost, disputed and already reserved).
+    RefundExceeds
+    /// The payment is not in a state that allows this.
+    InvalidState { why: str }
+    /// The same API idempotency key is already used (by a request still running or finished).
+    IdemConflict
 }
 
 @derive(Copy, Eq, Show)
 pub struct HubConfig {
     /// Seconds an event may wait for an earlier one before it is marked stuck (known payment) or ignored (unknown).
     max_age: u64
-    /// Sweeps an event may wait through.
-    max_attempts: u64
     /// Seconds an event for a payment we do not know may wait for it to be registered before it is ignored.
     grace: u64
     /// Largest inbound body kept.
@@ -53,7 +57,7 @@ pub struct HubConfig {
 }
 
 pub fn HubConfig.standard() -> HubConfig {
-    HubConfig { max_age: 7 * 86400, max_attempts: 50, grace: 86400, body_limit: 262144, queue_cap: 10000 }
+    HubConfig { max_age: 7 * 86400, grace: 86400, body_limit: 262144, queue_cap: 10000 }
 }
 
 pub struct Hub {
@@ -137,6 +141,21 @@ priv fn payment_row(p: providers.Payment, kind: str, now: u64) -> ledger_store.S
 /// Open the ledger file (migrating an older one, with a backup) and rebuild payment state from the saved steps.
 pub fn Hub.open(path: str, hash_key: [u8; 16], cfg: HubConfig) -> Hub needs { std.sys.Fs } fails { HubError } {
     let s = try { ledger_store.Store.open(path, hash_key)? } catch { e => fail store_err(e) }
+    let tr = payments.Tracker.with_cap(cfg.queue_cap)
+    let r = try { rebuild(mut s, mut tr)? }
+    match r {
+        .Ok(_) => Hub { s, t: tr, cfg, failed: false }
+        .Err(e) => {
+            ledger_store.Store.close(move s)
+            fail e
+        }
+    }
+}
+
+/// FOR GENERATING TEST DATA ONLY (the history-size measurement): the same Hub over a store with relaxed
+/// durability (`Store.open_unsafe_fast`). Never used by the server or by any tool that keeps real data.
+pub fn Hub.open_unsafe_fast(path: str, hash_key: [u8; 16], cfg: HubConfig) -> Hub needs { std.sys.Fs } fails { HubError } {
+    let s = try { ledger_store.Store.open_unsafe_fast(path, hash_key)? } catch { e => fail store_err(e) }
     let tr = payments.Tracker.with_cap(cfg.queue_cap)
     let r = try { rebuild(mut s, mut tr)? }
     match r {
@@ -324,6 +343,27 @@ priv fn register_row(mut h: Hub, q: providers.Payment, kind: str, created: u64) 
     let step = st("INSERT INTO steps(fmt, kind, ref, at) VALUES (?, 'reg', (SELECT seq FROM payments_reg WHERE provider = ? AND id = ?), ?)", [n(STEP_FMT), t(q.provider), t(q.id), u(created)].to_vec())
     commit(mut h, [row, step].to_vec())?
     payments.Tracker.add(mut h.t, q)
+    // events that were waiting for this payment apply NOW, not at the next scheduled look
+    retry_pass(mut h, created)?
+    ()
+}
+
+/// Run a list of changing statements as one transaction (the server's own tables: keys, idempotency, jobs).
+pub fn Hub.exec(mut h: Hub, stmts: Vec<ledger_store.Stmt>) -> () needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    commit(mut h, stmts)?
+}
+
+/// Expire every due ledger hold. Returns how many expired.
+pub fn Hub.expire_due(mut h: Hub, now: u64) -> u64 needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    match try { ledger_store.Store.expire_due(mut h.s, now)? } {
+        .Ok(c) => c
+        .Err(e) => {
+            h.failed = true
+            fail store_err(e)
+        }
+    }
 }
 
 // ── receiving events ─────────────────────────────────────────────────────────
@@ -408,6 +448,11 @@ priv fn fill_unit(mut h: Hub, known: Vec<providers.Event>, handled: Vec<payments
             [t(ev.provider), t(mode.Mode.name(ev.mode)), t(ev.id), u(now), t(outcome_name(hd.outcome)), t(key), n(amount)].to_vec()))
         if hd.outcome != providers.Outcome.NeedsEarlier {
             extras.push(st("UPDATE events_in SET status = 'applied' WHERE provider = ? AND mode = ? AND event_id = ?", [t(ev.provider), t(mode.Mode.name(ev.mode)), t(ev.id)].to_vec()))
+        }
+        // a refund we asked for has now been applied (or has failed): release its reservation
+        if hd.outcome != providers.Outcome.NeedsEarlier && ev.refund_id != "" {
+            if ev.kind == .RefundSucceeded { extras.push(st("UPDATE intents SET state = 'applied', updated_at = ? WHERE kind = 'refund' AND provider = ? AND provider_ref = ? AND state = 'accepted'", [u(now), t(ev.provider), t(ev.refund_id)].to_vec())) }
+            if ev.kind == .RefundFailed { extras.push(st("UPDATE intents SET state = 'failed', updated_at = ? WHERE kind = 'refund' AND provider = ? AND provider_ref = ? AND state = 'accepted'", [u(now), t(ev.provider), t(ev.refund_id)].to_vec())) }
         }
         if hd.review is .Some(text) { extras.push(review_stmt(now, "event", "${ev.provider}:${ev.id}", text)) }
         if hd.outcome == providers.Outcome.Applied || hd.outcome == providers.Outcome.LateSuccess || hd.outcome == providers.Outcome.DuplicateSuccess {

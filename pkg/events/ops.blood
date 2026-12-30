@@ -5,15 +5,30 @@ namespace events
 // An event that needs an EARLIER one (a refund before its capture, an event for a payment we have not
 // registered) waits. Waiting is bounded: after `grace` seconds an event for a payment we never heard
 // of is marked IGNORED (a shared provider account sends events for payments that are not ours: no
-// review is opened, so they cannot flood the queue); after `max_age` seconds or `max_attempts` sweeps
-// an event for a payment we DO know is marked STUCK and a review is opened. A stuck or ignored event
+// review is opened, so they cannot flood the queue, and never while one of our own calls to that
+// provider is still open); after `max_age` seconds (and only by time: how often we looked does not
+// shorten the wait) an event for a payment we DO know is marked STUCK and a review is opened. A stuck or ignored event
 // is never deleted: it stays saved, and `requeue` tries it again.
+
+/// Seconds after an event was received at which its Nth provider lookup (counting from 0) may be made:
+/// 0, 1 min, 3 min, 8 min, 23 min, 83 min, then every 6 hours. Looking is spaced out so the 7 days of
+/// waiting are not spent calling the provider every sweep.
+pub fn lookup_offset(n: u64) -> u64 {
+    let table: [u64; 6] = [0, 60, 180, 480, 1380, 4980]
+    if n < 6 { table[n] } else { 4980 + (n - 5) * 21600 }
+}
 
 @derive(Copy, Eq, Show)
 pub struct SweepReport { checked: u64, aliased: u64, ignored: u64, stuck: u64, applied: u64, lookup_failed: u64 }
 
 priv fn alias_row(provider: str, their: str, ours: str, now: u64) -> ledger_store.Stmt {
-    st("INSERT INTO payments_reg(fmt, provider, kind, id, reference, currency, amount, method, auto, created_at, mode) VALUES (?, ?, 'alias', ?, ?, 'INR', 0, 'other', 0, ?, 'test')", [n(STEP_FMT), t(provider), t(their), t(ours), u(now)].to_vec())
+    st("INSERT OR IGNORE INTO payments_reg(fmt, provider, kind, id, reference, currency, amount, method, auto, created_at, mode) VALUES (?, ?, 'alias', ?, ?, 'INR', 0, 'other', 0, ?, 'test')", [n(STEP_FMT), t(provider), t(their), t(ours), u(now)].to_vec())
+}
+
+/// Our own calls to this provider that have not finished (an event may be about one of them).
+priv fn open_call_count(mut h: Hub, provider: str) -> i64 needs { std.sys.Fs } fails { HubError } {
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT count(*) FROM intents WHERE provider = ? AND state IN ('pending', 'stuck')", [t(provider)])? } catch { e => fail store_err(e) }
+    cell_i(rows[0], 0)
 }
 
 priv fn still_waiting(h: Hub, provider: str, id: str) -> bool {
@@ -21,59 +36,91 @@ priv fn still_waiting(h: Hub, provider: str, id: str) -> bool {
     false
 }
 
-/// Try the waiting events again: first ask the provider who an unknown payment is, then retry, then
-/// retire the ones that waited too long. `Provider` is whichever provider layer the caller provides.
-pub fn Hub.sweep(mut h: Hub, now: u64) -> SweepReport needs { std.sys.Fs, providers.Provider } fails { HubError } {
+/// What a provider lookup found for one waiting event (made OUTSIDE any lock).
+@derive(Eq, Show)
+pub struct LookupResult { event: providers.Event, payment: Option<providers.Payment>, failed: bool }
+
+/// Step 1 of a sweep (short, under the lock): the waiting events for an UNKNOWN payment whose next lookup is
+/// due. Each one is counted as looked at, so lookups stay spaced out by `lookup_offset`.
+pub fn Hub.sweep_plan(mut h: Hub, now: u64) -> Vec<providers.Event> needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    let out: Vec<providers.Event> = []
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT ord, received_at, attempts, fmt, ev FROM events_in WHERE status = 'waiting' ORDER BY ord", [])? } catch { e => fail store_err(e) }
+    for r in rows {
+        let ev = try { decode_event(cell_i(r, 3), cell_s(r, 4))? } catch { _ => fail HubError.UnknownFormat { step: 0 } }
+        if !still_waiting(h, ev.provider, ev.id) { continue }
+        if payments.Tracker.knows(mut h.t, ev) { continue }
+        if now < cell_i(r, 1).to_u64() + lookup_offset(cell_i(r, 2).to_u64()) { continue }
+        commit(mut h, [st("UPDATE events_in SET attempts = attempts + 1 WHERE ord = ?", [n(cell_i(r, 0))].to_vec())].to_vec())?
+        out.push(ev.clone())
+    }
+    out
+}
+
+/// Step 3 of a sweep (short, under the lock): remember what the lookups found (a provider object that is
+/// one of OUR payments becomes an alias, and the waiting events apply at once), then retire the events
+/// that waited too long.
+pub fn Hub.sweep_finish(mut h: Hub, now: u64, results: Vec<LookupResult>) -> SweepReport needs { std.sys.Fs } fails { HubError } {
     guard(h)?
     let rep = SweepReport { checked: 0, aliased: 0, ignored: 0, stuck: 0, applied: 0, lookup_failed: 0 }
-    let rows = try { ledger_store.Store.query(mut h.s, "SELECT ord, event_id, provider, received_at, attempts, fmt, ev FROM events_in WHERE status = 'waiting' ORDER BY ord", [])? } catch { e => fail store_err(e) }
+    for res in results {
+        let ev = res.event.clone()
+        if res.failed { rep.lookup_failed += 1 }
+        if res.payment is .Some(p) {
+            if !still_waiting(h, ev.provider, ev.id) { continue }
+            let ours = ""
+            for q in payments.Tracker.all(h.t) { if q.provider == ev.provider && p.reference != "" && q.reference == p.reference { ours = q.id.clone() } }
+            if ours != "" {
+                let step = st("INSERT INTO steps(fmt, kind, ref, at) VALUES (?, 'reg', (SELECT seq FROM payments_reg WHERE provider = ? AND kind = 'alias' AND id = ?), ?)", [n(STEP_FMT), t(ev.provider), t(ev.payment_id), u(now)].to_vec())
+                commit(mut h, [alias_row(ev.provider, ev.payment_id, ours, now), step].to_vec())?
+                payments.Tracker.add_alias(mut h.t, ev.provider, ev.payment_id, ours)
+                rep.aliased += 1
+                rep.applied += retry_pass(mut h, now)?
+            }
+        }
+    }
+    let rows = try { ledger_store.Store.query(mut h.s, "SELECT ord, received_at, fmt, ev FROM events_in WHERE status = 'waiting' ORDER BY ord", [])? } catch { e => fail store_err(e) }
     for r in rows {
-        let ev = try { decode_event(cell_i(r, 5), cell_s(r, 6))? } catch { _ => fail HubError.UnknownFormat { step: 0 } }
+        let ev = try { decode_event(cell_i(r, 2), cell_s(r, 3))? } catch { _ => fail HubError.UnknownFormat { step: 0 } }
         if !still_waiting(h, ev.provider, ev.id) { continue }
         rep.checked += 1
         let ord = cell_i(r, 0)
-        let age = if now > cell_i(r, 3).to_u64() { now - cell_i(r, 3).to_u64() } else { 0 }
-        let attempts = cell_i(r, 4).to_u64() + 1
+        let age = if now > cell_i(r, 1).to_u64() { now - cell_i(r, 1).to_u64() } else { 0 }
         let known = payments.Tracker.knows(mut h.t, ev)
-        if !known && providers.Provider.name() == ev.provider {
-            // ask the provider: if it says this object is the payment we created under one of our references, remember that
-            match try { providers.Provider.get_payment(ev.payment_id)? } {
-                .Ok(p) => {
-                    let ours = ""
-                    for q in payments.Tracker.all(h.t) { if q.provider == ev.provider && p.reference != "" && q.reference == p.reference { ours = q.id.clone() } }
-                    if ours != "" {
-                        let step = st("INSERT INTO steps(fmt, kind, ref, at) VALUES (?, 'reg', (SELECT seq FROM payments_reg WHERE provider = ? AND kind = 'alias' AND id = ?), ?)", [n(STEP_FMT), t(ev.provider), t(ev.payment_id), u(now)].to_vec())
-                        commit(mut h, [alias_row(ev.provider, ev.payment_id, ours, now), step].to_vec())?
-                        payments.Tracker.add_alias(mut h.t, ev.provider, ev.payment_id, ours)
-                        rep.aliased += 1
-                        rep.applied += retry_pass(mut h, now)?
-                    }
-                }
-                .Err(_) => { rep.lookup_failed += 1 }
-            }
-        }
-        if !still_waiting(h, ev.provider, ev.id) { continue }
-        known = payments.Tracker.knows(mut h.t, ev)
         let key = "${ev.provider}:${ev.id}"
         let drop = st("INSERT INTO steps(fmt, kind, ref, at) VALUES (?, 'drop', ?, ?)", [n(STEP_FMT), n(ord), u(now)].to_vec())
-        if !known && age > h.cfg.grace {
-            commit(mut h, [drop, st("UPDATE events_in SET status = 'ignored', attempts = ? WHERE ord = ?", [u(attempts), n(ord)].to_vec())].to_vec())?
+        let open_calls = open_call_count(mut h, ev.provider)?
+        if !known && age > h.cfg.grace && open_calls == 0 {
+            commit(mut h, [drop, st("UPDATE events_in SET status = 'ignored' WHERE ord = ?", [n(ord)].to_vec())].to_vec())?
             payments.Tracker.drop_waiting(mut h.t, ev.provider, ev.id)
             rep.ignored += 1
-        } else if known && (age > h.cfg.max_age || attempts >= h.cfg.max_attempts) {
-            let why = "event ${ev.id} (${providers.EventKind.name(ev.kind)}) for payment ${ev.payment_id} has waited ${age} s and ${attempts} sweeps for an earlier event that never came; it is saved, not applied. Check the payment at the provider, then requeue it or resolve this review"
-            commit(mut h, [drop, st("UPDATE events_in SET status = 'stuck', attempts = ? WHERE ord = ?", [u(attempts), n(ord)].to_vec()), review_stmt(now, "stuck", key, why)].to_vec())?
+        } else if known && age > h.cfg.max_age {
+            let why = "event ${ev.id} (${providers.EventKind.name(ev.kind)}) for payment ${ev.payment_id} has waited ${age} s for an earlier event that never came; it is saved, not applied. Check the payment at the provider, then requeue it or resolve this review"
+            commit(mut h, [drop, st("UPDATE events_in SET status = 'stuck' WHERE ord = ?", [n(ord)].to_vec()), review_stmt(now, "stuck", key, why)].to_vec())?
             payments.Tracker.drop_waiting(mut h.t, ev.provider, ev.id)
             rep.stuck += 1
-        } else {
-            commit(mut h, [st("UPDATE events_in SET attempts = ? WHERE ord = ?", [u(attempts), n(ord)].to_vec())].to_vec())?
         }
     }
     rep
 }
 
+/// A whole sweep in one call (tests and single-threaded use): plan, ask the provider for each, finish.
+/// The server does NOT use this: it makes the lookups without holding its lane.
+pub fn Hub.sweep(mut h: Hub, now: u64) -> SweepReport needs { std.sys.Fs, providers.Provider } fails { HubError } {
+    let plan = Hub.sweep_plan(mut h, now)?
+    let results: Vec<LookupResult> = []
+    for ev in plan {
+        if providers.Provider.name() != ev.provider { continue }
+        match try { providers.Provider.get_payment(ev.payment_id)? } {
+            .Ok(p) => results.push(LookupResult { event: ev.clone(), payment: .Some(p), failed: false })
+            .Err(_) => results.push(LookupResult { event: ev.clone(), payment: .None, failed: true })
+        }
+    }
+    Hub.sweep_finish(mut h, now, results)?
+}
+
 /// One retry pass over the waiting events, saved as a step if anything changed. Returns how many were handled.
-priv fn retry_pass(mut h: Hub, now: u64) -> u64 needs { std.sys.Fs } fails { HubError } {
+pub fn retry_pass(mut h: Hub, now: u64) -> u64 needs { std.sys.Fs } fails { HubError } {
     let known = payments.Tracker.waiting_events(h.t)
     let handled = payments.Tracker.retry_waiting(mut h.t)
     if handled.len() == 0 { return 0 }

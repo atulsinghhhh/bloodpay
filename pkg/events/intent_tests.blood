@@ -1,0 +1,195 @@
+namespace events
+
+// Intents saved before a provider call: recovery after a crash, reservations, idempotency.
+
+priv fn new_create(id: str, reference: str) -> NewIntent {
+    NewIntent { kind: "create", provider: "sim", payment: id.clone(), reference: reference.clone(), amount: 1000, currency: "INR", provider_key: "bp1.1.k-${id}", fp: "fp-${id}", account: "acct_1", request: "{}" }
+}
+
+priv fn new_refund(id: str, amount: i64) -> NewIntent {
+    NewIntent { kind: "refund", provider: "sim", payment: id.clone(), reference: "ORD-1", amount, currency: "INR", provider_key: "bp1.1.rk-${amount}", fp: "r", account: "acct_1", request: "{}" }
+}
+
+priv fn idem(key: str) -> IdemRef {
+    IdemRef { account: "acct_1", key: key.clone(), method: "POST", path: "/v1/payments", req_sha: [1u8, 2u8, 3u8].to_vec() }
+}
+
+priv fn skeleton(id: str, reference: str) -> providers.Payment { providers.Payment.new(id, "sim", reference, inr(), 1000, .Upi, true, 1) }
+
+priv fn t_intent(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { intent_a(mut h)? }
+    Hub.close(move h)
+    r?
+    // a crash between begin and the answer: restart finds the payment, the pending intent and the open idempotency record
+    let h2 = start(path, std_cfg())?
+    let r2 = try { intent_b(mut h2)? }
+    Hub.close(move h2)
+    r2?
+}
+
+priv fn intent_a(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    let id = Hub.intent_begin(mut h, new_create("bpay_1", "ORD-1"), .Some(skeleton("bpay_1", "ORD-1")), .Some(idem("k1")), 100)?
+    assert id == 1
+    // the same idempotency key again is refused (the caller replays or reports "in progress")
+    assert try { Hub.intent_begin(mut h, new_create("bpay_2", "ORD-2"), .Some(skeleton("bpay_2", "ORD-2")), .Some(idem("k1")), 101)? } is .Err(HubError.IdemConflict)
+    assert Hub.payment(h, "sim", "bpay_2") is .None
+    let row = Hub.idem_lookup(mut h, "acct_1", "k1")? ?? fail HubError.NotFound
+    assert row.state == "in_progress" && row.intent == 1
+    // a different ACCOUNT may use the same key text
+    assert Hub.idem_lookup(mut h, "acct_2", "k1")? is .None
+    // the provider has not been answered yet; its webhook arrives FIRST, naming its own id and our reference
+    let e = ev("e1", .PaymentCaptured, "pay_sim_7", 1000, 90)
+    e.reference = "ORD-1"
+    let got = Hub.receive(mut h, e, raw("b1"), 110)?
+    assert got.handled[0].outcome == providers.Outcome.Applied
+    assert bal(h, "income:sales:INR") == 0 - 1000
+    // the intent is still pending (nobody answered it yet)
+    assert Hub.intent(mut h, 1)?.state == "pending"
+    assert Hub.intents_due(mut h, 100, 10)?.len() == 1
+    ()
+}
+
+priv fn intent_b(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    assert (Hub.payment(h, "sim", "bpay_1") ?? skeleton("x", "x")).state == providers.PaymentState.Captured
+    assert Hub.intent(mut h, 1)?.state == "pending" && bal(h, "income:sales:INR") == 0 - 1000
+    // recovery learns the provider's id, the idempotent answer is saved with it
+    Hub.intent_accept(mut h, 1, "pay_sim_7", 200, .Some(IdemResp { status: 201, body: std.bytes.of_str("{\"id\":\"bpay_1\"}") }))?
+    assert Hub.intent(mut h, 1)?.state == "done" && Hub.intent(mut h, 1)?.provider_ref == "pay_sim_7"
+    let row = Hub.idem_lookup(mut h, "acct_1", "k1")? ?? fail HubError.NotFound
+    assert row.state == "done" && row.status == 201
+    // a second event now finds the payment through the saved alias too
+    let e2 = rev("e2", "pay_sim_7", "rf_1", 100, 120)
+    assert Hub.receive(mut h, e2, raw("b2"), 210)?.handled[0].outcome == providers.Outcome.Applied
+    assert Hub.intents_due(mut h, 100000, 10)?.len() == 0
+    Hub.audit(mut h)?
+    ()
+}
+
+test "intents: saved before the call; a webhook that races ahead is applied; the state survives a crash; idempotency is per account" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_intent(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_reserve(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { reserve_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn reserve_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    Hub.register_payment(mut h, pay("pay_1", "ORD-1"), 5)?
+    // nothing captured yet: no refund, no capture of a captured payment, cancel allowed
+    assert try { Hub.intent_begin(mut h, new_refund("pay_1", 100), .None, .None, 10)? } is .Err(HubError.InvalidState { .. })
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, "pay_1", 1000, 90), raw("b1"), 100)?
+    assert try { Hub.intent_begin(mut h, NewIntent { kind: "capture", provider: "sim", payment: "pay_1", reference: "ORD-1", amount: 1000, currency: "INR", provider_key: "k", fp: "f", account: "a", request: "{}" }, .None, .None, 101)? } is .Err(HubError.InvalidState { .. })
+    assert try { Hub.intent_begin(mut h, NewIntent { kind: "cancel", provider: "sim", payment: "pay_1", reference: "ORD-1", amount: 0, currency: "INR", provider_key: "k", fp: "f", account: "a", request: "{}" }, .None, .None, 101)? } is .Err(HubError.InvalidState { .. })
+    // two refunds that together exceed the captured amount cannot both be started (the first RESERVES its amount)
+    let r1 = Hub.intent_begin(mut h, new_refund("pay_1", 600), .None, .None, 110)?
+    assert try { Hub.intent_begin(mut h, new_refund("pay_1", 600), .None, .None, 111)? } is .Err(HubError.RefundExceeds)
+    assert try { Hub.intent_begin(mut h, new_refund("pay_1", 0), .None, .None, 111)? } is .Err(HubError.InvalidState { .. })
+    // a refused (failed) refund releases its reservation
+    Hub.intent_fail(mut h, r1, "declined by provider", 112, .None)?
+    let r2 = Hub.intent_begin(mut h, new_refund("pay_1", 600), .None, .None, 113)?
+    // accepted: still reserved until its event arrives
+    Hub.intent_accept(mut h, r2, "rf_9", 114, .None)?
+    assert Hub.intent(mut h, r2)?.state == "accepted"
+    assert try { Hub.intent_begin(mut h, new_refund("pay_1", 500), .None, .None, 115)? } is .Err(HubError.RefundExceeds)
+    let e = rev("e2", "pay_1", "rf_9", 600, 120)
+    Hub.receive(mut h, e, raw("b2"), 120)?
+    assert Hub.intent(mut h, r2)?.state == "applied"
+    // after the refund really happened only the remaining 400 can be refunded
+    assert try { Hub.intent_begin(mut h, new_refund("pay_1", 500), .None, .None, 121)? } is .Err(HubError.RefundExceeds)
+    Hub.intent_begin(mut h, new_refund("pay_1", 400), .None, .None, 122)?
+    ()
+}
+
+test "intents: a refund reserves its amount so refunds can never exceed what was captured; failed ones release it" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_reserve(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_stuck(path: str) -> () needs { std.sys.Fs } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { stuck_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn stuck_body(mut h: Hub) -> () needs { std.sys.Fs } fails { HubError } {
+    let id = Hub.intent_begin(mut h, new_create("bpay_1", "ORD-1"), .Some(skeleton("bpay_1", "ORD-1")), .None, 100)?
+    Hub.intent_retry_later(mut h, id, "timeout", 101, 160, .None)?
+    assert Hub.intents_due(mut h, 150, 10)?.len() == 0 && Hub.intents_due(mut h, 160, 10)?.len() == 1
+    assert Hub.intent(mut h, id)?.attempts == 1
+    // an unknown-outcome call keeps the "ignored" rule away: an event for an unknown payment of this provider is NOT ignored while it is open
+    Hub.receive(mut h, ev("f1", .PaymentCaptured, "somebody", 1, 1), raw("f1"), 200)?
+    let s = provide { sim.Worlds.Memory(1) } { provide { sim.Sim("sim") } { Hub.sweep(mut h, 200 + 3 * 86400)? } }
+    assert s.ignored == 0
+    Hub.intent_stuck(mut h, id, "still unclear", 300)?
+    assert Hub.open_reviews(mut h)?.len() == 1
+    assert Hub.intent(mut h, id)?.state == "stuck" && Hub.intents_due(mut h, 99999999, 10)?.len() == 0
+    // a stuck intent also keeps events from being ignored
+    let s2 = provide { sim.Worlds.Memory(1) } { provide { sim.Sim("sim") } { Hub.sweep(mut h, 200 + 4 * 86400)? } }
+    assert s2.ignored == 0
+    Hub.intent_settle(mut h, id, "failed", 400)?
+    assert Hub.open_reviews(mut h)?.len() == 0 && Hub.intent(mut h, id)?.state == "failed"
+    assert try { Hub.intent_settle(mut h, id, "done", 401)? } is .Err(HubError.InvalidState { .. })
+    // with no open intent left, the unknown event is finally ignored
+    let s3 = provide { sim.Worlds.Memory(1) } { provide { sim.Sim("sim") } { Hub.sweep(mut h, 200 + 4 * 86400 + 1)? } }
+    assert s3.ignored == 1
+    ()
+}
+
+test "intents: an unknown outcome retries later, becomes stuck with a review, and keeps unknown events from being ignored" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_stuck(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn t_alias_twice(path: str) -> () needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    let h = start(path, std_cfg())?
+    let r = try { alias_twice_body(mut h)? }
+    Hub.close(move h)
+    r?
+}
+
+priv fn alias_twice_body(mut h: Hub) -> () needs { std.sys.Fs, sim.Worlds } fails { HubError } {
+    let id = Hub.intent_begin(mut h, new_create("bpay_1", "ORD-1"), .Some(skeleton("bpay_1", "ORD-1")), .None, 100)?
+    let made = provide { sim.Sim("sim") } {
+        try { providers.Provider.create_payment("k1", providers.CreateRequest { reference: "ORD-1", amount: 1000, currency: inr(), method: .Upi, auto_capture: true, description: "x" })? }
+    }
+    let p = match made {
+        .Ok(x) => x
+        .Err(_) => fail HubError.NotFound
+    }
+    // the provider's event arrives first, without our reference; a sweep learns who the payment is (an alias) ...
+    Hub.receive(mut h, ev("e1", .PaymentCaptured, p.id, 1000, 90), raw("b1"), 110)?
+    let s = provide { sim.Sim("sim") } { Hub.sweep(mut h, 120)? }
+    assert s.aliased == 1
+    // ... and then recovery records the SAME alias when it accepts the intent: not an error, and the Hub stays healthy
+    Hub.intent_accept(mut h, id, p.id, 130, .None)?
+    assert !Hub.is_failed(h) && Hub.intent(mut h, id)?.state == "done"
+    assert count(mut h, "SELECT count(*) FROM payments_reg WHERE kind = 'alias'")? == 1
+    Hub.audit(mut h)?
+}
+
+test "intents: an alias learned by a sweep and again by an accepted intent is recorded once and never poisons the Hub" {
+    provide { std.sys.Host, sim.Worlds.Memory(5) } {
+        let d = std.test.TempDir.with_prefix("hub")?
+        let r = try { t_alias_twice(tmp_path(d))? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

@@ -1,0 +1,83 @@
+namespace server
+
+// Small helpers: JSON text, ids, base32, time.
+
+/// A JSON string literal (quoted, escaped).
+pub fn q(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 8)
+    o.push_str("\"")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { o.push_str("\\\"") } else if b == 92 { o.push_str("\\\\") } else if b < 32 {
+            o.push_str("\\u00")
+            o.push_byte(hexd(b >> 4))
+            o.push_byte(hexd(b & 15))
+        } else { o.push_byte(b) }
+    }
+    o.push_str("\"")
+    o.to_str() ?? "\"\""
+}
+
+priv fn hexd(v: u8) -> u8 { if v < 10 { 48 + v } else { 87 + v } }
+
+/// Lower-case base32 (RFC 4648 alphabet, no padding).
+pub fn b32(data: [u8]) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+    let o = std.bytes.Bytes.with_capacity(data.len() * 2)
+    let acc: u64 = 0
+    let bits: u64 = 0
+    for b in data {
+        acc = (acc << 8) | b.to_u64()
+        bits += 8
+        while bits >= 5 {
+            let idx = (acc >> (bits - 5)) & 31
+            o.push_byte(alphabet.byte(idx))
+            bits -= 5
+            acc = acc & ((1 << bits) - 1)
+        }
+    }
+    if bits > 0 { o.push_byte(alphabet.byte((acc << (5 - bits)) & 31)) }
+    o.to_str() ?? ""
+}
+
+pub fn hex(data: [u8]) -> str {
+    let o = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for b in data {
+        o.push_byte(hexd(b >> 4))
+        o.push_byte(hexd(b & 15))
+    }
+    o.to_str() ?? ""
+}
+
+/// Wall-clock seconds.
+pub fn now_secs() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000000).to_u64()
+}
+
+/// `n` random bytes from the operating system, as base32. None if the system cannot answer.
+pub fn random_b32(n: u64) -> Option<str> needs { std.sys.Random } {
+    match try { std.sys.Random.bytes(n)? } {
+        .Ok(b) => .Some(b32(b.view_of()))
+        .Err(_) => .None
+    }
+}
+
+/// An integer query parameter, or the default.
+pub fn query_param(query: str, name: str) -> Option<str> {
+    for part in std.text.split(query, "&") {
+        let kv = std.text.split(part, "=")
+        if kv.len() == 2 && kv[0] == name { return .Some(kv[1].clone()) }
+    }
+    .None
+}
+
+/// A whole number from text, or None (malformed or too big).
+pub fn parse_u(s: str) -> Option<u64> {
+    let v: Option<u64> = try { std.text.parse_u64(s)? }
+    v
+}
+
+pub fn parse_i(s: str) -> Option<i64> {
+    let v: Option<i64> = try { std.text.parse_i64(s)? }
+    v
+}

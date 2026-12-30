@@ -1,0 +1,193 @@
+namespace bloodpay
+
+// bloodpay serve [--db FILE] [--port N] [--seed N] [--openapi FILE] [--dev-local-webhooks]
+// bloodpay init  [--db FILE]
+// (client commands: see cli.blood)
+
+priv fn say(s: str) -> () needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write") }
+}
+
+priv fn warn(s: str) -> () needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+pub fn opt(a: Vec<str>, name: str, default: str) -> str {
+    for i in 0..a.len() { if a[i] == name && i + 1 < a.len() { return a[i + 1].clone() } }
+    default.clone()
+}
+
+pub fn flag(a: Vec<str>, name: str) -> bool {
+    for x in a { if x == name { return true } }
+    false
+}
+
+/// A journal file for the simulator: each line is appended and flushed BEFORE the world changes.
+priv layer SimFile(path: str): sim.SimJournal needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    fn lines() -> Vec<str> {
+        let out: Vec<str> = []
+        if !(std.sys.Fs.exists(path) ?? false) { return out }
+        let text = std.sys.Fs.read_text(path) ?? ""
+        for l in std.text.lines(text) { if l.len() > 0 { out.push(l.clone()) } }
+        out
+    }
+    fn append(line: str) {
+        let ok = match try { append_line(path, line)? } {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        if !ok {
+            // the simulator's state would no longer match its journal: stop rather than go on
+            std.sys.Stdio.eprintln("bloodpay: cannot write the simulator journal ${path}")
+            std.sys.Process.exit(70)
+        }
+    }
+}
+
+priv fn append_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)?
+    let r = try {
+        let at = std.sys.Fs.size(fd)?
+        std.sys.Fs.write_at(fd, at, std.bytes.of_str("${line}\n"))?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    }
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn random_key() -> [u8; 16] needs { std.sys.Random } {
+    let b = match try { std.sys.Random.bytes(16)? } {
+        .Ok(x) => x
+        .Err(_) => []
+    }
+    let k: [u8; 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    for i in 0..16 { if i < b.len() { k[i] = b[i] } }
+    k
+}
+
+/// Open the ledger file and make sure the chart of accounts for the simulator (INR and USD) exists.
+pub fn open_hub(db: str) -> events.Hub needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = events.Hub.open(db, random_key(), events.HubConfig.standard())?
+    let r = try { chart(mut h)? }
+    match r {
+        .Ok(_) => h
+        .Err(e) => {
+            events.Hub.close(move h)
+            fail e
+        }
+    }
+}
+
+priv fn chart(mut h: events.Hub) -> () needs { std.sys.Fs } fails { events.HubError } {
+    for cur in [money.Currency.INR, money.Currency.USD] {
+        for a in payments.accounts_for("sim", cur) {
+            events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+        }
+    }
+    ()
+}
+
+priv fn num_or(s: str, d: u64) -> u64 { server.parse_u(s) ?? d }
+
+priv fn init_cmd(a: Vec<str>) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let db = opt(a, "--db", "bloodpay.db")
+    match try { open_hub(db)? } {
+        .Err(e) => {
+            warn("bloodpay: cannot open ${db}: ${e}")
+            std.sys.Process.exit(3)
+        }
+        .Ok(h) => {
+            let have = try { events.Hub.query(mut h, "SELECT count(*) FROM api_keys", [])? }
+            let none = match have {
+                .Ok(rows) => if rows.len() > 0 { server.cell_int(rows[0], 0) == 0 } else { true }
+                .Err(_) => false
+            }
+            let code: u8 = 0
+            if none {
+                let made = server.new_key_text()
+                match made {
+                    .None => {
+                        warn("bloodpay: no randomness available")
+                        code = 4
+                    }
+                    .Some(k) => {
+                        let r = try { events.Hub.exec(mut h, [server.key_insert(k, "admin", "first key", "acct_default", server.now_secs())].to_vec())? }
+                        if r is .Err(_) {
+                            warn("bloodpay: could not save the key")
+                            code = 5
+                        } else {
+                            // shown ONCE; only its hash is stored
+                            say("API key (admin, test mode). Copy it now: it cannot be shown again.\n${k.token}\n")
+                        }
+                    }
+                }
+            } else {
+                say("This ledger already has API keys. Create more with `bloodpay keys create` against the running server.\n")
+            }
+            events.Hub.close(move h)
+            if code != 0 { std.sys.Process.exit(code) }
+        }
+    }
+}
+
+priv struct Setup { db: str, seed: u64, settings: server.Settings, cfg: server.ServeCfg, dev: bool, hub: events.Hub }
+
+/// Read the options, open the ledger. None (after printing why) if it cannot start.
+priv fn prepare(a: Vec<str>) -> Option<Setup> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let db = opt(a, "--db", "bloodpay.db")
+    let port = num_or(opt(a, "--port", "8787"), 8787)
+    let seed = num_or(opt(a, "--seed", "1"), 1)
+    let openapi_path = opt(a, "--openapi", "openapi/bloodpay.json")
+    let openapi = if std.sys.Fs.exists(openapi_path) ?? false { std.sys.Fs.read_text(openapi_path) ?? "" } else { "" }
+    let hub = match try { open_hub(db)? } {
+        .Ok(h) => h
+        .Err(e) => {
+            warn("bloodpay: cannot open ${db}: ${e}")
+            return .None
+        }
+    }
+    let cfg = server.ServeCfg.standard(port.to_u16())
+    let dev = flag(a, "--dev-local-webhooks")
+    if dev {
+        match try { provider_http.OutboundPolicy.dev_local(mode.Mode.Test)? } {
+            .Ok(p) => { cfg.policy = p }
+            .Err(_) => { warn("bloodpay: the local-development exception is not available") }
+        }
+    }
+    .Some(Setup { db, seed, settings: server.Settings { openapi, audit_gap: 30 }, cfg, dev, hub })
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Unaudited, crypto.Unaudited } {
+        let a = std.os.args()
+        if a.len() == 0 {
+            warn("usage: bloodpay serve | init | payments | keys | ... (see docs)")
+            std.sys.Process.exit(2)
+        }
+        if a[0] == "init" { init_cmd(a) }
+        else if a[0] == "serve" {
+            match move prepare(a) {
+                .None => std.sys.Process.exit(3)
+                .Some(su0) => {
+                    let Setup { db, seed, settings, cfg, dev, hub } = move su0
+                    let fetch_cfg = http.ClientFetchConfig { allow_http: dev, allow_private_ips: dev }
+                    provide { provider_http.SafeLookup } {
+                        provide { http.ClientFetch(fetch_cfg) } {
+                            provide { provider_http.Outbound(cfg.policy) } {
+                                provide { SimFile("${db}.sim"), server.Lane.Hub(move hub) } {
+                                    provide { sim.Worlds.Persisted(seed) } {
+                                        let r: Option<()> = try server.serve(cfg, settings)
+                                        if r is .None { warn("bloodpay: the server could not start (is the port taken?)") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else {
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                cli(a)
+            }
+        }
+    }
+}

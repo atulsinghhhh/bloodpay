@@ -1,0 +1,318 @@
+namespace server
+
+// Route handlers. `handle_ctx` is the whole API as a function from request data to a response: the HTTP
+// layer only translates to and from it.
+
+pub struct Settings {
+    /// The OpenAPI text served at /v1/openapi.json ("" = not available).
+    openapi: str
+    /// Seconds between two audits (an audit reads the whole journal back from disk).
+    audit_gap: u64
+}
+
+pub fn Settings.standard() -> Settings { Settings { openapi: "", audit_gap: 30 } }
+
+priv fn page_args(c: Ctx, listing: str) -> (i64, u64) fails { ApiError } {
+    let limit = match limit_of(c.query) {
+        .Ok(l) => l
+        .Err(m) => fail err_bad(m)
+    }
+    let after: i64 = 0
+    if query_param(c.query, "cursor") is .Some(cur) {
+        after = cursor_parse(listing, cur) ?? fail ApiError.new(400, "bad_request", "the cursor is not valid for this listing")
+    }
+    (after, limit)
+}
+
+priv fn param(c: Ctx, i: u64) -> str fails { ApiError } {
+    if i >= c.params.len() { fail err_not_found("that object") }
+    c.params[i].clone()
+}
+
+priv fn ok(body: str) -> Resp { Resp.json(200, body) }
+
+priv fn read_list(c: Ctx, what: str, filter: str) -> Resp needs { Lane } fails { ApiError } {
+    let pa = page_args(c, "${what}:${filter}")?
+    ok(lane_text(Cmd.Read { what: what.clone(), a: filter.clone(), after: pa.0, limit: pa.1 })?)
+}
+
+priv fn parse_idem_id(s: str, prefix: str) -> Option<i64> {
+    if !s.starts_with(prefix) { return .None }
+    parse_i(s[prefix.len()..s.len()].clone())
+}
+
+// ── webhooks in ──────────────────────────────────────────────────────────────
+
+/// Verify (by the provider's rules), store and apply one inbound webhook. The answer is 2xx only after the
+/// Hub committed (also for duplicates, ignored and unrecognized events, which are stored).
+pub fn ingest(provider: str, signature: str, body: Vec<u8>, now: u64) -> Resp needs { Lane, sim.Worlds } fails { ApiError } {
+    let hs: Vec<providers.Header> = [providers.Header { name: sim.SIGNATURE_HEADER, value: signature.clone() }].to_vec()
+    let parsed = match p_parse(provider, providers.WebhookRequest { headers: hs, body: body.clone(), now }) {
+        .Ok(x) => x.clone()
+        .Err(e) => {
+            if e.kind == providers.ErrorKind.BadWebhook { fail ApiError.new(400, "bad_request", "the webhook could not be verified") }
+            fail from_provider(e)
+        }
+    }
+    match parsed {
+        .Event { e } => {
+            match lane(Cmd.Receive { ev: e.clone(), raw: body.clone(), now })? {
+                .Received { v } => Resp.json(200, "{\"received\":true,\"result\":${q("${v.kind}")}}")
+                _ => fail err_internal()
+            }
+        }
+        _ => {
+            match lane(Cmd.RecordOther { provider: provider.clone(), parsed: parsed.clone(), raw: body.clone(), now })? {
+                .Kind { v } => Resp.json(200, "{\"received\":true,\"result\":${q("${v}")}}")
+                _ => fail err_internal()
+            }
+        }
+    }
+}
+
+// ── simulator controls ───────────────────────────────────────────────────────
+
+priv fn sim_exec(cmd: sim.Cmd) -> sim.Reply needs { sim.Worlds } fails { ApiError } {
+    try { sim.Worlds.exec("sim", cmd)? } catch { e => fail from_provider(e) }
+}
+
+priv fn secs(o: std.json.Cursor, key: str, default: u64) -> u64 fails { ApiError } {
+    let v = f_int(o, key)? ?? default.to_i64()
+    if v < 0 || v > 31536000 { fail err_invalid("${key} must be between 0 and 31536000 seconds") }
+    v.to_u64()
+}
+
+/// Push every webhook the simulator has due through the real webhook path. Returns how many.
+pub fn sim_pump(now: u64) -> u64 needs { Lane, sim.Worlds } fails { ApiError } {
+    let hooks = match sim_exec(sim.Cmd.Poll)? {
+        .Webhooks { hooks } => hooks.clone()
+        _ => fail err_internal()
+    }
+    let n: u64 = 0
+    for h in hooks {
+        ingest("sim", h.signature, std.bytes.of_str(h.body), now)?
+        n += 1
+    }
+    n
+}
+
+priv fn sim_route(c: Ctx, name: str, now: u64) -> Resp needs { Lane, sim.Worlds } fails { ApiError } {
+    let o = body_object(c)?
+    if name == "sim.scenarios" {
+        let s = f_str(o, "scenario")?
+        let rs = f_str(o, "refund")?
+        let d = f_str(o, "delivery")?
+        if s is .Some(sc) {
+            let after = secs(o, "after_seconds", 5)? * sim.SECOND
+            let scenario = if sc == "success" { sim.Scenario.Success }
+                else if sc == "decline" { sim.Scenario.Decline }
+                else if sc == "insufficient_funds" { sim.Scenario.InsufficientFunds }
+                else if sc == "timeout_not_processed" { sim.Scenario.TimeoutNotProcessed }
+                else if sc == "timeout_processed" { sim.Scenario.TimeoutProcessed }
+                else if sc == "delayed_success" { sim.Scenario.DelayedSuccess { after } }
+                else if sc == "late_success" { sim.Scenario.LateSuccess { fail_after: secs(o, "fail_after_seconds", 2)? * sim.SECOND, success_after: secs(o, "success_after_seconds", 6)? * sim.SECOND } }
+                else if sc == "in_flight" { sim.Scenario.InFlight { after } }
+                else { fail err_invalid("scenario must be success, decline, insufficient_funds, timeout_not_processed, timeout_processed, delayed_success, late_success or in_flight") }
+            sim_exec(sim.Cmd.Script { s: scenario })?
+        }
+        if rs is .Some(r) {
+            let after = secs(o, "after_seconds", 5)? * sim.SECOND
+            let sc = if r == "immediate" { sim.RefundScenario.Immediate }
+                else if r == "delayed" { sim.RefundScenario.Delayed { after } }
+                else if r == "fails" { sim.RefundScenario.Fails { after } }
+                else { fail err_invalid("refund must be immediate, delayed or fails") }
+            sim_exec(sim.Cmd.ScriptRefund { s: sc })?
+        }
+        if d is .Some(dm) {
+            let dv = if dm == "in_order" { sim.Delivery.InOrder }
+                else if dm == "reversed" { sim.Delivery.Reversed }
+                else if dm == "shuffled" { sim.Delivery.Shuffled }
+                else if dm == "duplicate_all" { sim.Delivery.DuplicateAll }
+                else if dm == "duplicate_shuffled" { sim.Delivery.DuplicateShuffled }
+                else { fail err_invalid("delivery must be in_order, reversed, shuffled, duplicate_all or duplicate_shuffled") }
+            sim_exec(sim.Cmd.SetDelivery { d: dv })?
+        }
+        if s is .None && rs is .None && d is .None { fail err_invalid("send scenario, refund or delivery") }
+        return ok("{\"ok\":true,\"applies_to\":\"the next payment created\"}")
+    }
+    if name == "sim.advance" {
+        sim_exec(sim.Cmd.Advance { ns: secs(o, "seconds", 1)? * sim.SECOND })?
+        return ok("{\"ok\":true,\"delivered\":${sim_pump(now)?}}")
+    }
+    if name == "sim.mix" {
+        let m = sim.Mix { decline: secs(o, "decline", 0)?, insufficient: secs(o, "insufficient", 0)?, timeout: secs(o, "timeout", 0)?, delayed: secs(o, "delayed", 0)? }
+        if m.decline + m.insufficient + m.timeout + m.delayed > 100 { fail err_invalid("the percentages add up to more than 100") }
+        sim_exec(sim.Cmd.SetMix { m })?
+        return ok("{\"ok\":true}")
+    }
+    if name == "sim.disputes" {
+        let pid = f_str(o, "payment_id")? ?? fail err_invalid("payment_id is required")
+        let amount = f_int(o, "amount")? ?? fail err_invalid("amount is required")
+        // the payment may be named by OUR id: translate it to the provider's
+        let rows = rows_of(Cmd.Query { sql: "SELECT provider_ref FROM intents WHERE kind = 'create' AND payment = ? AND state IN ('done', 'applied')", params: [txt(pid)].to_vec() })?
+        let provider_id = if rows.len() > 0 { cell_text(rows[0], 0) } else { pid.clone() }
+        match sim_exec(sim.Cmd.OpenDispute { id: provider_id, amount })? {
+            .Text { t } => return Resp.json(201, "{\"dispute_id\":${q(t)}}")
+            _ => fail err_internal()
+        }
+    }
+    if name == "sim.dispute_resolve" {
+        let did = param(c, 0)?
+        sim_exec(sim.Cmd.ResolveDispute { id: did, won: f_bool(o, "won")? ?? false })?
+        return ok("{\"ok\":true,\"delivered\":${sim_pump(now)?}}")
+    }
+    fail err_not_found("route")
+}
+
+// ── the router ───────────────────────────────────────────────────────────────
+
+priv fn keys_route(c: Ctx, w: Who, name: str, now: u64) -> Resp needs { Lane, std.sys.Random } fails { ApiError } {
+    if name == "keys.list" { return ok(lane_text(Cmd.Read { what: "keys", a: "", after: 0, limit: 200 })?) }
+    if name == "keys.create" {
+        let o = body_object(c)?
+        let scope = f_str(o, "scope")? ?? "read"
+        if scope != "read" && scope != "write" && scope != "admin" { fail err_invalid("scope must be read, write or admin") }
+        let label = f_str(o, "label")? ?? ""
+        if !plain_text_ok(label, 100) { fail err_invalid("label must be plain text up to 100 bytes") }
+        // a new key belongs to the creating key's ACCOUNT
+        let made = new_key_text() ?? fail err_internal()
+        lane(Cmd.Exec { stmts: [key_insert(made, scope, label, w.account, now)].to_vec() })?
+        // the token is shown this once; only its hash is stored
+        return Resp.json(201, "{\"id\":${q(made.id)},\"object\":\"api_key\",\"token\":${q(made.token)},\"scope\":${q(scope)},\"note\":\"store this token now: it cannot be shown again\"}")
+    }
+    // revoke
+    let id = param(c, 0)?
+    if id == w.key_id { fail err_state("a key cannot revoke itself; use another admin key") }
+    let rows = rows_of(Cmd.Query { sql: "SELECT id FROM api_keys WHERE id = ? AND account = ?", params: [txt(id), txt(w.account)].to_vec() })?
+    if rows.len() == 0 { fail err_not_found("api key") }
+    lane(Cmd.Exec { stmts: [exec_stmt("UPDATE api_keys SET revoked_at = ? WHERE id = ? AND revoked_at = 0", [uint(now), txt(id)].to_vec())].to_vec() })?
+    ok("{\"revoked\":true}")
+}
+
+priv fn audit_route(w: Who, now: u64, settings: Settings) -> Resp needs { Lane } fails { ApiError } {
+    // the audit reads the whole journal back from disk: at most one every `audit_gap` seconds
+    let rows = rows_of(Cmd.Query { sql: "SELECT last_at FROM jobs WHERE name = 'audit'", params: no_params() })?
+    if rows.len() > 0 && now < cell_int(rows[0], 0).to_u64() + settings.audit_gap { fail ApiError.new(429, "rate_limited", "the audit is expensive: at most one every ${settings.audit_gap} seconds") }
+    lane(Cmd.Exec { stmts: [exec_stmt("INSERT INTO jobs(name, last_at, last_ms, last_result, runs, failures) VALUES ('audit', ?, 0, 'started', 1, 0) ON CONFLICT(name) DO UPDATE SET last_at = excluded.last_at, runs = runs + 1", [uint(now)].to_vec())].to_vec() })?
+    let o = Lane.run(Cmd.Audit)
+    match o {
+        .Err(e) => Resp.json(200, "{\"ok\":false,\"error\":${q("${e}")}}")
+        _ => Resp.json(200, "{\"ok\":true}")
+    }
+}
+
+priv fn endpoints_route(c: Ctx, name: str) -> Resp needs { Lane } fails { ApiError } {
+    if name == "endpoints.list" { return read_list(c, "endpoints", "")? }
+    if name == "endpoints.create" {
+        let o = body_object(c)?
+        let id = f_str(o, "id")? ?? fail err_invalid("id is required")
+        let url = f_str(o, "url")? ?? fail err_invalid("url is required")
+        let secret = f_str(o, "secret")? ?? fail err_invalid("secret is required (16 to 256 bytes)")
+        let filter = f_str(o, "filter")? ?? ""
+        lane(Cmd.AddEndpoint { spec: events.EndpointSpec { id, url, secret, filter }, policy: provider_http.OutboundPolicy.standard() })?
+        return Resp.json(201, "{\"ok\":true}")
+    }
+    let id = param(c, 0)?
+    let rows = rows_of(Cmd.Query { sql: "SELECT id FROM endpoints WHERE id = ?", params: [txt(id)].to_vec() })?
+    if rows.len() == 0 { fail err_not_found("endpoint") }
+    lane(Cmd.SetEndpoint { id, on: name == "endpoints.enable" })?
+    ok("{\"ok\":true}")
+}
+
+priv fn payment_get(c: Ctx) -> Resp needs { Lane } fails { ApiError } {
+    ok(lane_text(Cmd.PaymentJson { id: param(c, 0)? })?)
+}
+
+/// The whole API. Never fails: an error becomes the error response.
+pub fn handle_ctx(c: Ctx, settings: Settings, now: u64) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+    match try { route(c, settings, now)? } {
+        .Ok(r) => r.with("X-Request-Id", "req_${c.request_id}")
+        .Err(e) => error_resp(e, c.request_id).with("X-Request-Id", "req_${c.request_id}")
+    }
+}
+
+priv fn route(c: Ctx, settings: Settings, now: u64) -> Resp needs { Lane, sim.Worlds, std.sys.Random } fails { ApiError } {
+    let table = route_table()
+    if c.route == 0 || c.route.to_u64() > table.len() { fail err_not_found("route") }
+    let rt = table[c.route.to_u64() - 1].clone()
+    let name = rt.name.clone()
+    // the Host header must be a loopback name (guards against DNS rebinding)
+    let host = c.host.lower()
+    let hn = std.text.split(host, ":")[0].clone()
+    if hn != "127.0.0.1" && hn != "localhost" && hn != "[::1]" { fail ApiError.new(400, "bad_request", "unexpected Host header") }
+    if name == "healthz" { return ok("{\"status\":\"ok\"}") }
+    if name == "readyz" {
+        return match Lane.run(Cmd.Status) {
+            .Bool { v } => if v { ok("{\"ready\":true}") } else { Resp.json(503, "{\"ready\":false}") }
+            _ => Resp.json(503, "{\"ready\":false}")
+        }
+    }
+    if name == "openapi" {
+        if settings.openapi == "" { fail err_not_found("the OpenAPI file") }
+        return Resp.json(200, settings.openapi)
+    }
+    if name == "webhooks.sim" { return ingest("sim", c.signature, c.body, now)? }
+    let w = authenticate(c)?
+    need(w, rt.auth)?
+    let path = rt.path.clone()
+    if name == "payments.create" { return create_payment(c, w, path, now)? }
+    if name == "payments.list" { return read_list(c, "payments", query_param(c.query, "state") ?? "")? }
+    if name == "payments.get" { return payment_get(c)? }
+    if name == "payments.capture" { return change_payment(c, w, "/v1/payments/${param(c, 0)?}/capture", "capture", param(c, 0)?, now)? }
+    if name == "payments.cancel" { return change_payment(c, w, "/v1/payments/${param(c, 0)?}/cancel", "cancel", param(c, 0)?, now)? }
+    if name == "refunds.create" { return change_payment(c, w, "/v1/payments/${param(c, 0)?}/refunds", "refund", param(c, 0)?, now)? }
+    if name == "refunds.list" { return read_list(c, "refunds", param(c, 0)?)? }
+    if name == "refunds.get" {
+        let id = parse_idem_id(param(c, 0)?, "bref_") ?? fail err_not_found("refund")
+        return ok(lane_text(Cmd.Read { what: "refund", a: "${id}", after: 0, limit: 1 })?)
+    }
+    if name == "summary" { return ok(lane_text(Cmd.Read { what: "summary", a: "", after: 0, limit: 1 })?) }
+    if name == "ledger.accounts" { return read_list(c, "accounts", "")? }
+    if name == "ledger.entries" { return read_list(c, "entries", param(c, 0)?)? }
+    if name == "ledger.tx" { return ok(lane_text(Cmd.Read { what: "tx", a: param(c, 0)?, after: 0, limit: 1 })?) }
+    if name == "ledger.trial_balance" { return ok(lane_text(Cmd.Read { what: "trial_balance", a: "", after: 0, limit: 1 })?) }
+    if name == "ledger.audit" { return audit_route(w, now, settings)? }
+    if name == "events.list" { return read_list(c, "events", query_param(c.query, "status") ?? "")? }
+    if name == "events.get" { return ok(lane_text(Cmd.Read { what: "event", a: param(c, 0)?, after: 0, limit: 1 })?) }
+    if name == "events.requeue" {
+        let rows = rows_of(Cmd.Query { sql: "SELECT provider, event_id FROM events_in WHERE ord = ?", params: [int(parse_i(param(c, 0)?) ?? 0)].to_vec() })?
+        if rows.len() == 0 { fail err_not_found("event") }
+        lane(Cmd.Requeue { provider: cell_text(rows[0], 0), event_id: cell_text(rows[0], 1), now })?
+        return ok("{\"requeued\":true}")
+    }
+    if name == "reviews.list" { return read_list(c, "reviews", query_param(c.query, "state") ?? "open")? }
+    if name == "reviews.resolve" {
+        let o = body_object(c)?
+        let how = f_str(o, "how")? ?? fail err_invalid("how is required: say what you did")
+        if !plain_text_ok(how, 500) { fail err_invalid("how must be plain text up to 500 bytes") }
+        lane(Cmd.ResolveReview { id: parse_i(param(c, 0)?) ?? 0, how, now })?
+        return ok("{\"resolved\":true}")
+    }
+    if name == "intents.list" {
+        let rows = rows_of(Cmd.Query { sql: "SELECT id, kind, payment, state, attempts, error, created_at FROM intents WHERE (? = '' OR state = ?) ORDER BY id DESC LIMIT 200", params: [txt(query_param(c.query, "state") ?? ""), txt(query_param(c.query, "state") ?? "")].to_vec() })?
+        let items: Vec<str> = []
+        for r in rows { items.push("{\"id\":${cell_int(r, 0)},\"kind\":${q(cell_text(r, 1))},\"payment_id\":${q(cell_text(r, 2))},\"state\":${q(cell_text(r, 3))},\"attempts\":${cell_int(r, 4)},\"error\":${q(cell_text(r, 5))},\"created_at\":${cell_int(r, 6)}}") }
+        return ok(page_json(items, false, .None))
+    }
+    if name == "intents.settle" {
+        let o = body_object(c)?
+        let st = f_str(o, "state")? ?? fail err_invalid("state must be done or failed")
+        lane(Cmd.Settle { id: parse_i(param(c, 0)?) ?? 0, state: st, now })?
+        return ok("{\"settled\":true}")
+    }
+    if name == "endpoints.list" || name == "endpoints.create" || name == "endpoints.enable" || name == "endpoints.disable" { return endpoints_route(c, name)? }
+    if name == "outbox.list" { return read_list(c, "outbox", query_param(c.query, "state") ?? "")? }
+    if name == "dead_letters.list" { return read_list(c, "outbox", "dead")? }
+    if name == "dead_letters.replay" {
+        let n = match lane(Cmd.Replay { event_id: param(c, 0)?, now })? {
+            .Count { v } => v
+            _ => 0
+        }
+        return ok("{\"requeued\":${n}}")
+    }
+    if name == "jobs" { return ok(lane_text(Cmd.Read { what: "jobs", a: "", after: 0, limit: 50 })?) }
+    if name == "keys.list" || name == "keys.create" || name == "keys.revoke" { return keys_route(c, w, name, now)? }
+    if name == "sim.deliver" { return ok("{\"ok\":true,\"delivered\":${sim_pump(now)?}}") }
+    if name.starts_with("sim.") { return sim_route(c, name, now)? }
+    fail err_not_found("route")
+}

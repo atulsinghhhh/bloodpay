@@ -1,0 +1,210 @@
+namespace bloodpay
+
+// Client commands. They talk to a running server (loopback only) with BLOODPAY_API_KEY and BLOODPAY_URL from
+// the environment: a key is never taken from an argument (it would show in the process list and history).
+
+priv fn out(s: str) -> () needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write") }
+}
+
+priv fn die(msg: str, code: u8) -> () needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(msg)
+    std.sys.Process.exit(code)
+}
+
+priv fn json_s(s: str) -> str { server.q(s) }
+
+priv fn base_url() -> str needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let u = std.sys.Env.var("BLOODPAY_URL") ?? "http://127.0.0.1:8787"
+    // this tool only talks to a server on this machine
+    if !u.starts_with("http://127.0.0.1") && !u.starts_with("http://localhost") {
+        die("bloodpay: BLOODPAY_URL must be http://127.0.0.1:PORT (the server is local-only)", 2)
+    }
+    u
+}
+
+@derive(Copy, Eq, Show)
+priv enum Verb { Get, Post, Delete }
+
+/// One request. Prints the answer; a non-2xx answer goes to stderr and the exit code is 1.
+priv fn call(verb: Verb, path: str, body: str, idem: str) -> () needs { http.Client, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let key = std.sys.Env.var("BLOODPAY_API_KEY") ?? ""
+    if key == "" { die("bloodpay: set BLOODPAY_API_KEY (the key printed once by `bloodpay init`)", 2) }
+    let url = "${base_url()}${path}"
+    let req = if verb == Verb.Post { http.ClientRequest.post(url) } else if verb == Verb.Delete { http.ClientRequest.delete(url) } else { http.ClientRequest.get(url) }
+    let r2 = match try { http.ClientRequest.with_bearer(req, key)? } {
+        .Ok(x) => x
+        .Err(_) => {
+            die("bloodpay: bad API key text", 2)
+            return
+        }
+    }
+    let r3 = if idem != "" {
+        match try { http.ClientRequest.with_header(move r2, "Idempotency-Key", idem)? } {
+            .Ok(x) => x
+            .Err(_) => {
+                die("bloodpay: bad idempotency key", 2)
+                return
+            }
+        }
+    } else { move r2 }
+    let r4 = if body != "" { http.ClientRequest.with_json_body(r3, body) } else { r3 }
+    let status: u16 = 0
+    let text = ""
+    match try { http.Client.execute(r4)? } {
+        .Ok(resp) => {
+            status = resp.status
+            text = std.bytes.Bytes.from_vec(resp.body.clone()).to_str() ?? ""
+        }
+        .Err(e) => match e {
+            .Response { status: s, body: b, .. } => {
+                status = s
+                text = std.bytes.Bytes.from_vec(b.clone()).to_str() ?? ""
+            }
+            _ => {
+                die("bloodpay: could not reach the server at ${base_url()} (is `bloodpay serve` running?)", 3)
+                return
+            }
+        }
+    }
+    if status >= 200 && status < 300 { out("${text}\n") }
+    else {
+        std.sys.Stdio.eprintln("HTTP ${status}: ${text}")
+        std.sys.Process.exit(1)
+    }
+}
+
+priv fn arg(a: Vec<str>, i: u64) -> str needs { std.sys.Stdio, std.sys.Process } {
+    if i >= a.len() { die("bloodpay: missing argument; see docs/phases/phase-7.md for the commands", 2) }
+    a[i].clone()
+}
+
+priv fn num_opt(a: Vec<str>, name: str) -> Option<str> {
+    let v = opt(a, name, "")
+    if v == "" { .None } else { .Some(v) }
+}
+
+priv fn query_of(a: Vec<str>, names: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for n in names {
+        let v = opt(a, "--${n}", "")
+        if v != "" { parts.push("${n}=${v}") }
+    }
+    let o = std.bytes.Bytes.with_capacity(32)
+    let first = true
+    for p in parts {
+        o.push_str(if first { "?" } else { "&" })
+        first = false
+        o.push_str(p)
+    }
+    o.to_str() ?? ""
+}
+
+priv fn fresh_key() -> str needs { std.sys.Random } { server.random_b32(10) ?? "key" }
+
+priv fn upi_cmd(a: Vec<str>, qr_only: bool) -> () needs { std.sys.Stdio, std.sys.Process } {
+    let vpa = opt(a, "--vpa", "")
+    let name = opt(a, "--name", "")
+    if vpa == "" || name == "" { die("usage: bloodpay upi --vpa kash@example --name Kash [--amount 499] [--note TEXT] [--ref REF]", 2) }
+    let am: Option<money.Money> = .None
+    if num_opt(a, "--amount") is .Some(v) {
+        // whole rupees or rupees.paise, parsed without floating point
+        match try { money.parse_amount(v, money.Currency.INR)? } {
+            .Ok(m) => { am = .Some(m) }
+            .Err(_) => die("bloodpay: the amount is not a valid INR amount", 2)
+        }
+    }
+    let note: Option<str> = if num_opt(a, "--note") is .Some(n) { .Some(n) } else { .None }
+    let ref_: Option<str> = if num_opt(a, "--ref") is .Some(r) { .Some(r) } else { .None }
+    match try { upi.UpiLink.new(vpa, name, am, note, ref_)? } {
+        .Err(e) => die("bloodpay: invalid UPI link: ${e}", 2)
+        .Ok(l) => {
+            out("${upi.UpiLink.to_uri(l)}\n")
+            match try { upi.UpiLink.to_terminal(l)? } {
+                .Ok(t) => out("${t}\n")
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
+/// bloodpay <command> ... (see the table in docs/phases/phase-7.md)
+pub fn cli(a: Vec<str>) -> () needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Random, http.Client } {
+    let c = a[0].clone()
+    if c == "upi" || c == "qr" { upi_cmd(a, c == "qr"); return }
+    if c == "payments" {
+        let sub = arg(a, 1)
+        if sub == "create" {
+            let amount = opt(a, "--amount", "")
+            if amount == "" { die("usage: bloodpay payments create --amount MINOR_UNITS [--currency INR] [--reference R] [--method upi] [--auto-capture false] [--idempotency-key K]", 2) }
+            let body = "{\"amount\":${amount},\"currency\":${json_s(opt(a, "--currency", "INR"))},\"method\":${json_s(opt(a, "--method", "card"))},\"auto_capture\":${opt(a, "--auto-capture", "true")}${if opt(a, "--reference", "") != "" { ",\"reference\":${json_s(opt(a, "--reference", ""))}" } else { "" }}}"
+            call(Verb.Post, "/v1/payments", body, opt(a, "--idempotency-key", fresh_key()))
+        } else if sub == "get" { call(Verb.Get, "/v1/payments/${arg(a, 2)}", "", "") }
+        else if sub == "list" { call(Verb.Get, "/v1/payments${query_of(a, ["state", "limit", "cursor"].to_vec())}", "", "") }
+        else { die("usage: bloodpay payments create|get|list", 2) }
+        return
+    }
+    if c == "capture" { call(Verb.Post, "/v1/payments/${arg(a, 1)}/capture", if opt(a, "--amount", "") != "" { "{\"amount\":${opt(a, "--amount", "")}}" } else { "{}" }, opt(a, "--idempotency-key", fresh_key())); return }
+    if c == "cancel" { call(Verb.Post, "/v1/payments/${arg(a, 1)}/cancel", "{}", opt(a, "--idempotency-key", fresh_key())); return }
+    if c == "refund" { call(Verb.Post, "/v1/payments/${arg(a, 1)}/refunds", if opt(a, "--amount", "") != "" { "{\"amount\":${opt(a, "--amount", "")}}" } else { "{}" }, opt(a, "--idempotency-key", fresh_key())); return }
+    if c == "summary" { call(Verb.Get, "/v1/summary", "", ""); return }
+    if c == "jobs" { call(Verb.Get, "/v1/jobs", "", ""); return }
+    if c == "ledger" {
+        let sub = arg(a, 1)
+        if sub == "accounts" { call(Verb.Get, "/v1/ledger/accounts${query_of(a, ["limit", "cursor"].to_vec())}", "", "") }
+        else if sub == "trial-balance" { call(Verb.Get, "/v1/ledger/trial-balance", "", "") }
+        else if sub == "entries" { call(Verb.Get, "/v1/ledger/accounts/${arg(a, 2)}/entries${query_of(a, ["limit", "cursor"].to_vec())}", "", "") }
+        else if sub == "tx" { call(Verb.Get, "/v1/ledger/transactions/${arg(a, 2)}", "", "") }
+        else if sub == "audit" { call(Verb.Post, "/v1/ledger/audit", "", "") }
+        else { die("usage: bloodpay ledger accounts|trial-balance|entries ID|tx ID|audit", 2) }
+        return
+    }
+    if c == "events" {
+        let sub = arg(a, 1)
+        if sub == "list" { call(Verb.Get, "/v1/events${query_of(a, ["status", "limit", "cursor"].to_vec())}", "", "") }
+        else if sub == "requeue" { call(Verb.Post, "/v1/events/${arg(a, 2)}/requeue", "", "") }
+        else { die("usage: bloodpay events list|requeue ID", 2) }
+        return
+    }
+    if c == "reviews" {
+        let sub = arg(a, 1)
+        if sub == "list" { call(Verb.Get, "/v1/reviews${query_of(a, ["state", "limit", "cursor"].to_vec())}", "", "") }
+        else if sub == "resolve" { call(Verb.Post, "/v1/reviews/${arg(a, 2)}/resolve", "{\"how\":${json_s(opt(a, "--how", ""))}}", "") }
+        else { die("usage: bloodpay reviews list|resolve ID --how TEXT", 2) }
+        return
+    }
+    if c == "dead-letters" {
+        let sub = arg(a, 1)
+        if sub == "list" { call(Verb.Get, "/v1/dead-letters${query_of(a, ["limit", "cursor"].to_vec())}", "", "") }
+        else if sub == "replay" { call(Verb.Post, "/v1/dead-letters/${arg(a, 2)}/replay", "", "") }
+        else { die("usage: bloodpay dead-letters list|replay EVENT_ID", 2) }
+        return
+    }
+    if c == "endpoints" {
+        let sub = arg(a, 1)
+        if sub == "list" { call(Verb.Get, "/v1/endpoints", "", "") }
+        else if sub == "create" { call(Verb.Post, "/v1/endpoints", "{\"id\":${json_s(opt(a, "--id", ""))},\"url\":${json_s(opt(a, "--url", ""))},\"secret\":${json_s(opt(a, "--secret", ""))}}", "") }
+        else if sub == "enable" || sub == "disable" { call(Verb.Post, "/v1/endpoints/${arg(a, 2)}/${sub}", "", "") }
+        else { die("usage: bloodpay endpoints list|create|enable|disable", 2) }
+        return
+    }
+    if c == "keys" {
+        let sub = arg(a, 1)
+        if sub == "list" { call(Verb.Get, "/v1/keys", "", "") }
+        else if sub == "create" { call(Verb.Post, "/v1/keys", "{\"scope\":${json_s(opt(a, "--scope", "read"))},\"label\":${json_s(opt(a, "--label", ""))}}", "") }
+        else if sub == "revoke" { call(Verb.Delete, "/v1/keys/${arg(a, 2)}", "", "") }
+        else { die("usage: bloodpay keys list|create [--scope read|write|admin] [--label TEXT]|revoke ID", 2) }
+        return
+    }
+    if c == "sim" {
+        let sub = arg(a, 1)
+        if sub == "run" { call(Verb.Post, "/v1/sim/scenarios", "{\"scenario\":${json_s(opt(a, "--scenario", "success"))}}", "") }
+        else if sub == "advance" { call(Verb.Post, "/v1/sim/advance", "{\"seconds\":${opt(a, "--seconds", "1")}}", "") }
+        else if sub == "deliver" { call(Verb.Post, "/v1/sim/deliver", "", "") }
+        else if sub == "dispute" { call(Verb.Post, "/v1/sim/disputes", "{\"payment_id\":${json_s(opt(a, "--payment", ""))},\"amount\":${opt(a, "--amount", "0")}}", "") }
+        else if sub == "resolve" { call(Verb.Post, "/v1/sim/disputes/${arg(a, 2)}/resolve", "{\"won\":${opt(a, "--won", "false")}}", "") }
+        else { die("usage: bloodpay sim run --scenario NAME | advance --seconds N | deliver | dispute --payment ID --amount N | resolve ID --won true|false", 2) }
+        return
+    }
+    die("bloodpay: unknown command ${c}. Commands: serve init upi payments capture cancel refund summary jobs ledger events reviews dead-letters endpoints keys sim", 2)
+}

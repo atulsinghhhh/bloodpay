@@ -1,0 +1,194 @@
+namespace server
+
+// The API as a function: requests in, responses out, against a real ledger file and the simulator.
+
+priv fn hk() -> [u8; 16] { [6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8, 6u8] }
+priv const ADMIN: str = "bp_test_adminadminadminadminadmin"
+priv const WRITER: str = "bp_test_writewritewritewritewrite"
+priv const READER: str = "bp_test_readreadreadreadreadread"
+priv const OTHER: str = "bp_test_otheraccountotheraccount"
+priv const T0: u64 = 1700000000
+
+priv fn route_id(name: str) -> u32 {
+    let t = route_table()
+    for i in 0..t.len() { if t[i].name == name { return (i + 1).to_u32() } }
+    0
+}
+
+/// Open a ledger, set up the chart of accounts and four API keys (three in one account, one in another).
+priv fn setup(path: str) -> events.Hub needs { std.sys.Fs } fails { events.HubError } {
+    let h = events.Hub.open(path, hk(), events.HubConfig.standard())?
+    let r = try { prepare(mut h)? }
+    match r {
+        .Ok(_) => h
+        .Err(e) => {
+            events.Hub.close(move h)
+            fail e
+        }
+    }
+}
+
+priv fn prepare(mut h: events.Hub) -> () needs { std.sys.Fs } fails { events.HubError } {
+    for cur in [money.Currency.INR, money.Currency.USD] {
+        for a in payments.accounts_for("sim", cur) {
+            events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+        }
+    }
+    events.Hub.exec(mut h, [
+        key_insert(KeyText { id: "key_admin", token: ADMIN }, "admin", "admin", "acct_1", T0)
+        key_insert(KeyText { id: "key_write", token: WRITER }, "write", "writer", "acct_1", T0)
+        key_insert(KeyText { id: "key_read", token: READER }, "read", "reader", "acct_1", T0)
+        key_insert(KeyText { id: "key_other", token: OTHER }, "write", "other", "acct_2", T0)
+    ].to_vec())?
+}
+
+priv fn call_at(now: u64, name: str, params: Vec<str>, query: str, body: str, key: str, idem: str) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+    handle_ctx(Ctx { route: route_id(name), params: params.clone(), query: query.clone(), body: std.bytes.of_str(body), authorization: if key == "" { "" } else { "Bearer ${key}" }, idem_key: idem.clone(), content_type: "application/json", host: "127.0.0.1:8787", request_id: 7, signature: "" }, Settings.standard(), now)
+}
+
+priv fn get(name: str, params: Vec<str>, query: str, key: str) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+    call_at(T0 + 10, name, params, query, "", key, "")
+}
+
+priv fn post(name: str, params: Vec<str>, body: str, key: str, idem: str) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+    call_at(T0 + 10, name, params, "", body, key, idem)
+}
+
+priv fn np() -> Vec<str> { [] }
+
+/// A field's text value from a JSON object, "" if absent.
+priv fn jf(r: Resp, key: str) -> str {
+    match try { provider_http.json_object(std.bytes.of_str(r.body).view_of(), false)? } {
+        .Ok(o) => match try { provider_http.jstr(o, key, false)? } {
+            .Ok(v) => v ?? ""
+            .Err(_) => ""
+        }
+        .Err(_) => ""
+    }
+}
+
+// ── authentication ───────────────────────────────────────────────────────────
+
+priv fn auth_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    assert get("payments.list", np(), "", "").status == 401
+    assert get("payments.list", np(), "", "bp_test_wrongwrongwrongwrongwrong").status == 401
+    let live = get("payments.list", np(), "", "sk_live_abcdefghijklmnop")
+    assert live.status == 401
+    let live2 = get("payments.list", np(), "", "bp_live_abcdefghijklmnop")
+    assert live2.status == 401 && live2.body.contains("live keys are never accepted")
+    assert get("payments.list", np(), "", READER).status == 200
+    // a read-only key cannot write; a writer cannot do admin things
+    assert post("payments.create", np(), "{\"amount\":1000}", READER, "k1").status == 403
+    assert get("keys.list", np(), "", WRITER).status == 403
+    assert get("keys.list", np(), "", ADMIN).status == 200
+    // the error shape is always the same and carries the request id
+    let e = get("payments.list", np(), "", "")
+    assert e.body.contains("\"error\":{\"code\":\"unauthorized\"") && e.body.contains("req_7") && e.headers.len() > 0
+    // revoke: the key stops working at once, and the list never shows a token
+    let made = post("keys.create", np(), "{\"scope\":\"read\",\"label\":\"temp\"}", ADMIN, "")
+    assert made.status == 201
+    let token = jf(made, "token")
+    let id = jf(made, "id")
+    assert token.starts_with("bp_test_") && get("payments.list", np(), "", token).status == 200
+    assert !get("keys.list", np(), "", ADMIN).body.contains(token)
+    assert call_at(T0 + 20, "keys.revoke", [id.clone()].to_vec(), "", "", ADMIN, "").status == 200
+    assert get("payments.list", np(), "", token).status == 401
+    // a key cannot revoke itself
+    assert call_at(T0 + 20, "keys.revoke", ["key_admin"].to_vec(), "", "", ADMIN, "").status == 409
+}
+
+priv fn t_auth(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(1) } {
+        auth_body()
+    }
+}
+
+test "api: keys authenticate, scopes are enforced, live keys are refused, revoked keys stop at once" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let p = "${std.test.TempDir.path(d)}/s.db"
+        let r = try { t_auth(p)? }
+        // the file holds only hashes: no key text appears in it
+        let raw = std.sys.Fs.read(p) ?? []
+        let text = std.bytes.Bytes.from_vec(raw).to_str() ?? ""
+        let leaked = text.contains(ADMIN) || text.contains(WRITER) || text.contains("bp_test_admin")
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_) && !leaked
+    }
+}
+
+// ── payments, idempotency, the whole life of a payment ───────────────────────
+
+priv fn pump(now: u64) -> u64 needs { Lane, sim.Worlds } {
+    match try { sim_pump(now)? } {
+        .Ok(n) => n
+        .Err(_) => 9999
+    }
+}
+
+priv fn flow_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    // missing idempotency key, bad bodies
+    assert post("payments.create", np(), "{\"amount\":1000}", WRITER, "").status == 400
+    assert post("payments.create", np(), "{\"amount\":1000}", WRITER, "").body.contains("idempotency_key_required")
+    assert post("payments.create", np(), "{\"amount\":10.5}", WRITER, "a1").status == 422
+    assert post("payments.create", np(), "{\"amount\":\"1000\"}", WRITER, "a2").status == 422
+    assert post("payments.create", np(), "{\"amount\":0}", WRITER, "a3").status == 422
+    assert post("payments.create", np(), "{\"amount\":1000,\"currency\":\"EUR\"}", WRITER, "a4").status == 422
+    assert post("payments.create", np(), "not json", WRITER, "a5").status == 400
+    assert post("payments.create", np(), "{\"amount\":1000,\"provider\":\"stripe\"}", WRITER, "a6").status == 422
+    // create: 201, saved under OUR id (bpay_, never confusable with Razorpay's pay_), the provider's id attached
+    let c1 = post("payments.create", np(), "{\"amount\":49900,\"currency\":\"INR\",\"reference\":\"ORD-1\",\"method\":\"upi\"}", WRITER, "idem-1")
+    assert c1.status == 201 && jf(c1, "id").starts_with("bpay_") && jf(c1, "provider_id") != "" && jf(c1, "state") == "created"
+    let pid = jf(c1, "id")
+    // the same key and the same request: the SAME answer, nothing created twice
+    let again = post("payments.create", np(), "{\"amount\":49900,\"currency\":\"INR\",\"reference\":\"ORD-1\",\"method\":\"upi\"}", WRITER, "idem-1")
+    assert again.status == 201 && again.body == c1.body && again.headers.len() > 1
+    // the same key, a different request
+    assert post("payments.create", np(), "{\"amount\":50000,\"reference\":\"ORD-1\"}", WRITER, "idem-1").status == 422
+    // the key belongs to the ACCOUNT: another key of the same account sees the same answer (key rotation)
+    let rot = post("payments.create", np(), "{\"amount\":49900,\"currency\":\"INR\",\"reference\":\"ORD-1\",\"method\":\"upi\"}", ADMIN, "idem-1")
+    assert rot.status == 201 && rot.body == c1.body
+    // another account may use the same text for its own request
+    let other = post("payments.create", np(), "{\"amount\":700,\"reference\":\"ORD-X\"}", OTHER, "idem-1")
+    assert other.status == 201 && jf(other, "id") != pid
+    // a reference is used once
+    assert post("payments.create", np(), "{\"amount\":1,\"reference\":\"ORD-1\"}", WRITER, "idem-2").status == 409
+    // the provider's webhooks arrive: the payment becomes captured and the ledger is posted
+    assert pump(T0 + 30) > 0
+    let g = get("payments.get", [pid.clone()].to_vec(), "", READER)
+    assert g.status == 200 && jf(g, "state") == "captured" && g.body.contains("\"captured\":49900")
+    assert get("payments.get", ["bpay_nope"].to_vec(), "", READER).status == 404
+    let tb = get("ledger.trial_balance", np(), "", READER)
+    assert tb.status == 200 && tb.body.contains("\"sum_of_balances\":0") && tb.body.contains("income:sales:INR")
+    // partial refund, then more than what is left
+    let r1 = post("refunds.create", [pid.clone()].to_vec(), "{\"amount\":10000}", WRITER, "ref-1")
+    assert r1.status == 201 && jf(r1, "id").starts_with("bref_")
+    assert post("refunds.create", [pid.clone()].to_vec(), "{\"amount\":40000}", WRITER, "ref-2").status == 422
+    assert post("refunds.create", [pid.clone()].to_vec(), "{\"amount\":40000}", WRITER, "ref-2").body.contains("refund_exceeds_captured")
+    assert pump(T0 + 40) > 0
+    let g2 = get("payments.get", [pid.clone()].to_vec(), "", READER)
+    assert jf(g2, "state") == "partially_refunded" && g2.body.contains("\"refunded\":10000") && g2.body.contains("\"refundable\":39900")
+    let rl = get("refunds.list", [pid.clone()].to_vec(), "", READER)
+    assert rl.status == 200 && rl.body.contains("\"state\":\"succeeded\"")
+    assert get("refunds.get", [jf(r1, "id")].to_vec(), "", READER).status == 200
+    // summary for the overview
+    let sm = get("summary", np(), "", READER)
+    assert sm.status == 200 && sm.body.contains("\"gross_captured\":50600") && sm.body.contains("\"refunded\":10000") && sm.body.contains("\"success_rate_permille\":1000")
+}
+
+priv fn t_flow(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(2) } {
+        flow_body()
+    }
+}
+
+test "api: create, idempotent replay (per account), webhooks drive the state, refunds, summary" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_flow("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

@@ -1,0 +1,200 @@
+namespace sim
+
+// A simulated provider that survives a restart. A real provider's state lives outside BloodPay, so the
+// simulator's must live outside the ledger file: every command that CHANGES a world is appended to a
+// journal (one line, flushed to disk) BEFORE it is applied, and on start-up the journal is replayed into
+// a fresh world with the same seed. Worlds are deterministic (their own clock, their own seeded
+// randomness), so the replay gives back exactly the same state: same payments, same ids, same queued
+// webhooks. A crash between the append and the reply is what a real provider that processed a request
+// but lost the answer looks like: the call "timed out" and the payment exists.
+
+/// Where the lines go. The server implements it with a file; tests with memory.
+pub shareable service SimJournal {
+    fn lines() -> Vec<str>
+    fn append(line: str)
+}
+
+priv fn esc(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 4)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 37 { o.push_str("%25") } else if b == 124 { o.push_str("%7C") } else if b == 10 { o.push_str("%0A") } else if b == 13 { o.push_str("%0D") } else { o.push_byte(b) }
+    }
+    o.to_str() ?? ""
+}
+
+priv fn unesc(s: str) -> str {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 37 && i + 2 < s.len() {
+            let hi = std.enc.hex_nibble(s.byte(i + 1))
+            let lo = std.enc.hex_nibble(s.byte(i + 2))
+            o.push_byte(((hi ?? 0) << 4) | (lo ?? 0))
+            i += 3
+        } else {
+            o.push_byte(b)
+            i += 1
+        }
+    }
+    o.to_str() ?? ""
+}
+
+priv fn scenario_text(s: Scenario) -> str {
+    match s {
+        .Success => "success"
+        .Decline => "decline"
+        .InsufficientFunds => "insufficient"
+        .TimeoutNotProcessed => "timeout_np"
+        .TimeoutProcessed => "timeout_p"
+        .DelayedSuccess { after } => "delayed:${after}"
+        .LateSuccess { fail_after, success_after } => "late:${fail_after}:${success_after}"
+        .InFlight { after } => "inflight:${after}"
+    }
+}
+
+priv fn num(s: str) -> u64 { std.text.parse_u64(s) ?? 0 }
+
+priv fn scenario_of(t: str) -> Scenario {
+    let p = std.text.split(t, ":")
+    if p[0] == "decline" { return .Decline }
+    if p[0] == "insufficient" { return .InsufficientFunds }
+    if p[0] == "timeout_np" { return .TimeoutNotProcessed }
+    if p[0] == "timeout_p" { return .TimeoutProcessed }
+    if p[0] == "delayed" && p.len() == 2 { return .DelayedSuccess { after: num(p[1]) } }
+    if p[0] == "late" && p.len() == 3 { return .LateSuccess { fail_after: num(p[1]), success_after: num(p[2]) } }
+    if p[0] == "inflight" && p.len() == 2 { return .InFlight { after: num(p[1]) } }
+    .Success
+}
+
+priv fn refund_scenario_text(s: RefundScenario) -> str {
+    match s {
+        .Immediate => "immediate"
+        .Delayed { after } => "delayed:${after}"
+        .Fails { after } => "fails:${after}"
+    }
+}
+
+priv fn refund_scenario_of(t: str) -> RefundScenario {
+    let p = std.text.split(t, ":")
+    if p[0] == "delayed" && p.len() == 2 { return .Delayed { after: num(p[1]) } }
+    if p[0] == "fails" && p.len() == 2 { return .Fails { after: num(p[1]) } }
+    .Immediate
+}
+
+priv fn delivery_text(d: Delivery) -> str {
+    match d {
+        .InOrder => "in_order"
+        .Reversed => "reversed"
+        .Shuffled => "shuffled"
+        .DuplicateAll => "duplicate_all"
+        .DuplicateShuffled => "duplicate_shuffled"
+    }
+}
+
+priv fn delivery_of(t: str) -> Delivery {
+    if t == "reversed" { return .Reversed }
+    if t == "shuffled" { return .Shuffled }
+    if t == "duplicate_all" { return .DuplicateAll }
+    if t == "duplicate_shuffled" { return .DuplicateShuffled }
+    .InOrder
+}
+
+priv fn join(parts: Vec<str>) -> str {
+    let o = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    for x in parts {
+        if !first { o.push_str("|") }
+        first = false
+        o.push_str(x)
+    }
+    o.to_str() ?? ""
+}
+
+/// The journal line for a command that changes a world, or None for one that only reads.
+pub fn encode_cmd(world: str, c: Cmd) -> Option<str> {
+    let w = esc(world)
+    match c {
+        .Create { key, req } => .Some(join([w, "create", esc(key), esc(req.reference), "${req.amount}", money.Currency.code(req.currency), providers.Method.name(req.method), if req.auto_capture { "1" } else { "0" }, esc(req.description)].to_vec()))
+        .Capture { key, id, amount } => .Some(join([w, "capture", esc(key), esc(id), "${amount}"].to_vec()))
+        .Refund { key, id, req } => .Some(join([w, "refund", esc(key), esc(id), esc(req.reference), "${req.amount}"].to_vec()))
+        .Checkout { key, req } => .Some(join([w, "checkout", esc(key), esc(req.reference), "${req.amount}", money.Currency.code(req.currency), esc(req.description), "${req.expires_in}"].to_vec()))
+        .Cancel { key, id } => .Some(join([w, "cancel", esc(key), esc(id)].to_vec()))
+        .Script { s } => .Some(join([w, "script", scenario_text(s)].to_vec()))
+        .ScriptRefund { s } => .Some(join([w, "script_refund", refund_scenario_text(s)].to_vec()))
+        .SetMix { m } => .Some(join([w, "mix", "${m.decline}", "${m.insufficient}", "${m.timeout}", "${m.delayed}"].to_vec()))
+        .SetDelivery { d } => .Some(join([w, "delivery", delivery_text(d)].to_vec()))
+        .SetWebhookDelay { ns } => .Some(join([w, "webhook_delay", "${ns}"].to_vec()))
+        .Advance { ns } => .Some(join([w, "advance", "${ns}"].to_vec()))
+        .Poll => .Some(join([w, "poll"].to_vec()))
+        .OpenDispute { id, amount } => .Some(join([w, "dispute", esc(id), "${amount}"].to_vec()))
+        .ResolveDispute { id, won } => .Some(join([w, "resolve", esc(id), if won { "1" } else { "0" }].to_vec()))
+        .CancelPayment { id } => .Some(join([w, "cancel_payment", esc(id)].to_vec()))
+        _ => .None
+    }
+}
+
+/// Read a journal line back: the world name and the command. None for a line that does not parse.
+pub fn decode_cmd(line: str) -> Option<(str, Cmd)> {
+    let p = std.text.split(line, "|")
+    if p.len() < 2 { return .None }
+    let w = unesc(p[0])
+    let k = p[1].clone()
+    if k == "create" && p.len() == 9 {
+        let cur = match try { money.Currency.from_code(p[5])? } {
+            .Ok(c) => c
+            .Err(_) => return .None
+        }
+        let req = providers.CreateRequest { reference: unesc(p[3]), amount: std.text.parse_i64(p[4]) ?? 0, currency: cur, method: providers.Method.parse(p[6]), auto_capture: p[7] == "1", description: unesc(p[8]) }
+        return .Some((w, Cmd.Create { key: unesc(p[2]), req }))
+    }
+    if k == "capture" && p.len() == 5 { return .Some((w, Cmd.Capture { key: unesc(p[2]), id: unesc(p[3]), amount: std.text.parse_i64(p[4]) ?? 0 })) }
+    if k == "refund" && p.len() == 6 { return .Some((w, Cmd.Refund { key: unesc(p[2]), id: unesc(p[3]), req: providers.RefundRequest { reference: unesc(p[4]), amount: std.text.parse_i64(p[5]) ?? 0 } })) }
+    if k == "checkout" && p.len() == 8 {
+        let cur = match try { money.Currency.from_code(p[5])? } {
+            .Ok(c) => c
+            .Err(_) => return .None
+        }
+        return .Some((w, Cmd.Checkout { key: unesc(p[2]), req: providers.CheckoutRequest { reference: unesc(p[3]), amount: std.text.parse_i64(p[4]) ?? 0, currency: cur, description: unesc(p[6]), expires_in: num(p[7]) } }))
+    }
+    if k == "cancel" && p.len() == 4 { return .Some((w, Cmd.Cancel { key: unesc(p[2]), id: unesc(p[3]) })) }
+    if k == "script" && p.len() == 3 { return .Some((w, Cmd.Script { s: scenario_of(p[2]) })) }
+    if k == "script_refund" && p.len() == 3 { return .Some((w, Cmd.ScriptRefund { s: refund_scenario_of(p[2]) })) }
+    if k == "mix" && p.len() == 6 { return .Some((w, Cmd.SetMix { m: Mix { decline: num(p[2]), insufficient: num(p[3]), timeout: num(p[4]), delayed: num(p[5]) } })) }
+    if k == "delivery" && p.len() == 3 { return .Some((w, Cmd.SetDelivery { d: delivery_of(p[2]) })) }
+    if k == "webhook_delay" && p.len() == 3 { return .Some((w, Cmd.SetWebhookDelay { ns: num(p[2]) })) }
+    if k == "advance" && p.len() == 3 { return .Some((w, Cmd.Advance { ns: num(p[2]) })) }
+    if k == "poll" && p.len() == 2 { return .Some((w, Cmd.Poll)) }
+    if k == "dispute" && p.len() == 4 { return .Some((w, Cmd.OpenDispute { id: unesc(p[2]), amount: std.text.parse_i64(p[3]) ?? 0 })) }
+    if k == "resolve" && p.len() == 4 { return .Some((w, Cmd.ResolveDispute { id: unesc(p[2]), won: p[3] == "1" })) }
+    if k == "cancel_payment" && p.len() == 3 { return .Some((w, Cmd.CancelPayment { id: unesc(p[2]) })) }
+    .None
+}
+
+priv struct Persisted { reg: Registry, loaded: bool }
+
+priv fn new_persisted(seed: u64) -> std.sync.Shared<std.sync.Mutex<Persisted>> {
+    std.sync.Shared.new_mutex(Persisted { reg: Registry { seed, worlds: [] }, loaded: false })
+}
+
+/// The same worlds as `Worlds.Memory`, kept across restarts by a journal. Lines are replayed on first use.
+pub layer Worlds.Persisted(seed: u64): Worlds needs { SimJournal } {
+    let st: std.sync.Shared<std.sync.Mutex<Persisted>> = new_persisted(seed)
+    fn exec(world: str, cmd: Cmd) -> Reply fails { providers.ProviderError } {
+        st.with_mutex { p =>
+            if !p.loaded {
+                p.loaded = true
+                for line in SimJournal.lines() {
+                    if decode_cmd(line) is .Some(x) {
+                        // the replay applies what was applied before; its answers (and errors) are not needed
+                        let _r = try { Registry.exec(mut p.reg, x.0, x.1)? }
+                    }
+                }
+            }
+            // the journal line goes to disk BEFORE the world changes
+            if encode_cmd(world, cmd) is .Some(line) { SimJournal.append(line) }
+            Registry.exec(mut p.reg, world, cmd)?
+        }
+    }
+}

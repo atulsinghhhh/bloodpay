@@ -1,0 +1,183 @@
+namespace server
+
+// The OpenAPI file and the real routes must agree, both ways.
+
+priv fn spec_text() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("openapi/bloodpay.json")?
+}
+
+/// Every `"x-route": "METHOD /path"` in the file.
+priv fn spec_routes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let marker = "\"x-route\": \""
+    let i: u64 = 0
+    while i + marker.len() < text.len() {
+        if text[i..i + marker.len()] == marker {
+            let start = i + marker.len()
+            let j = start
+            while j < text.len() && text.byte(j) != 34 { j += 1 }
+            out.push(text[start..j].clone())
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn has(xs: Vec<str>, x: str) -> bool {
+    for y in xs { if y == x { return true } }
+    false
+}
+
+priv fn documents_idem(params: Vec<Vec<u8>>) -> bool {
+    for pr in params {
+        let t = std.bytes.Bytes.from_vec(pr.clone()).to_str() ?? ""
+        if t.contains("Idempotency-Key") { return true }
+    }
+    false
+}
+
+priv fn dig(c: std.json.Cursor, key: str) -> std.json.Cursor fails { providers.ProviderError } {
+    provider_http.jobj(c, key, false)? ?? fail providers.ProviderError.new(.Unparseable, .NothingCreated, "missing", key)
+}
+
+/// The text of one operation: from its operationId to the next operationId.
+priv fn op_text(text: str, name: str) -> str {
+    let start_marker = "\"operationId\": \"${name}\""
+    let i: u64 = 0
+    let start: Option<u64> = .None
+    while i + start_marker.len() <= text.len() {
+        if text[i..i + start_marker.len()] == start_marker { start = .Some(i); break }
+        i += 1
+    }
+    let s0 = start ?? return ""
+    let next_marker = "\"operationId\": \""
+    let j = s0 + start_marker.len()
+    while j + next_marker.len() <= text.len() {
+        if text[j..j + next_marker.len()] == next_marker { return text[s0..j].clone() }
+        j += 1
+    }
+    text[s0..text.len()].clone()
+}
+
+// NOTE: std.json.Cursor.opt_field on a MISSING key can run on into the sibling objects that follow, so the
+// per-operation checks below read the operation's own text instead of asking the cursor for absent fields.
+priv fn check_ops(text: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    for rt in route_table() {
+        let t = op_text(text, rt.name)
+        if t.len() == 0 { problems.push("${rt.method} ${rt.path}: operation ${rt.name} missing from the file"); continue }
+        if !t.contains("\"x-route\": \"${rt.method} ${rt.path}\"") { problems.push("${rt.name}: the file lists a different method or path") }
+        let secured = t.contains("\"bearerAuth\"")
+        if rt.auth == "none" && secured { problems.push("${rt.name}: documented as needing auth but it does not") }
+        if rt.auth != "none" && !secured { problems.push("${rt.name}: needs auth but the file says it does not") }
+        if rt.auth != "none" && !t.contains("\"x-scope\": \"${rt.auth}\"") { problems.push("${rt.name}: scope differs from ${rt.auth}") }
+        let idem_doc = t.contains("\"name\": \"Idempotency-Key\"")
+        if rt.idem != idem_doc { problems.push("${rt.name}: Idempotency-Key is ${rt.idem} in the server and ${idem_doc} in the file") }
+        if rt.auth != "none" && !t.contains("\"401\"") { problems.push("${rt.name}: 401 is not documented") }
+        // every {param} in the path is documented as a path parameter
+        let want: u64 = 0
+        for i in 0..rt.path.len() { if rt.path.byte(i) == 123 { want += 1 } }
+        let have: u64 = 0
+        let k: u64 = 0
+        let pm = "\"in\": \"path\""
+        while k + pm.len() <= t.len() {
+            if t[k..k + pm.len()] == pm { have += 1 }
+            k += 1
+        }
+        if want != have { problems.push("${rt.name}: ${want} path parameters in the route, ${have} in the file") }
+    }
+    problems
+}
+
+test "openapi: the file and the route table list exactly the same operations, with the same auth, scopes and idempotency" {
+    provide { std.sys.Host } {
+        let text = spec_text()?
+        let table = route_table()
+        let from_spec = spec_routes(text)
+        let want: Vec<str> = []
+        for rt in table { want.push("${rt.method} ${rt.path}") }
+        for w in want { assert has(from_spec, w) }
+        for s in from_spec { assert has(want, s) }
+        assert from_spec.len() == want.len()
+        let problems = check_ops(text)
+        for p in problems { std.sys.Stdio.eprintln("openapi drift: ${p}") }
+        assert problems.len() == 0
+    }
+}
+
+test "openapi: the error codes in the file are exactly the codes the server can return" {
+    provide { std.sys.Host } {
+        let text = spec_text()?
+        let root = provider_http.json_object(std.bytes.of_str(text).view_of(), false)?
+        let comps = dig(root, "components")?
+        let schemas = dig(comps, "schemas")?
+        let err = dig(schemas, "Error")?
+        let props = dig(err, "properties")?
+        let e2 = dig(props, "error")?
+        let p2 = dig(e2, "properties")?
+        let code = dig(p2, "code")?
+        let enum_ = provider_http.jarr(code, "enum", false)?
+        let codes: Vec<str> = []
+        for raw in enum_ { codes.push(std.bytes.Bytes.from_vec(raw.clone()).to_str() ?? "") }
+        let ours = error_codes()
+        assert codes.len() == ours.len()
+        for c in ours { assert has(codes, "\"${c}\"") }
+    }
+}
+
+// real answers use only the status codes the file documents
+
+priv fn documented(text: str, name: str, status: u16) -> bool {
+    match route_named(name) {
+        .None => false
+        .Some(rt) => {
+            let root = match try { provider_http.json_object(std.bytes.of_str(text).view_of(), false)? } {
+                .Ok(r) => r
+                .Err(_) => return false
+            }
+            let r = try {
+                let paths = dig(root, "paths")?
+                let pc = dig(paths, rt.path)?
+                let op = dig(pc, rt.method.lower())?
+                let resp = dig(op, "responses")?
+                provider_http.jobj(resp, "${status}", false)? is .Some(_)
+            }
+            match r {
+                .Ok(b) => b
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+priv fn shapes_body(text: str) -> () needs { Lane, sim.Worlds, std.sys.Random } {
+    let c = post("payments.create", np(), "{\"amount\":1000,\"reference\":\"OA-1\"}", WRITER, "oa1")
+    assert documented(text, "payments.create", c.status)
+    pump(T0 + 30)
+    let pid = jf(c, "id")
+    for x in [("payments.list", np(), "", READER), ("payments.get", [pid.clone()].to_vec(), "", READER), ("payments.get", ["nope"].to_vec(), "", READER), ("summary", np(), "", READER), ("ledger.trial_balance", np(), "", READER), ("jobs", np(), "", READER), ("events.list", np(), "", READER), ("payments.list", np(), "", ""), ("keys.list", np(), "", WRITER)] {
+        let r = get(x.0, x.1.clone(), x.2, x.3)
+        assert documented(text, x.0, r.status)
+    }
+    let bad = post("payments.create", np(), "{\"amount\":1.5}", WRITER, "oa2")
+    assert documented(text, "payments.create", bad.status)
+    let big = post("refunds.create", [pid.clone()].to_vec(), "{\"amount\":999999}", WRITER, "oa3")
+    assert documented(text, "refunds.create", big.status)
+}
+
+priv fn t_shapes(path: str, text: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(12) } { shapes_body(text) }
+}
+
+test "openapi: real answers use only status codes the file documents for that operation" {
+    provide { std.sys.Host } {
+        let text = spec_text()?
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_shapes("${std.test.TempDir.path(d)}/s.db", text)? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

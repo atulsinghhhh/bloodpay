@@ -1,0 +1,23 @@
+/// The BloodPay server: a local REST API (test mode only) over the events, payments and ledger
+/// packages, with API keys, idempotency keys, cursor pagination, a timer that runs the background
+/// jobs, and graceful shutdown. See docs/phases/phase-7.md.
+Package {
+    name: "server"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "events", source: .Path { path: "../events" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "providers", source: .Path { path: "../providers" }, caps: [] }
+        Dep { name: "payments", source: .Path { path: "../payments" }, caps: [] }
+        Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
+        Dep { name: "ledger_store", source: .Path { path: "../ledger_store" }, caps: [.Clock, .Env, .Fs, .Random, .Stdio] }
+        Dep { name: "money", source: .Path { path: "../money" }, caps: [] }
+        Dep { name: "mode", source: .Path { path: "../mode" }, caps: [] }
+        Dep { name: "sim", source: .Path { path: "../sim" }, caps: [] }
+        Dep { name: "webhooks", source: .Path { path: "../webhooks" }, caps: [] }
+        Dep { name: "provider_http", source: .Path { path: "../provider_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

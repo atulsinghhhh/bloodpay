@@ -15,7 +15,7 @@ BloodPay is a payments toolkit for the [Blood](https://github.com/anomalyco/bloo
 
 ## What works today
 
-Stage 1 (Foundation), phases 0 to 5, and the events package (Stage 2, step 6), each built as a separate package under `pkg/`:
+Stage 1 (Foundation), phases 0 to 5, the events package (Stage 2, step 6) and the server and CLI (step 7), each built as a separate package under `pkg/`:
 
 | Package | What it does |
 |---|---|
@@ -30,6 +30,7 @@ Stage 1 (Foundation), phases 0 to 5, and the events package (Stage 2, step 6), e
 | `provider_http` | HTTPS transport for provider clients (verified TLS, host allow-list, no redirects, safe retries) and a replay transport for tests. |
 | `provider_stripe`, `provider_razorpay` | Test-mode clients for each provider. **Verified offline only** (see the note above). |
 | `events` | Saves every inbound provider event, applies it to its payment and posts it to the ledger in ONE storage transaction (acknowledge the provider only after it returns); waiting events are bounded (ignored or stuck, never dropped); a review list; payment state is rebuilt on start-up from the saved steps; an outbox of signed outgoing webhooks with retries, backoff, dead letters and replay. Outgoing webhooks cannot reach internal addresses (see D58). **No HTTP server yet**: nothing calls it on a timer. |
+| `server` | The local REST API (test mode, 127.0.0.1 only): payments, capture, cancel, refunds, ledger, events, reviews, dead letters, outgoing-webhook endpoints, API keys (hashed), Idempotency-Key, cursor pagination, one error shape, simulator controls, a summary for the dashboard, background jobs on a timer, graceful shutdown. Calls to a provider are saved BEFORE they are made and recovered after a crash. OpenAPI file in `openapi/`, checked against the routes. Only the simulator is reachable through it for now. |
 | `payments` | Applies provider events to payments and posts them to the ledger, idempotently, even when events arrive duplicated or out of order. Suspicious events are flagged for review, never silently applied. |
 
 Design choices and their reasons are in [docs/decisions.md](docs/decisions.md). Each phase has a plan in [docs/phases/](docs/phases/).
@@ -37,7 +38,7 @@ Design choices and their reasons are in [docs/decisions.md](docs/decisions.md). 
 ## What does NOT work yet
 
 - **The Razorpay and Stripe clients exist but are verified offline only** (documented-shape samples; never run against a provider's test mode).
-- No HTTP server, billing, invoices, reconciliation, marketplace splits, risk rules, dashboard or CLI.
+- No dashboard yet (the API is there), billing, invoices, reconciliation, marketplace splits or risk rules. Stripe and Razorpay are not reachable through the API yet (simulator only).
 - TLS certificate verification is proven by a local gate (`tools/tlsgate.sh`: rejects self-signed, wrong-host, expired and unknown-CA certificates), but Blood's TLS and crypto are still unaudited.
 - Developed on macOS (Darwin, Blood 0.0.27). The phase 4 code was also run on Linux by the owner (195 tests, the demo and a 20-round crash test passed); the full Linux check of everything (including the durability settings) is still planned before phase 9. See [NOTES.md](NOTES.md).
 - Known gaps in Blood itself (no audited crypto on macOS, no PDF writer) are logged in [NOTES.md](NOTES.md).
@@ -51,6 +52,26 @@ Design choices and their reasons are in [docs/decisions.md](docs/decisions.md). 
   ```
 
 - macOS for the independent QR scan check (needs `swift`).
+
+## Run the server and try it
+
+```sh
+blood build bloodpay.main --release          # writes ./bloodpay
+./bloodpay init --db bloodpay.db             # prints an admin API key ONCE (only its hash is stored)
+export BLOODPAY_API_KEY=bp_test_...          # the key from the line above
+./bloodpay serve --db bloodpay.db            # http://127.0.0.1:8787, test mode only; Ctrl-C stops it cleanly
+
+# in another terminal (same BLOODPAY_API_KEY)
+./bloodpay payments create --amount 49900 --reference ORD-1 --method upi
+./bloodpay payments list
+./bloodpay refund <payment id> --amount 10000
+./bloodpay sim run --scenario decline        # the NEXT payment is declined
+./bloodpay summary
+./bloodpay upi --vpa kash@example --name Kash --amount 499
+curl -s -H "Authorization: Bearer $BLOODPAY_API_KEY" http://127.0.0.1:8787/v1/openapi.json | head
+```
+
+The server also runs without building: `blood run bloodpay.main -- serve --db bloodpay.db`.
 
 ## Run the tests
 
@@ -74,6 +95,7 @@ Other checks:
 blood check      # type check
 blood lint       # style and safety lints
 tools/crashtest.sh 60            # kill -9 the ledger writer at random moments
+tools/servertest.sh              # kill -9 the SERVER while a client creates payments (about a minute; needs python3)
 tools/eventtest.sh               # kill -9 the event writer and the outbox delivery (short run; pass a number of rounds for a longer one; needs python3)
 ```
 

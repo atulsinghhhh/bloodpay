@@ -1,0 +1,72 @@
+namespace server
+
+// One error shape for the whole API: {"error": {"code", "message", "request_id"}} with a closed list of
+// codes. Messages never contain secrets, keys or raw request bodies.
+
+@derive(Eq, Show)
+pub struct ApiError { status: u16, code: str, message: str }
+
+pub fn ApiError.new(status: u16, code: str, message: str) -> ApiError {
+    ApiError { status, code: code.clone(), message: message.clone() }
+}
+
+/// Every code the API can return (the OpenAPI file lists the same set; a test checks it).
+pub fn error_codes() -> Vec<str> {
+    ["unauthorized", "forbidden", "not_found", "method_not_allowed", "bad_request", "validation_failed", "payload_too_large", "unsupported_media_type",
+     "idempotency_key_required", "idempotency_key_reused", "request_in_progress", "payment_declined", "invalid_state", "refund_exceeds_captured",
+     "reference_in_use", "provider_unavailable", "provider_not_configured", "outcome_unknown", "rate_limited", "busy", "unavailable", "sim_only", "internal"].to_vec()
+}
+
+pub fn err_unauthorized() -> ApiError { ApiError.new(401, "unauthorized", "a valid API key is required: Authorization: Bearer bp_test_...") }
+pub fn err_forbidden(need: str) -> ApiError { ApiError.new(403, "forbidden", "this API key may not do that (it needs the ${need} scope)") }
+pub fn err_not_found(what: str) -> ApiError { ApiError.new(404, "not_found", "${what} not found") }
+pub fn err_bad(msg: str) -> ApiError { ApiError.new(400, "bad_request", msg) }
+pub fn err_invalid(msg: str) -> ApiError { ApiError.new(422, "validation_failed", msg) }
+pub fn err_state(msg: str) -> ApiError { ApiError.new(409, "invalid_state", msg) }
+pub fn err_internal() -> ApiError { ApiError.new(500, "internal", "something went wrong inside the server; nothing was changed that is not saved") }
+
+/// What the server answers with.
+pub struct Resp { status: u16, body: str, headers: Vec<(str, str)> }
+
+pub fn Resp.json(status: u16, body: str) -> Resp { Resp { status, body: body.clone(), headers: [] } }
+
+pub fn Resp.with(r: Resp, name: str, value: str) -> Resp {
+    let c = Resp { status: r.status, body: r.body.clone(), headers: r.headers.clone() }
+    c.headers.push((name.clone(), value.clone()))
+    c
+}
+
+pub fn error_resp(e: ApiError, request_id: u64) -> Resp {
+    Resp.json(e.status, "{\"error\":{\"code\":${q(e.code)},\"message\":${q(e.message)},\"request_id\":${q("req_${request_id}")}}}")
+}
+
+/// Map the Hub's errors to API errors.
+pub fn from_hub(e: events.HubError) -> ApiError {
+    match e {
+        .QueueFull => ApiError.new(503, "unavailable", "the waiting queue is full; try again later")
+        .BodyTooLarge => ApiError.new(413, "payload_too_large", "the body is too large")
+        .NotFound => err_not_found("that object")
+        .RefundExceeds => ApiError.new(422, "refund_exceeds_captured", "the refund is more than what is still refundable")
+        .InvalidState { why } => err_state(why)
+        .IdemConflict => ApiError.new(409, "request_in_progress", "a request with this Idempotency-Key is already being processed")
+        .BadEndpoint { why } => err_invalid(why)
+        .Failed => ApiError.new(503, "unavailable", "the server must be restarted: an earlier write failed")
+        .NotRequeueable => err_state("only a stuck or ignored event can be requeued")
+        _ => err_internal()
+    }
+}
+
+/// Map a provider's error to an API error. `Unknown` certainty is handled by the caller (202).
+pub fn from_provider(e: providers.ProviderError) -> ApiError {
+    match e.kind {
+        .Declined => ApiError.new(402, "payment_declined", "the payment was declined (${e.code})")
+        .InsufficientFunds => ApiError.new(402, "payment_declined", "the payment was declined: insufficient funds")
+        .InvalidRequest => err_invalid("the provider refused the request: ${e.message}")
+        .InvalidState => err_state("the provider says the payment cannot be changed that way: ${e.message}")
+        .NotFound => err_not_found("the provider's object")
+        .RateLimited => ApiError.new(429, "rate_limited", "the provider is rate limiting us; try again shortly")
+        .Unsupported => ApiError.new(422, "validation_failed", "the provider cannot do that")
+        .AuthFailed => ApiError.new(502, "provider_unavailable", "the provider refused our credentials")
+        _ => ApiError.new(502, "provider_unavailable", "the provider could not be reached or did not answer")
+    }
+}

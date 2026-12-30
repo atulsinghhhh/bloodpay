@@ -130,62 +130,103 @@ priv fn describe_failure(status: u16, e: str) -> str {
     if status != 0 { "HTTP ${status}" } else { e.clone() }
 }
 
-/// Deliver every due message once. Each answer is saved in its own transaction (attempt row, new
-/// state, endpoint counters and, for a dead letter, a review note). Call `provider_http.Outbound`
-/// (above `SafeLookup`) as the Http layer: the policy there is the real SSRF and size limit.
-pub fn Hub.deliver_due(mut h: Hub, now: u64, policy: provider_http.OutboundPolicy) -> DeliveryReport needs { std.sys.Fs, provider_http.Http, crypto.Crypto } fails { HubError } {
+/// One message to send, planned under the lock and sent without it.
+@derive(Eq, Show)
+pub struct DeliveryJob { outbox_id: i64, event_id: str, endpoint: str, etype: str, url: str, secret: str, body: Vec<u8>, attempts: u64, series: i64, created_at: u64, fails: i64 }
+
+/// What happened to one job: `sent` false = not tried (endpoint paused by the breaker during this pass).
+@derive(Eq, Show)
+pub struct DeliveryOutcome { job: DeliveryJob, sent: bool, status: u16, error: str }
+
+/// Step 1 (short, under the lock): the messages that are due, for endpoints that are enabled and not paused.
+pub fn Hub.delivery_plan(mut h: Hub, now: u64, limit: u64) -> Vec<DeliveryJob> needs { std.sys.Fs } fails { HubError } {
     guard(h)?
-    let rep = DeliveryReport { delivered: 0, retried: 0, dead: 0, skipped: 0 }
-    let due = try { ledger_store.Store.query(mut h.s, "SELECT id, event_id, endpoint, type, payload, attempts, series, created_at FROM outbox WHERE state = 'pending' AND next_at <= ? ORDER BY id LIMIT 100", [u(now)])? } catch { e => fail store_err(e) }
+    let out: Vec<DeliveryJob> = []
+    let due = try { ledger_store.Store.query(mut h.s, "SELECT o.id, o.event_id, o.endpoint, o.type, o.payload, o.attempts, o.series, o.created_at, e.url, e.secret, e.fails FROM outbox o JOIN endpoints e ON e.id = o.endpoint WHERE o.state = 'pending' AND o.next_at <= ? AND e.enabled = 1 AND e.paused_until <= ? ORDER BY o.id LIMIT ?", [u(now), u(now), u(limit)])? } catch { e => fail store_err(e) }
     for r in due {
-        let oid = cell_i(r, 0)
-        let eps = try { ledger_store.Store.query(mut h.s, "SELECT url, secret, enabled, paused_until, fails FROM endpoints WHERE id = ?", [t(cell_s(r, 2))])? } catch { e => fail store_err(e) }
-        if eps.len() == 0 || cell_i(eps[0], 2) == 0 || cell_i(eps[0], 3).to_u64() > now {
-            rep.skipped += 1
+        out.push(DeliveryJob { outbox_id: cell_i(r, 0), event_id: cell_s(r, 1), endpoint: cell_s(r, 2), etype: cell_s(r, 3), url: cell_s(r, 8), secret: cell_s(r, 9), body: cell_b(r, 4), attempts: cell_i(r, 5).to_u64(), series: cell_i(r, 6), created_at: cell_i(r, 7).to_u64(), fails: cell_i(r, 10) })
+    }
+    out
+}
+
+/// Step 2 (network, NO lock): send each planned message. A receiver that fails `BREAKER_FAILS` times in a
+/// row (counting from its saved count) is not tried again in this pass.
+pub fn deliver_jobs(jobs: Vec<DeliveryJob>, now: u64, policy: provider_http.OutboundPolicy) -> Vec<DeliveryOutcome> needs { provider_http.Http, crypto.Crypto } {
+    let out: Vec<DeliveryOutcome> = []
+    let streaks: Vec<(str, i64)> = []
+    for job in jobs {
+        let streak: i64 = job.fails
+        let at: Option<u64> = .None
+        for i in 0..streaks.len() { if streaks[i].0 == job.endpoint { at = .Some(i); streak = streaks[i].1 } }
+        if streak >= BREAKER_FAILS {
+            out.push(DeliveryOutcome { job: job.clone(), sent: false, status: 0, error: "" })
             continue
         }
-        let url = cell_s(eps[0], 0)
-        let secret = cell_s(eps[0], 1)
-        let body = cell_b(r, 4)
-        let sig = try { signature_header(secret, now, body.view_of())? } catch { _ => fail HubError.BadEndpoint { why: "signing failed" } }
-        let req = provider_http.HttpRequest {
-            method: "POST", url: url.clone()
-            headers: [
-                providers.Header { name: "Content-Type", value: "application/json" }
-                providers.Header { name: "BloodPay-Event-Id", value: cell_s(r, 1) }
-                providers.Header { name: "BloodPay-Event-Type", value: cell_s(r, 3) }
-                providers.Header { name: "BloodPay-Signature", value: sig }
-                providers.Header { name: "User-Agent", value: "BloodPay/0.1" }
-            ].to_vec()
-            body: body.clone(), auth: .None
-        }
-        // checked here as well as in the transport: a URL that was fine when registered may not be now
         let status: u16 = 0
         let err = ""
-        if provider_http.outbound_url_problem(url, policy) is .Some(why) {
+        if provider_http.outbound_url_problem(job.url, policy) is .Some(why) {
+            // checked here as well as in the transport: a URL that was fine when registered may not be now
             err = "refused: ${why}"
         } else {
-            match try { provider_http.Http.send(req)? } {
-                .Ok(resp) => { status = resp.status }
-                .Err(e) => { err = transport_text(e) }
+            match try { signature_header(job.secret, now, job.body.view_of())? } {
+                .Err(_) => { err = "signing failed" }
+                .Ok(sig) => {
+                    let req = provider_http.HttpRequest {
+                        method: "POST", url: job.url.clone()
+                        headers: [
+                            providers.Header { name: "Content-Type", value: "application/json" }
+                            providers.Header { name: "BloodPay-Event-Id", value: job.event_id.clone() }
+                            providers.Header { name: "BloodPay-Event-Type", value: job.etype.clone() }
+                            providers.Header { name: "BloodPay-Signature", value: sig }
+                            providers.Header { name: "User-Agent", value: "BloodPay/0.1" }
+                        ].to_vec()
+                        body: job.body.clone(), auth: .None
+                    }
+                    match try { provider_http.Http.send(req)? } {
+                        .Ok(resp) => { status = resp.status }
+                        .Err(e) => { err = transport_text(e) }
+                    }
+                }
             }
         }
         let ok = status >= 200 && status < 300
-        let attempts = cell_i(r, 5).to_u64() + 1
-        let sql: Vec<ledger_store.Stmt> = [st("INSERT INTO outbox_attempts(outbox_id, series, n, at, status, error) VALUES (?, ?, ?, ?, ?, ?)", [n(oid), n(cell_i(r, 6)), u(attempts), u(now), n(status.to_i64()), t(err)].to_vec())].to_vec()
+        let next = if ok { 0 } else { streak + 1 }
+        if at is .Some(i) { streaks[i] = (job.endpoint.clone(), next) } else { streaks.push((job.endpoint.clone(), next)) }
+        out.push(DeliveryOutcome { job: job.clone(), sent: true, status, error: err })
+    }
+    out
+}
+
+/// Step 3 (short, under the lock): save every answer, each in its own transaction (attempt row, new state,
+/// endpoint counters and, for a dead letter, a review note).
+pub fn Hub.delivery_record(mut h: Hub, outcomes: Vec<DeliveryOutcome>, now: u64) -> DeliveryReport needs { std.sys.Fs } fails { HubError } {
+    guard(h)?
+    let rep = DeliveryReport { delivered: 0, retried: 0, dead: 0, skipped: 0 }
+    for o in outcomes {
+        if !o.sent {
+            rep.skipped += 1
+            continue
+        }
+        let job = o.job.clone()
+        let oid = job.outbox_id
+        let fr = try { ledger_store.Store.query(mut h.s, "SELECT fails FROM endpoints WHERE id = ?", [t(job.endpoint)])? } catch { e => fail store_err(e) }
+        let prior_fails = if fr.len() > 0 { cell_i(fr[0], 0) } else { 0 }
+        let ok = o.status >= 200 && o.status < 300
+        let attempts = job.attempts + 1
+        let sql: Vec<ledger_store.Stmt> = [st("INSERT INTO outbox_attempts(outbox_id, series, n, at, status, error) VALUES (?, ?, ?, ?, ?, ?)", [n(oid), n(job.series), u(attempts), u(now), n(o.status.to_i64()), t(o.error)].to_vec())].to_vec()
         if ok {
             sql.push(st("UPDATE outbox SET state = 'delivered', attempts = ?, last_error = '' WHERE id = ?", [u(attempts), n(oid)].to_vec()))
-            sql.push(st("UPDATE endpoints SET fails = 0 WHERE id = ?", [t(cell_s(r, 2))].to_vec()))
+            sql.push(st("UPDATE endpoints SET fails = 0 WHERE id = ?", [t(job.endpoint)].to_vec()))
             rep.delivered += 1
         } else {
-            let why = describe_failure(status, err)
-            let client_error = status >= 400 && status < 500 && status != 408 && status != 429
-            let age = if now > cell_i(r, 7).to_u64() { now - cell_i(r, 7).to_u64() } else { 0 }
+            let why = describe_failure(o.status, o.error)
+            let client_error = o.status >= 400 && o.status < 500 && o.status != 408 && o.status != 429
+            let age = if now > job.created_at { now - job.created_at } else { 0 }
             let dead = attempts >= MAX_ATTEMPTS || age >= MAX_AGE_SECS || (client_error && attempts >= MAX_CLIENT_ERROR_ATTEMPTS)
-            let fails = cell_i(eps[0], 4) + 1
+            let fails = prior_fails + 1
             if dead {
                 sql.push(st("UPDATE outbox SET state = 'dead', attempts = ?, last_error = ? WHERE id = ?", [u(attempts), t(why), n(oid)].to_vec()))
-                sql.push(review_stmt(now, "dead_letter", "outbox:${oid}:${cell_i(r, 6)}", "webhook ${cell_s(r, 1)} to endpoint ${cell_s(r, 2)} could not be delivered after ${attempts} attempts (${why}); it is in the dead-letter list. Fix the receiver and replay it."))
+                sql.push(review_stmt(now, "dead_letter", "outbox:${oid}:${job.series}", "webhook ${job.event_id} to endpoint ${job.endpoint} could not be delivered after ${attempts} attempts (${why}); it is in the dead-letter list. Fix the receiver and replay it."))
                 rep.dead += 1
             } else {
                 sql.push(st("UPDATE outbox SET attempts = ?, next_at = ?, last_error = ? WHERE id = ?", [u(attempts), u(now + retry_delay(oid, attempts)), t(why), n(oid)].to_vec()))
@@ -193,13 +234,22 @@ pub fn Hub.deliver_due(mut h: Hub, now: u64, policy: provider_http.OutboundPolic
             }
             // many failures in a row: stop calling this endpoint for a while (the messages stay queued)
             if fails >= BREAKER_FAILS {
-                sql.push(st("UPDATE endpoints SET fails = 0, paused_until = ? WHERE id = ?", [u(now + BREAKER_PAUSE_SECS), t(cell_s(r, 2))].to_vec()))
+                sql.push(st("UPDATE endpoints SET fails = 0, paused_until = ? WHERE id = ?", [u(now + BREAKER_PAUSE_SECS), t(job.endpoint)].to_vec()))
             } else {
-                sql.push(st("UPDATE endpoints SET fails = ? WHERE id = ?", [n(fails), t(cell_s(r, 2))].to_vec()))
+                sql.push(st("UPDATE endpoints SET fails = ? WHERE id = ?", [n(fails), t(job.endpoint)].to_vec()))
             }
         }
         commit(mut h, sql)?
     }
+    rep
+}
+
+/// A whole delivery pass in one call (tests and single-threaded use). The server does NOT use this: it
+/// sends without holding its lane.
+pub fn Hub.deliver_due(mut h: Hub, now: u64, policy: provider_http.OutboundPolicy) -> DeliveryReport needs { std.sys.Fs, provider_http.Http, crypto.Crypto } fails { HubError } {
+    let plan = Hub.delivery_plan(mut h, now, 100)?
+    let outcomes = deliver_jobs(plan, now, policy)
+    let rep = Hub.delivery_record(mut h, outcomes, now)?
     rep
 }
 

@@ -17,7 +17,7 @@ namespace ledger_store
 // Nothing in this package ever updates or deletes a journal row.
 
 /// Format of the file layout and of the chain (not the record encoding, which has its own).
-pub const FILE_FORMAT: u64 = 2
+pub const FILE_FORMAT: u64 = 3
 
 /// The oldest format this code opens (and migrates). Format 1 = ledger only; format 2 adds the tables
 /// for registered payments, stored events, reviews and the outbox (see `schema_v2`).
@@ -176,8 +176,24 @@ pub fn schema_v2() -> Vec<str> {
     ].to_vec()
 }
 
+/// Format 3 adds the tables the server needs: provider-call intents, API keys (hashed), API
+/// idempotency records and the timer jobs' last runs.
+pub fn schema_v3() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS intents(id INTEGER PRIMARY KEY AUTOINCREMENT, fmt INTEGER NOT NULL, kind TEXT NOT NULL, provider TEXT NOT NULL, payment TEXT NOT NULL, reference TEXT NOT NULL, amount INTEGER NOT NULL, currency TEXT NOT NULL, provider_key TEXT NOT NULL, fp TEXT NOT NULL, state TEXT NOT NULL, provider_ref TEXT NOT NULL, error TEXT NOT NULL, attempts INTEGER NOT NULL, created_at INTEGER NOT NULL, next_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, account TEXT NOT NULL, mode TEXT NOT NULL, request TEXT NOT NULL, response TEXT NOT NULL)"
+        "CREATE INDEX IF NOT EXISTS intents_state ON intents(state, next_at)"
+        "CREATE INDEX IF NOT EXISTS outcomes_step ON event_outcomes(step)"
+        "CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state, next_at)"
+        "CREATE INDEX IF NOT EXISTS events_status ON events_in(status)"
+        "CREATE TABLE IF NOT EXISTS api_keys(id TEXT PRIMARY KEY, fmt INTEGER NOT NULL, prefix TEXT NOT NULL, sha BLOB NOT NULL, scope TEXT NOT NULL, label TEXT NOT NULL, account TEXT NOT NULL, mode TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS idempotency(account TEXT NOT NULL, mode TEXT NOT NULL, key TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL, req_sha BLOB NOT NULL, state TEXT NOT NULL, status INTEGER NOT NULL, response BLOB NOT NULL, intent INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(account, mode, key))"
+        "CREATE TABLE IF NOT EXISTS jobs(name TEXT PRIMARY KEY, last_at INTEGER NOT NULL, last_ms INTEGER NOT NULL, last_result TEXT NOT NULL, runs INTEGER NOT NULL, failures INTEGER NOT NULL)"
+    ].to_vec()
+}
+
 priv fn create_v2(mut d: bsqlite.Database) -> () needs { std.sys.Fs } fails { bsqlite.Error } {
     for sql in schema_v2() { bsqlite.Database.exec(mut d, sql)? }
+    for sql in schema_v3() { bsqlite.Database.exec(mut d, sql)? }
     ()
 }
 
@@ -208,17 +224,17 @@ priv fn init_schema(mut db: bsqlite.Database, m: mode.Mode) -> () needs { std.sy
     } catch { e => fail map_db(e) }
 }
 
-/// Copy the (checkpointed) database file to `<path>.format1.bak` (or `.1`, `.2`... if that exists),
+/// Copy the (checkpointed) database file to `<path>.format<N>.bak` (N = the old format) (or `.1`, `.2`... if that exists),
 /// flush it, and read it back to make sure the copy is complete. Returns the backup's path.
-priv fn backup_file(mut db: bsqlite.Database, path: str) -> str needs { std.sys.Fs } fails { StoreError } {
+priv fn backup_file(mut db: bsqlite.Database, path: str, from_format: u64) -> str needs { std.sys.Fs } fails { StoreError } {
     // fold the write-ahead log into the main file so the copy is the whole database
     let _cp = try { bsqlite.Database.query(mut db, "PRAGMA wal_checkpoint(TRUNCATE)")? }
     let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail .MigrationFailed }
-    let target = "${path}.format1.bak"
+    let target = "${path}.format${from_format}.bak"
     let n: u64 = 0
     while (std.sys.Fs.exists(target) ?? true) && n < 1000 {
         n += 1
-        target = "${path}.format1.bak.${n}"
+        target = "${path}.format${from_format}.bak.${n}"
     }
     if n >= 1000 { fail .MigrationFailed }
     try { std.sys.Fs.write(target, bytes)? } catch { _ => fail .MigrationFailed }
@@ -232,14 +248,14 @@ priv fn backup_file(mut db: bsqlite.Database, path: str) -> str needs { std.sys.
     target
 }
 
-/// Bring an older file to the current format. Format 1 -> 2: BACK UP the file first, then create the
+/// Bring an older file to the current format. Format 1 or 2 -> 3: BACK UP the file first, then create the
 /// new tables and set the format in ONE transaction (so a crash leaves the old file or the new one,
 /// never half; the ledger journal is not touched either way). A format newer than this code knows is refused.
 priv fn prepare_format(mut db: bsqlite.Database, path: str) -> () needs { std.sys.Fs } fails { StoreError } {
     let f = one_int(mut db, "SELECT v FROM meta WHERE k = 'format'")?.to_u64()
     if f == FILE_FORMAT { return }
     if f < OLDEST_FORMAT || f > FILE_FORMAT { fail .BadFormat }
-    backup_file(mut db, path)?
+    backup_file(mut db, path, f)?
     try {
         bsqlite.Database.transaction_immediate(mut db, { mut d =>
             create_v2(mut d)?
