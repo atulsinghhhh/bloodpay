@@ -1,0 +1,272 @@
+namespace server
+
+// The dashboard: sessions, CSRF, CSP, the compiled-in files, and the demo shop (prices from the server, an order is
+// paid only when the provider's confirmed payment says so).
+
+priv fn ui_id(name: str) -> u32 {
+    let t = route_table()
+    for i in 0..t.len() { if t[i].name == name && t[i].ui { return (i + 1).to_u32() } }
+    0
+}
+
+priv struct UiReq { name: str, params: Vec<str>, query: str, body: str, cookie: str, csrf: str, origin: str, site: str, auth: str, idem: str, none_match: str }
+
+priv fn ur(name: str) -> UiReq { UiReq { name: name.clone(), params: [], query: "", body: "", cookie: "", csrf: "", origin: "", site: "", auth: "", idem: "", none_match: "" } }
+
+priv fn send(r: UiReq, now: u64, demo: bool) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    handle_ctx(Ctx { route: ui_id(r.name), params: r.params.clone(), query: r.query.clone(), body: std.bytes.of_str(r.body), authorization: r.auth.clone(), idem_key: r.idem.clone(), content_type: "application/json", host: "127.0.0.1:8787", request_id: 5, signature: "", cookie: r.cookie.clone(), csrf_token: r.csrf.clone(), origin: r.origin.clone(), fetch_site: r.site.clone(), if_none_match: r.none_match.clone() }, Settings { openapi: "", demo, audit_gap: 30 }, now)
+}
+
+priv fn header(r: Resp, name: str) -> str {
+    for h in r.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+/// The cookie VALUE from a Set-Cookie header.
+priv fn cookie_of(r: Resp) -> str {
+    let c = header(r, "Set-Cookie")
+    cookie_value(c, COOKIE_NAME) ?? ""
+}
+
+priv fn login(key: str, now: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    let r = ur("ui.session_create")
+    r.body = "{\"key\":\"${key}\"}"
+    send(r, now, false)
+}
+
+priv fn with_session(name: str, cookie: str, csrf: str) -> UiReq {
+    let r = ur(name)
+    r.cookie = "${COOKIE_NAME}=${cookie}"
+    r.csrf = csrf.clone()
+    r.origin = "http://127.0.0.1:8787"
+    r
+}
+
+priv fn session_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    // sign-in: the key is checked and forgotten; a wrong, a live and a malformed key are refused
+    assert login("bp_test_wrongwrongwrongwrongwrong", T0).status == 401
+    assert login("sk_live_abcdefghijklmnopqrst", T0).status == 401
+    let r0 = ur("ui.session_create")
+    r0.body = "{}"
+    assert send(r0, T0, false).status == 422
+    let ok = login(WRITER, T0)
+    assert ok.status == 200
+    let cookie = cookie_of(ok)
+    let csrf = json_text(ok.body, "csrf")
+    assert cookie.len() > 20 && csrf.len() > 10
+    let sc = header(ok, "Set-Cookie")
+    assert sc.contains("HttpOnly") && sc.contains("SameSite=Strict") && sc.contains("Path=/")
+    // the key is NOT in the answer and not in the database; only the cookie's hash is
+    assert !ok.body.contains(WRITER)
+    let rows = rows_of(Cmd.Query { sql: "SELECT id FROM sessions", params: no_params() }) ?? []
+    assert rows.len() == 1 && cell_text(rows[0], 0) != cookie
+    // reading works with the cookie
+    assert send(with_session("payments.list", cookie, csrf), T0 + 5, false).status == 200
+    assert send(with_session("ui.me", cookie, csrf), T0 + 5, false).body.contains("\"demo\":false")
+    // no cookie, a bearer key, or somebody else's cookie: refused on the UI path
+    assert send(ur("payments.list"), T0 + 5, false).status == 401
+    let bearer = ur("payments.list")
+    bearer.auth = "Bearer ${WRITER}"
+    assert send(bearer, T0 + 5, false).status == 401
+    let bad = with_session("payments.list", "nopenopenopenopenopenopenope", csrf)
+    assert send(bad, T0 + 5, false).status == 401
+    // a cookie is not accepted on the API path (/v1): only a key is
+    let v1 = Ctx { route: route_id("payments.list"), params: [], query: "", body: [], authorization: "", idem_key: "", content_type: "", host: "127.0.0.1", request_id: 1, signature: "", cookie: "${COOKIE_NAME}=${cookie}" }
+    assert handle_ctx(v1, Settings.standard(), T0 + 5).status == 401
+    // state-changing requests need the CSRF token AND a same-origin request
+    let mk = with_session("payments.create", cookie, csrf)
+    mk.body = "{\"amount\":1000,\"reference\":\"UI-1\"}"
+    mk.idem = "ui-1"
+    let nocsrf = with_session("payments.create", cookie, "")
+    nocsrf.body = mk.body.clone()
+    nocsrf.idem = "ui-1"
+    assert send(nocsrf, T0 + 6, false).status == 403 && send(nocsrf, T0 + 6, false).body.contains("csrf_failed")
+    let wrong = with_session("payments.create", cookie, "wrongtokenwrongtoken")
+    wrong.body = mk.body.clone()
+    wrong.idem = "ui-1"
+    assert send(wrong, T0 + 6, false).status == 403
+    let other = with_session("payments.create", cookie, csrf)
+    other.body = mk.body.clone()
+    other.idem = "ui-1"
+    other.origin = "http://evil.example"
+    assert send(other, T0 + 6, false).status == 403
+    let cross = with_session("payments.create", cookie, csrf)
+    cross.body = mk.body.clone()
+    cross.idem = "ui-1"
+    cross.origin = ""
+    cross.site = "cross-site"
+    assert send(cross, T0 + 6, false).status == 403
+    let noorigin = with_session("payments.create", cookie, csrf)
+    noorigin.body = mk.body.clone()
+    noorigin.idem = "ui-1"
+    noorigin.origin = ""
+    assert send(noorigin, T0 + 6, false).status == 403
+    assert send(mk, T0 + 6, false).status == 201
+    // idle for more than 30 minutes ends it; so does the 8-hour limit; so does signing out; so does revoking the key
+    assert send(with_session("payments.list", cookie, csrf), T0 + 6 + SESSION_IDLE + 5, false).status == 401
+    let l2 = login(WRITER, T0 + 100)
+    let c2 = cookie_of(l2)
+    for i in 1..20 { assert send(with_session("payments.list", c2, ""), T0 + 100 + i * 1500, false).status == 200 }
+    assert send(with_session("payments.list", c2, ""), T0 + 100 + SESSION_MAX + 1, false).status == 401
+    let l3 = login(WRITER, T0 + 50000)
+    let c3 = cookie_of(l3)
+    let out = with_session("ui.session_delete", c3, json_text(l3.body, "csrf"))
+    assert send(out, T0 + 50001, false).status == 200
+    assert send(with_session("payments.list", c3, ""), T0 + 50002, false).status == 401
+    let made = post("keys.create", np(), "{\"scope\":\"read\",\"label\":\"temp\"}", ADMIN, "")
+    assert made.status == 201
+    let l4 = login(jf(made, "token"), T0 + 60000)
+    let c4 = cookie_of(l4)
+    assert send(with_session("payments.list", c4, ""), T0 + 60001, false).status == 200
+    assert call_at(T0 + 60002, "keys.revoke", [jf(made, "id")].to_vec(), "", "", ADMIN, "").status == 200
+    assert send(with_session("payments.list", c4, ""), T0 + 60003, false).status == 401
+    // a read-only key's session cannot write, even with a good CSRF token
+    let lr = login(READER, T0 + 70000)
+    let rc = cookie_of(lr)
+    let w = with_session("payments.create", rc, json_text(lr.body, "csrf"))
+    w.body = "{\"amount\":5}"
+    w.idem = "ro-1"
+    assert send(w, T0 + 70001, false).status == 403
+}
+
+priv fn t_session(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(31), Ext.None } { session_body() }
+}
+
+test "dashboard sessions: key checked once and forgotten; cookie only on /ui; CSRF + same-origin on writes; idle, absolute, logout and revoked-key expiry" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_session("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn enter_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    let tok = login_token_new("key_write", T0) ?? "x"
+    // outside demo mode the one-time link does not exist at all
+    let e = ur("ui.enter")
+    e.query = "token=${tok}"
+    assert send(e, T0 + 1, false).status == 404
+    // in demo mode it works ONCE, within 60 seconds, and starts a session
+    let first = send(e, T0 + 2, true)
+    assert first.status == 302 && header(first, "Location") == "/ui/" && cookie_of(first).len() > 20
+    assert send(e, T0 + 3, true).status == 401
+    let tok2 = login_token_new("key_write", T0 + 100) ?? "x"
+    let e2 = ur("ui.enter")
+    e2.query = "token=${tok2}"
+    assert send(e2, T0 + 100 + 61, true).status == 401
+    let junk = ur("ui.enter")
+    junk.query = "token=nopenopenopenopenopenope"
+    assert send(junk, T0 + 5, true).status == 401
+    assert send(ur("ui.enter"), T0 + 5, true).status == 401
+    // the token is saved only as a hash
+    let rows = rows_of(Cmd.Query { sql: "SELECT id FROM login_tokens", params: no_params() }) ?? []
+    for r in rows { assert cell_text(r, 0) != tok }
+}
+
+priv fn t_enter(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(32), Ext.None } { enter_body() }
+}
+
+test "demo sign-in link: absent outside demo mode; single use; 60 seconds; stored hashed" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_enter("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── compiled-in files ────────────────────────────────────────────────────────
+
+priv fn assets_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    let idx = send(ur("ui.index"), T0, false)
+    assert idx.status == 200 && idx.ctype.starts_with("text/html") && idx.raw.len() > 500
+    assert header(idx, "Content-Security-Policy") == UI_CSP
+    assert header(idx, "X-Content-Type-Options") == "nosniff" && header(idx, "Referrer-Policy") == "no-referrer"
+    assert UI_CSP.contains("script-src 'self'") && UI_CSP.contains("default-src 'none'") && !UI_CSP.contains("unsafe-inline") && !UI_CSP.contains("unsafe-eval") && UI_CSP.contains("frame-ancestors 'none'")
+    let js = ur("ui.asset")
+    js.params = ["app.js"].to_vec()
+    let r = send(js, T0, false)
+    assert r.status == 200 && r.ctype.starts_with("text/javascript") && header(r, "Content-Security-Policy") == UI_CSP
+    let tag = header(r, "ETag")
+    assert tag.len() > 10
+    let again = ur("ui.asset")
+    again.params = ["app.js"].to_vec()
+    again.none_match = tag.clone()
+    assert send(again, T0, false).status == 304
+    let font = ur("ui.asset")
+    font.params = ["inter.woff"].to_vec()
+    assert send(font, T0, false).ctype == "font/woff"
+    let nope = ur("ui.asset")
+    nope.params = ["nope.js"].to_vec()
+    assert send(nope, T0, false).status == 404
+    assert header(send(ur("ui.root"), T0, false), "Location") == "/ui/"
+}
+
+priv fn t_assets(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(33), Ext.None } { assets_body() }
+}
+
+test "dashboard files: served from the binary with a strict CSP, nosniff, ETag and 304" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_assets("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn file_path(name: str) -> str { if name == "index.html" { "ui/index.html" } else { "ui/assets/${name}" } }
+
+test "dashboard files: the compiled-in copy is not stale, and no file has an external URL, inline script or style, or an unsafe DOM call" {
+    provide { std.sys.Host } {
+        let names = ui_assets.names()
+        assert names.len() >= 12
+        for n in names {
+            let a = ui_assets.lookup(n) ?? fail std.NotFound {}
+            let raw = std.sys.Fs.read(file_path(n))?
+            // fresh: the generated copy equals the file on disk
+            assert hex(std.crypto.sha256(raw.view_of())) == a.sha
+            if n.ends_with(".html") || n.ends_with(".css") || n.ends_with(".js") {
+                let t = std.bytes.Bytes.from_vec(raw).to_str() ?? ""
+                let bare = t.replace("http://www.w3.org/2000/svg", "")
+                assert !bare.contains("http://") && !bare.contains("https://") && !bare.contains("@import")
+                assert !t.contains(" style=") && !t.contains("<script>") && !t.contains(" onclick=") && !t.contains(" onerror=")
+                if n.ends_with(".js") {
+                    assert !t.contains("innerHTML") && !t.contains("outerHTML") && !t.contains("insertAdjacentHTML") && !t.contains("document.write") && !t.contains("eval(") && !t.contains("new Function")
+                    // the API key is never stored by the page
+                    assert !t.contains("localStorage") && !t.contains("sessionStorage") && !t.contains("indexedDB")
+                }
+            }
+        }
+    }
+}
+
+priv fn limit_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    let t: u64 = T0 + 5000
+    for _i in 0..8 { assert login("bp_test_wrongwrongwrongwrongwrong", t).status == 401 }
+    // the ninth try inside the same minute is stopped, even with a right key: guessing gets nowhere
+    assert login("bp_test_wrongwrongwrongwrongwrong", t + 1).status == 429
+    assert login(WRITER, t + 2).status == 429
+    // a minute later it works again
+    assert login(WRITER, t + 62).status == 200
+}
+
+priv fn t_limit(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(34), Ext.None } { limit_body() }
+}
+
+test "dashboard sign-in: eight wrong keys in a minute and the form answers 429 until the minute passes" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_limit("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

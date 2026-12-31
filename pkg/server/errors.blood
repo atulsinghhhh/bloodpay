@@ -14,7 +14,7 @@ pub fn ApiError.new(status: u16, code: str, message: str) -> ApiError {
 pub fn error_codes() -> Vec<str> {
     ["unauthorized", "forbidden", "not_found", "method_not_allowed", "bad_request", "validation_failed", "payload_too_large", "unsupported_media_type",
      "idempotency_key_required", "idempotency_key_reused", "request_in_progress", "payment_declined", "invalid_state", "refund_exceeds_captured",
-     "reference_in_use", "provider_unavailable", "provider_not_configured", "outcome_unknown", "rate_limited", "busy", "unavailable", "sim_only", "internal"].to_vec()
+     "reference_in_use", "csrf_failed", "provider_unavailable", "provider_not_configured", "outcome_unknown", "rate_limited", "busy", "unavailable", "sim_only", "internal"].to_vec()
 }
 
 pub fn err_unauthorized() -> ApiError { ApiError.new(401, "unauthorized", "a valid API key is required: Authorization: Bearer bp_test_...") }
@@ -26,12 +26,15 @@ pub fn err_state(msg: str) -> ApiError { ApiError.new(409, "invalid_state", msg)
 pub fn err_internal() -> ApiError { ApiError.new(500, "internal", "something went wrong inside the server; nothing was changed that is not saved") }
 
 /// What the server answers with.
-pub struct Resp { status: u16, body: str, headers: Vec<(str, str)> }
+pub struct Resp { status: u16, body: str, headers: Vec<(str, str)>, ctype: str = "application/json", raw: Vec<u8> = [] }
 
-pub fn Resp.json(status: u16, body: str) -> Resp { Resp { status, body: body.clone(), headers: [] } }
+pub fn Resp.json(status: u16, body: str) -> Resp { Resp { status, body: body.clone(), headers: [], ctype: "application/json", raw: [] } }
+
+/// A non-JSON answer (a page, a stylesheet, a script, a font).
+pub fn Resp.file(ctype: str, body: Vec<u8>) -> Resp { Resp { status: 200, body: "", headers: [], ctype: ctype.clone(), raw: body.clone() } }
 
 pub fn Resp.with(r: Resp, name: str, value: str) -> Resp {
-    let c = Resp { status: r.status, body: r.body.clone(), headers: r.headers.clone() }
+    let c = Resp { status: r.status, body: r.body.clone(), headers: r.headers.clone(), ctype: r.ctype.clone(), raw: r.raw.clone() }
     c.headers.push((name.clone(), value.clone()))
     c
 }
@@ -50,7 +53,8 @@ pub fn from_hub(e: events.HubError) -> ApiError {
         .InvalidState { why } => err_state(why)
         .IdemConflict => ApiError.new(409, "request_in_progress", "a request with this Idempotency-Key is already being processed")
         .BadEndpoint { why } => err_invalid(why)
-        .Failed => ApiError.new(503, "unavailable", "the server must be restarted: an earlier write failed")
+        .Failed => ApiError.new(503, "unavailable", "the server is recovering from an earlier write failure; try again")
+        .Store { e: se } => if se == ledger_store.StoreError.Constraint { ApiError.new(409, "invalid_state", "that conflicts with something already saved") } else { err_internal() }
         .NotRequeueable => err_state("only a stuck or ignored event can be requeued")
         _ => err_internal()
     }

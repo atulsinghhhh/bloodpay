@@ -1,0 +1,83 @@
+namespace server
+
+// Stripe and Razorpay in TEST mode, behind one service. By default (`Ext.None`) neither exists: every call says "not
+// configured" and nothing is sent. `bloodpay serve` provides `Ext.With` when a test key is set in the environment
+// (never an argument, never printed); a live key is refused when the config is built.
+
+pub shareable service Ext default Ext.None {
+    fn enabled(provider: str) -> bool
+    fn create_payment(provider: str, key: str, req: providers.CreateRequest) -> providers.Payment fails { providers.ProviderError }
+    fn get_payment(provider: str, id: str) -> providers.Payment fails { providers.ProviderError }
+    fn find_payment(provider: str, reference: str) -> providers.Lookup fails { providers.ProviderError }
+    fn capture(provider: str, key: str, id: str, amount: i64) -> providers.Payment fails { providers.ProviderError }
+    fn cancel(provider: str, key: str, id: str) -> providers.Payment fails { providers.ProviderError }
+    fn refund(provider: str, key: str, id: str, req: providers.RefundRequest) -> providers.Refund fails { providers.ProviderError }
+    fn capabilities(provider: str) -> providers.Capabilities
+    fn parse_webhook(provider: str, req: providers.WebhookRequest) -> providers.Parsed fails { providers.ProviderError }
+}
+
+priv fn missing(provider: str) -> providers.ProviderError {
+    providers.ProviderError.new(.Unsupported, .NothingCreated, "provider_not_configured", "provider ${provider} is not configured on this server (set its test key in the environment)")
+}
+
+pub layer Ext.None: Ext {
+    fn enabled(provider: str) -> bool { false }
+    fn create_payment(provider: str, key: str, req: providers.CreateRequest) -> providers.Payment fails { providers.ProviderError } { fail missing(provider) }
+    fn get_payment(provider: str, id: str) -> providers.Payment fails { providers.ProviderError } { fail missing(provider) }
+    fn find_payment(provider: str, reference: str) -> providers.Lookup fails { providers.ProviderError } { fail missing(provider) }
+    fn capture(provider: str, key: str, id: str, amount: i64) -> providers.Payment fails { providers.ProviderError } { fail missing(provider) }
+    fn cancel(provider: str, key: str, id: str) -> providers.Payment fails { providers.ProviderError } { fail missing(provider) }
+    fn refund(provider: str, key: str, id: str, req: providers.RefundRequest) -> providers.Refund fails { providers.ProviderError } { fail missing(provider) }
+    fn capabilities(provider: str) -> providers.Capabilities { sim.capabilities() }
+    fn parse_webhook(provider: str, req: providers.WebhookRequest) -> providers.Parsed fails { providers.ProviderError } { fail missing(provider) }
+}
+
+/// The real clients. `needs` the provider transport (Live in production, Replay in tests) and the clock and crypto
+/// layers the clients use.
+pub layer Ext.With(stripe: Option<provider_stripe.Config>, razorpay: Option<provider_razorpay.Config>): Ext needs { provider_http.Http, std.sys.Clock, crypto.Crypto } {
+    fn enabled(provider: str) -> bool {
+        if provider == "stripe" { return stripe is .Some(_) }
+        if provider == "razorpay" { return razorpay is .Some(_) }
+        false
+    }
+    fn create_payment(provider: str, key: str, req: providers.CreateRequest) -> providers.Payment fails { providers.ProviderError } {
+        if provider == "stripe" && stripe is .Some(c) { return provide { provider_stripe.Stripe(c) } { providers.Provider.create_payment(key, req)? } }
+        if provider == "razorpay" && razorpay is .Some(c) { return provide { provider_razorpay.Razorpay(c) } { providers.Provider.create_payment(key, req)? } }
+        fail missing(provider)
+    }
+    fn get_payment(provider: str, id: str) -> providers.Payment fails { providers.ProviderError } {
+        if provider == "stripe" && stripe is .Some(c) { return provide { provider_stripe.Stripe(c) } { providers.Provider.get_payment(id)? } }
+        if provider == "razorpay" && razorpay is .Some(c) { return provide { provider_razorpay.Razorpay(c) } { providers.Provider.get_payment(id)? } }
+        fail missing(provider)
+    }
+    fn find_payment(provider: str, reference: str) -> providers.Lookup fails { providers.ProviderError } {
+        if provider == "stripe" && stripe is .Some(c) { return provide { provider_stripe.Stripe(c) } { providers.Provider.find_payment(reference)? } }
+        if provider == "razorpay" && razorpay is .Some(c) { return provide { provider_razorpay.Razorpay(c) } { providers.Provider.find_payment(reference)? } }
+        fail missing(provider)
+    }
+    fn capture(provider: str, key: str, id: str, amount: i64) -> providers.Payment fails { providers.ProviderError } {
+        if provider == "stripe" && stripe is .Some(c) { return provide { provider_stripe.Stripe(c) } { providers.Provider.capture(key, id, amount)? } }
+        if provider == "razorpay" && razorpay is .Some(c) { return provide { provider_razorpay.Razorpay(c) } { providers.Provider.capture(key, id, amount)? } }
+        fail missing(provider)
+    }
+    fn cancel(provider: str, key: str, id: str) -> providers.Payment fails { providers.ProviderError } {
+        if provider == "stripe" && stripe is .Some(c) { return provide { provider_stripe.Stripe(c) } { providers.Provider.cancel(key, id)? } }
+        if provider == "razorpay" && razorpay is .Some(c) { return provide { provider_razorpay.Razorpay(c) } { providers.Provider.cancel(key, id)? } }
+        fail missing(provider)
+    }
+    fn refund(provider: str, key: str, id: str, req: providers.RefundRequest) -> providers.Refund fails { providers.ProviderError } {
+        if provider == "stripe" && stripe is .Some(c) { return provide { provider_stripe.Stripe(c) } { providers.Provider.refund(key, id, req)? } }
+        if provider == "razorpay" && razorpay is .Some(c) { return provide { provider_razorpay.Razorpay(c) } { providers.Provider.refund(key, id, req)? } }
+        fail missing(provider)
+    }
+    fn capabilities(provider: str) -> providers.Capabilities {
+        if provider == "stripe" && stripe is .Some(c) { return provide { provider_stripe.Stripe(c) } { providers.Provider.capabilities() } }
+        if provider == "razorpay" && razorpay is .Some(c) { return provide { provider_razorpay.Razorpay(c) } { providers.Provider.capabilities() } }
+        sim.capabilities()
+    }
+    fn parse_webhook(provider: str, req: providers.WebhookRequest) -> providers.Parsed fails { providers.ProviderError } {
+        if provider == "stripe" && stripe is .Some(c) { return provide { provider_stripe.Stripe(c) } { providers.Provider.parse_webhook(req)? } }
+        if provider == "razorpay" && razorpay is .Some(c) { return provide { provider_razorpay.Razorpay(c) } { providers.Provider.parse_webhook(req)? } }
+        fail missing(provider)
+    }
+}

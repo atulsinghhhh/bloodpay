@@ -132,6 +132,9 @@ pub fn World.new(name: str, seed: u64) -> World {
 }
 
 pub fn World.now(w: World) -> u64 { w.now }
+
+/// Scheduled actions, queued webhooks and creates still running: zero means the world is idle.
+pub fn World.pending(w: World) -> u64 { w.timeline.len() + w.outbox.len() + w.inflight.len() }
 pub fn World.bad_events(w: World) -> u64 { w.bad }
 /// Everything the world did, one line per call, for determinism checks.
 pub fn World.transcript(w: World) -> str {

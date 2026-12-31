@@ -1,0 +1,137 @@
+namespace server
+
+// The demo shop, end to end through the API: prices from the server, an order is paid only when the provider's
+// confirmed payment says so, one idempotency key never makes two orders, and a success, a refund and a failure all
+// end up in the books correctly.
+
+priv fn stock() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    assert post("shop.product_create", np(), "{\"id\":\"bowl\",\"name\":\"Ceramic bowl\",\"description\":\"d\",\"price\":129900,\"currency\":\"INR\",\"art\":\"bowl\"}", ADMIN, "").status == 201
+    assert post("shop.product_create", np(), "{\"id\":\"cup\",\"name\":\"Cup\",\"description\":\"d\",\"price\":89900,\"currency\":\"INR\",\"art\":\"cup\"}", ADMIN, "").status == 201
+    assert post("shop.product_create", np(), "{\"id\":\"bad\",\"name\":\"x\",\"price\":0}", ADMIN, "").status == 422
+    assert post("shop.product_create", np(), "{\"id\":\"bowl\",\"name\":\"Ceramic bowl\",\"price\":1}", WRITER, "").status == 403
+}
+
+priv fn order(items: str, outcome: str, key: str) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    post("shop.order_create", np(), "{\"items\":${items},\"outcome\":\"${outcome}\",\"method\":\"upi\",\"customer_name\":\"Test Buyer\",\"customer_email\":\"buyer@example.com\"}", WRITER, key)
+}
+
+priv fn order_state(id: str) -> str needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    jf(get("shop.order_get", [id.clone()].to_vec(), "", READER), "status")
+}
+
+priv fn shop_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    stock()
+    let list = get("shop.products", np(), "", READER)
+    assert list.status == 200 && list.body.contains("129900") && list.body.contains("Ceramic bowl")
+    // PRICES COME FROM THE SERVER: a price in the request is ignored
+    let tampered = order("[{\"id\":\"bowl\",\"qty\":2,\"price\":1}]", "success", "o-1")
+    assert tampered.status == 201
+    let oid = jf(tampered, "reference")
+    assert oid.starts_with("ord_") && tampered.body.contains("\"amount\":259800")
+    // NOT paid because the browser asked: before the provider's webhook arrives the order is pending
+    let before = get("shop.order_get", [oid.clone()].to_vec(), "", READER)
+    assert jf(before, "status") == "pending" && before.body.contains("\"total\":259800")
+    assert jf(before, "status") != "paid"
+    // the provider confirms (the webhook is delivered): now it is paid, and the money is in the ledger
+    assert pump(T0 + 30) > 0
+    assert order_state(oid) == "paid"
+    assert get("payments.get", [jf(before, "payment_id")].to_vec(), "", READER).body.contains("\"captured\":259800")
+    // pressing the button twice (the same Idempotency-Key) gives the SAME answer and ONE order and ONE payment
+    let again = order("[{\"id\":\"bowl\",\"qty\":2,\"price\":1}]", "success", "o-1")
+    assert again.status == 201 && again.body == tampered.body
+    let rows = rows_of(Cmd.Query { sql: "SELECT count(*) FROM shop_orders", params: no_params() }) ?? []
+    assert cell_int(rows[0], 0) == 1
+    assert count_of(get("payments.list", np(), "", READER), "\"object\":\"payment\"") == 1
+    // bad carts are refused before anything is made
+    assert order("[]", "success", "o-2").status == 422
+    assert order("[{\"id\":\"nope\",\"qty\":1}]", "success", "o-3").status == 422
+    assert order("[{\"id\":\"cup\",\"qty\":0}]", "success", "o-4").status == 422
+    assert order("[{\"id\":\"cup\",\"qty\":21}]", "success", "o-5").status == 422
+    assert order("[{\"id\":\"cup\",\"qty\":1},{\"id\":\"cup\",\"qty\":1}]", "success", "o-6").status == 422
+    assert post("shop.order_create", np(), "{\"items\":[{\"id\":\"cup\",\"qty\":1}],\"outcome\":\"maybe\"}", WRITER, "o-7").status == 422
+    assert post("shop.order_create", np(), "{\"items\":[{\"id\":\"cup\",\"qty\":1}]}", READER, "o-8").status == 403
+    let rows2 = rows_of(Cmd.Query { sql: "SELECT count(*) FROM shop_orders", params: no_params() }) ?? []
+    assert cell_int(rows2[0], 0) == 1
+    // a pending order becomes paid only after the delayed confirmation arrives
+    let pend = order("[{\"id\":\"cup\",\"qty\":1}]", "pending", "o-9")
+    assert pend.status == 201
+    let pid = jf(pend, "reference")
+    pump(T0 + 40)
+    assert order_state(pid) == "pending"
+    assert post("sim.advance", np(), "{\"seconds\":25}", WRITER, "").status == 200
+    assert order_state(pid) == "paid"
+}
+
+priv fn t_shop(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(41), Ext.None } { shop_body() }
+}
+
+test "shop: prices come from the server; an order is paid only from the confirmed payment state; one key never makes two orders" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_shop("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+priv fn e2e_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    stock()
+    // 1. a SUCCESSFUL payment through the shop
+    let ok = order("[{\"id\":\"bowl\",\"qty\":1},{\"id\":\"cup\",\"qty\":1}]", "success", "e-1")
+    assert ok.status == 201
+    let oid = jf(ok, "reference")
+    pump(T0 + 30)
+    assert order_state(oid) == "paid"
+    let pay = jf(get("shop.order_get", [oid.clone()].to_vec(), "", READER), "payment_id")
+    let total: i64 = 129900 + 89900
+    assert get("payments.get", [pay.clone()].to_vec(), "", READER).body.contains("\"captured\":${total}")
+    // 2. a PARTIAL REFUND, then the rest: the order's payment moves through partially refunded to refunded
+    let part: i64 = 80000
+    let r1 = post("refunds.create", [pay.clone()].to_vec(), "{\"amount\":${part}}", WRITER, "e-r1")
+    assert r1.status == 201
+    pump(T0 + 40)
+    let g1 = get("payments.get", [pay.clone()].to_vec(), "", READER)
+    assert jf(g1, "state") == "partially_refunded" && g1.body.contains("\"refunded\":${part}") && order_state(oid) == "paid"
+    // the double-click rule: the same key again does not refund twice
+    assert post("refunds.create", [pay.clone()].to_vec(), "{\"amount\":${part}}", WRITER, "e-r1").body == r1.body
+    pump(T0 + 41)
+    assert get("payments.get", [pay.clone()].to_vec(), "", READER).body.contains("\"refunded\":${part}")
+    // more than what is left is refused
+    assert post("refunds.create", [pay.clone()].to_vec(), "{\"amount\":${total}}", WRITER, "e-r2").status == 422
+    let rest: i64 = total - part
+    assert post("refunds.create", [pay.clone()].to_vec(), "{\"amount\":${rest}}", WRITER, "e-r3").status == 201
+    pump(T0 + 50)
+    assert jf(get("payments.get", [pay.clone()].to_vec(), "", READER), "state") == "refunded" && order_state(oid) == "refunded"
+    // 3. a FAILED payment through the shop: failed at once, and nothing is posted for it
+    let tb_before = get("ledger.trial_balance", np(), "", READER).body
+    let bad = order("[{\"id\":\"cup\",\"qty\":3}]", "failure", "e-2")
+    assert bad.status == 402 && bad.body.contains("payment_declined")
+    let fid = jf(bad, "reference")
+    assert fid.starts_with("ord_") && order_state(fid) == "failed"
+    pump(T0 + 60)
+    assert get("ledger.trial_balance", np(), "", READER).body == tb_before
+    // the books: balanced, audit ok, and the summary agrees with what happened
+    let tb = get("ledger.trial_balance", np(), "", READER)
+    assert tb.body.contains("\"sum_of_balances\":0")
+    assert call_at(T0 + 100, "ledger.audit", np(), "", "", ADMIN, "").body.contains("\"ok\":true")
+    let sm = get("summary", np(), "", READER)
+    assert sm.body.contains("\"gross_captured\":${total}") && sm.body.contains("\"refunded\":${total}") && sm.body.contains("\"payments_failed\":1")
+    let orders = get("shop.orders", np(), "", READER)
+    assert orders.status == 200 && orders.body.contains("\"status\":\"refunded\"") && orders.body.contains("\"status\":\"failed\"")
+}
+
+priv fn t_e2e(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(42), Ext.None } { e2e_body() }
+}
+
+test "end to end through the shop: a successful payment, a partial then full refund, and a failed payment, with the books right" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_e2e("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

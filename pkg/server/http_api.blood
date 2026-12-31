@@ -28,13 +28,29 @@ priv fn to_ctx(meta: http.RequestMeta, mut req: http.Request) -> Ctx {
         host: req.header("Host") ?? ""
         request_id: meta.request_id
         signature: req.header(sim.SIGNATURE_HEADER) ?? ""
+        cookie: req.header("Cookie") ?? ""
+        csrf_token: req.header("X-CSRF-Token") ?? ""
+        origin: req.header("Origin") ?? ""
+        fetch_site: req.header("Sec-Fetch-Site") ?? ""
+        if_none_match: req.header("If-None-Match") ?? ""
+        stripe_sig: req.header("Stripe-Signature") ?? ""
+        rzp_sig: req.header("X-Razorpay-Signature") ?? ""
+        rzp_event: req.header("X-Razorpay-Event-Id") ?? ""
     }
 }
 
 priv fn to_response(r: Resp) -> http.Response {
-    let out = http.Response.text(r.status, r.body.clone()).with_content_type("application/json")
-    for h in r.headers { out = out.with_header(h.0, h.1) }
-    out = out.with_header("Cache-Control", "no-store").with_header("X-Content-Type-Options", "nosniff")
+    let out = if r.raw.len() > 0 { http.Response.bytes(r.status, r.raw.clone()).with_content_type(r.ctype) } else { http.Response.text(r.status, r.body.clone()).with_content_type(r.ctype) }
+    let has_csp = false
+    let has_cache = false
+    for h in r.headers {
+        if h.0 == "Content-Security-Policy" { has_csp = true }
+        if h.0 == "Cache-Control" { has_cache = true }
+        out = out.with_header(h.0, h.1)
+    }
+    if !has_cache { out = out.with_header("Cache-Control", "no-store") }
+    if !has_csp { out = out.with_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'") }
+    out = out.with_header("X-Content-Type-Options", "nosniff")
     out
 }
 
@@ -45,13 +61,13 @@ priv fn unmatched(meta: http.RequestMeta) -> http.Response {
 }
 
 /// One request, start to finish. Used on the worker lane in production and inline by the in-process test harness.
-priv fn process(meta: http.RequestMeta, mut req: http.Request, settings: Settings) -> http.Outcome needs { Lane, sim.Worlds, std.sys.Random, std.sys.Clock } {
+priv fn process(meta: http.RequestMeta, mut req: http.Request, settings: Settings) -> http.Outcome needs { Lane, sim.Worlds, Ext, std.sys.Random, std.sys.Clock } {
     if meta.route_id == 0 { return http.Outcome.Reply(unmatched(meta)) }
     let c = to_ctx(meta, mut req)
     http.Outcome.Reply(to_response(handle_ctx(c, settings, now_secs())))
 }
 
-pub layer Api(settings: Settings): http.Exchange needs { Lane, sim.Worlds, std.sys.Random, std.sys.Clock } {
+pub layer Api(settings: Settings): http.Exchange needs { Lane, sim.Worlds, Ext, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let table = route_table()
         for i in 0..table.len() {
@@ -67,7 +83,7 @@ pub layer Api(settings: Settings): http.Exchange needs { Lane, sim.Worlds, std.s
     }
 }
 
-pub layer ApiWorker(settings: Settings): http.WorkerHandler needs { Lane, sim.Worlds, std.sys.Random, std.sys.Clock } {
+pub layer ApiWorker(settings: Settings): http.WorkerHandler needs { Lane, sim.Worlds, Ext, std.sys.Random, std.sys.Clock } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         process(meta, mut req, settings)
     }

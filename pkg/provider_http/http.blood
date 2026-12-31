@@ -41,7 +41,7 @@ pub enum TransportError {
     TooLarge
 }
 
-pub service Http {
+pub shareable service Http {
     fn send(req: HttpRequest) -> HttpResponse fails { TransportError }
 }
 

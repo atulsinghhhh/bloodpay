@@ -1,0 +1,8 @@
+/// The dashboard's files (HTML, CSS, JavaScript, fonts), compiled into the binary so the UI works offline with
+/// no CDN. Generated from ui/ by tools/uigen.py: do not edit assets.blood by hand (a test fails if it is stale).
+Package {
+    name: "ui_assets"
+    version: "0.1.0"
+    caps: []
+    deps: []
+}

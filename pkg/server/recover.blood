@@ -44,7 +44,7 @@ priv fn finish(it: events.Intent, r: Result<CallOk, providers.ProviderError>, no
 }
 
 /// Decide and act for one pending intent. `caps` is what the provider reports (tests pass their own).
-pub fn recover_one(it: events.Intent, caps: providers.Capabilities, now: u64) -> Recovered needs { Lane, sim.Worlds } fails { ApiError } {
+pub fn recover_one(it: events.Intent, caps: providers.Capabilities, now: u64) -> Recovered needs { Lane, sim.Worlds, Ext } fails { ApiError } {
     let age = if now > it.created_at { now - it.created_at } else { 0 }
     if age > STUCK_AFTER { return stuck(it, now, "no clear answer after ${age} seconds of retrying")? }
     // a provider key too old to be replayed must not be used again
@@ -101,11 +101,12 @@ pub fn recover_one(it: events.Intent, caps: providers.Capabilities, now: u64) ->
 }
 
 /// One pass of the recovery job: every pending intent whose time has come.
-pub fn recover_due(now: u64) -> u64 needs { Lane, sim.Worlds } fails { ApiError } {
+pub fn recover_due(now: u64) -> u64 needs { Lane, sim.Worlds, Ext } fails { ApiError } {
     let due = match lane(Cmd.IntentsDue { now, limit: 50 })? {
         .Intents { v } => v.clone()
         _ => fail err_internal()
     }
+    local_failures(now)?
     let n: u64 = 0
     for it in due {
         let caps = p_caps(it.provider)

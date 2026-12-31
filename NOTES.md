@@ -108,3 +108,19 @@ Docs confirm a PaymentIntent can be created and confirmed server-side with a tes
 - Blood facts: a linear Hub can live in `Shared<Mutex<Option<Hub>>>` shared with tasks (a layer with `defer` releasing it through `release_mutex_with`); to use it inside `with_mutex` take it out with `match move o` and put it back in every arm; closures passed to `with_mutex` may call helper fns that need `std.sys.Fs`, but a generic `on_hub(f)` helper does not work (the closure cannot carry `needs`), so the lane is a service with a command enum; `std.json.Cursor.opt_field` on a MISSING key can run on into the following sibling objects (the OpenAPI test reads operation text instead); layers must be provided in `main`/`test`, not in helper functions; `try` over a call that fails with two error types needs `let x: Option<T> = try ...`; a `fn` value cannot call services.
 - Bugs found by this phase's tests and fixed: (1) since Phase 4 `Tracker` kept an event that stayed waiting TWICE for every retry (waiting events multiplied; a crash test showed hundreds of 'duplicate' outcomes); (2) the same alias recorded by a sweep and by an accepted intent violated a UNIQUE constraint, which poisoned the Hub (the server answered 500 until restarted, and again after the restart); (3) no index on `event_outcomes(step)` made opening quadratic.
 - Not done: Stripe and Razorpay are not reachable through the API (only the simulator); the full Linux check is still planned before Phase 9; an HTTP-level check of graceful shutdown under load; compaction of the simulator journal.
+
+## Before Phase 9 (from the user, 2026-12-30, Phase 7 accepted)
+- Wire Razorpay and Stripe TEST mode into the server before Phase 9: provider choice per request, keys and webhook secrets from environment variables only (never asked for in chat), `POST /webhooks/stripe` and `POST /webhooks/razorpay` (all headers passed to `parse_webhook`), offline tests with the replay transport, live checks only when the owner sets keys. Planned in docs/phases/phase-8.md section 1.
+- Early Phase 8 fixes: a declined payment must show as failed (and `?state=failed` find it); the simulator journal must not grow while idle; a constraint error on one request must not poison the Hub; an automated graceful-shutdown test; README (the second terminal also needs BLOODPAY_API_KEY).
+
+## Phase 8 (2026-12-30)
+Dashboard + demo shop. Blood facts found:
+- A layer's needs go on its header; a non-entry function that provides a layer must hold the service. Layers (`Ext.With`, `Clock.Test`, `Replay`) are provided in `main` / `test` bodies, not helpers.
+- `default Layer` on a service does NOT make nested test provides optional; every `provide { Lane.Hub(...), ... }` in tests needed `Ext.None`.
+- `try { Svc.op()? }` already yields a Result: adding `catch { e => Result.Err(e) }` double-wraps it.
+- `std.sys.Host` and `std.sys.Clock.Test` cannot be in the SAME provide (ambiguous), but nest fine.
+- Linear `d` (TempDir) plus an earlier `?` fails the "must be consumed" check: do the fallible work first or use `let x: Option<T> = try ...`.
+- bsqlite rejects a correlated NOT EXISTS over two columns (two queries and a loop instead).
+- Stripe's client refuses an idempotency key older than the clock allows: tests using fixed timestamps need `Clock.Test` advanced to that time.
+Stripe/Razorpay wiring: DONE for the server (env vars only, offline tests for Stripe through the API with a signed webhook; Razorpay uses the same `Ext` path and is covered by its package tests, not by a second server test). Not done: any live call. Needs the owner's test keys and `livecheck`.
+Live-readiness additions: no Secure cookie flag on http; no login rate limit; the demo token is only for demo mode.

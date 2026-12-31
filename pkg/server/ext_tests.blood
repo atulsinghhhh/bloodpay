@@ -1,0 +1,160 @@
+namespace server
+
+// Stripe in test mode through the server, fully offline: the provider transport is a scripted replay, and the
+// webhook is signed with the test secret. Nothing here touches the network.
+
+priv const SK: str = "sk_test_CANARY51HabcdefXYZ0123456789"
+priv const WHSEC: str = "whsec_testsecret0123456789"
+
+priv fn stripe_cfg() -> provider_stripe.Config fails { provider_stripe.ConfigError } {
+    provider_stripe.Config.with_webhook_secret(provider_stripe.Config.test(SK)?, WHSEC)?
+}
+
+priv fn sx(method: str, path: str, status: u16, body: str) -> provider_http.Exchange {
+    provider_http.Exchange.ok(method, "https://api.stripe.com${path}", status, body)
+}
+
+priv fn stripe_hook(body: str, ts: u64, key: str) -> Ctx needs { crypto.Crypto } {
+    let mac = webhooks.hmac_sha256(std.bytes.of_str(key).view_of(), std.bytes.of_str("${ts}.${body}").view_of()) ?? [0u8; 32]
+    Ctx {
+        route: route_id("webhooks.stripe"), params: [], query: "", body: std.bytes.of_str(body), authorization: "", idem_key: "",
+        content_type: "application/json", host: "127.0.0.1", request_id: 9, signature: "",
+        stripe_sig: "t=${ts},v1=${std.enc.hex_32(mac)}"
+    }
+}
+
+priv fn id_in(body: str) -> str {
+    let k = "\"id\":\""
+    let i = body.find(k) ?? 0
+    let rest = body[i + k.len()..body.len()].clone()
+    rest[0..(rest.find("\"") ?? 0)].clone()
+}
+
+priv fn stripe_body() -> () needs { Lane, sim.Worlds, Ext, crypto.Crypto, std.sys.Random } {
+    let made = post("payments.create", np(), "{\"amount\":1000,\"currency\":\"INR\",\"reference\":\"ORD-1\",\"provider\":\"stripe\"}", WRITER, "s1")
+    assert made.status == 201
+    assert made.body.contains("pi_3Documented1") && made.body.contains("\"provider\":\"stripe\"")
+    let oid = id_in(made.body)
+    // a bad signature is refused and changes nothing
+    let ts = T0 + 20
+    let body = provider_stripe.event("evt_s1", "payment_intent.succeeded", false, provider_stripe.pi_succeeded())
+    let bad = handle_ctx(stripe_hook(body, ts, "whsec_wrong"), Settings.standard(), ts)
+    assert bad.status == 400
+    let still = get("payments.get", [oid.clone()], "", READER)
+    assert still.status == 200 && !still.body.contains("\"state\":\"captured\"")
+    // the signed one is stored and applied: the payment is now captured, in the ledger too
+    let good = handle_ctx(stripe_hook(body, ts, WHSEC), Settings.standard(), ts)
+    assert good.status == 200 && good.body.contains("\"received\":true")
+    let now_cap = get("payments.get", [oid.clone()], "", READER)
+    assert now_cap.status == 200 && now_cap.body.contains("\"state\":\"captured\"")
+    // the same event again is a duplicate, not a second posting
+    let dup = handle_ctx(stripe_hook(body, ts, WHSEC), Settings.standard(), ts + 1)
+    assert dup.status == 200 && dup.body.contains("Duplicate")
+    // and the books agree
+    let tb = get("ledger.trial_balance", np(), "", READER)
+    assert tb.status == 200
+}
+
+test "stripe test mode through the server: create, signed webhook applied once, a bad signature refused" {
+    provide { std.sys.Host, crypto.Unaudited } {
+        let sc = stripe_cfg()?
+        let d = std.test.TempDir.with_prefix("srv")?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.seconds(1700000000))
+            provide { provider_http.Replay([sx("POST", "/v1/payment_intents", 200, provider_stripe.pi_created())]) } {
+                provide { Ext.With(Option.Some(sc), Option.None) } {
+                    let hh: Option<events.Hub> = try setup("${std.test.TempDir.path(d)}/s.db")
+                    let .Some(h) = move hh else { assert false }
+                    provide { Lane.Hub(move h), sim.Worlds.Memory(51) } { stripe_body() }
+                }
+            }
+        }
+        std.test.TempDir.close_quiet(move d)
+    }
+}
+
+priv fn none_body() -> () needs { Lane, sim.Worlds, Ext, crypto.Crypto, std.sys.Random } {
+    // no Stripe key set: creating is refused with a clear code, and a webhook cannot be verified
+    let made = post("payments.create", np(), "{\"amount\":1000,\"provider\":\"stripe\"}", WRITER, "s2")
+    assert made.status >= 400 && made.body.contains("provider_not_configured")
+    let ts = T0 + 20
+    let hook = handle_ctx(stripe_hook("{}", ts, WHSEC), Settings.standard(), ts)
+    assert hook.status >= 400
+}
+
+priv fn t_none(path: str) -> () needs { std.sys.Fs, std.sys.Random, crypto.Crypto } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(52), Ext.None } { none_body() }
+}
+
+test "stripe not configured: payments and webhooks for it are refused, nothing is sent" {
+    provide { std.sys.Host, crypto.Unaudited } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_none("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── Razorpay, the same way: scripted replay for the order, a signed webhook, a bad signature ─────────────────────
+
+priv const RZ_KID: str = "rzp_test_CANARYkeyid1234"
+priv const RZ_KSEC: str = "CANARYsecret0123456789abcd"
+priv const RZ_WSEC: str = "rzp_whsec_test_secret"
+
+priv fn razorpay_cfg() -> provider_razorpay.Config fails { provider_razorpay.ConfigError } {
+    provider_razorpay.Config.with_webhook_secret(provider_razorpay.Config.test(RZ_KID, RZ_KSEC)?, RZ_WSEC)?
+}
+
+priv fn rz_hook(body: str, event_id: str, secret: str) -> Ctx needs { crypto.Crypto } {
+    let mac = webhooks.hmac_sha256(std.bytes.of_str(secret).view_of(), std.bytes.of_str(body).view_of()) ?? [0u8; 32]
+    Ctx {
+        route: route_id("webhooks.razorpay"), params: [], query: "", body: std.bytes.of_str(body), authorization: "", idem_key: "",
+        content_type: "application/json", host: "127.0.0.1", request_id: 10, signature: "",
+        rzp_sig: std.enc.hex_32(mac), rzp_event: event_id.clone()
+    }
+}
+
+priv fn razorpay_body() -> () needs { Lane, sim.Worlds, Ext, crypto.Crypto, std.sys.Random } {
+    let made = post("payments.create", np(), "{\"amount\":1000,\"currency\":\"INR\",\"reference\":\"ORD-1\",\"provider\":\"razorpay\"}", WRITER, "r1")
+    assert made.status == 201
+    assert made.body.contains("order_Documented1") && made.body.contains("\"provider\":\"razorpay\"")
+    let oid = id_in(made.body)
+    let body = provider_razorpay.event("payment.captured", provider_razorpay.payload_payment(provider_razorpay.pay("pay_Documented1", "captured", 1000, "")))
+    let ts = T0 + 20
+    // a bad signature is refused and changes nothing
+    let bad = handle_ctx(rz_hook(body, "evt_RZ1", "rzp_whsec_wrong"), Settings.standard(), ts)
+    assert bad.status == 400
+    let still = get("payments.get", [oid.clone()], "", READER)
+    assert still.status == 200 && !still.body.contains("\"state\":\"captured\"")
+    // the signed one is applied: captured, once
+    let good = handle_ctx(rz_hook(body, "evt_RZ1", RZ_WSEC), Settings.standard(), ts)
+    assert good.status == 200 && good.body.contains("\"received\":true")
+    let now_cap = get("payments.get", [oid.clone()], "", READER)
+    assert now_cap.status == 200 && now_cap.body.contains("\"state\":\"captured\"")
+    // the same event again is a duplicate, not a second posting
+    let dup = handle_ctx(rz_hook(body, "evt_RZ1", RZ_WSEC), Settings.standard(), ts + 1)
+    assert dup.status == 200 && dup.body.contains("Duplicate")
+    // a missing event id header is refused too (Razorpay's body has no id of its own)
+    let noid = handle_ctx(rz_hook(body, "", RZ_WSEC), Settings.standard(), ts + 2)
+    assert noid.status == 400
+    assert get("ledger.trial_balance", np(), "", READER).status == 200
+}
+
+test "razorpay test mode through the server: create the order, signed webhook applied once, a bad signature refused" {
+    provide { std.sys.Host, crypto.Unaudited } {
+        let rc = razorpay_cfg()?
+        let d = std.test.TempDir.with_prefix("srv")?
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.advance(std.time.seconds(1700000000))
+            provide { provider_http.Replay([provider_http.Exchange.ok("POST", "https://api.razorpay.com/v1/orders", 200, provider_razorpay.order("created"))]) } {
+                provide { Ext.With(Option.None, Option.Some(rc)) } {
+                    let hh: Option<events.Hub> = try setup("${std.test.TempDir.path(d)}/s.db")
+                    let .Some(h) = move hh else { assert false }
+                    provide { Lane.Hub(move h), sim.Worlds.Memory(53) } { razorpay_body() }
+                }
+            }
+        }
+        std.test.TempDir.close_quiet(move d)
+    }
+}

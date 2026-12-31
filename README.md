@@ -61,7 +61,8 @@ blood build bloodpay.main --release          # writes ./bloodpay
 export BLOODPAY_API_KEY=bp_test_...          # the key from the line above
 ./bloodpay serve --db bloodpay.db            # http://127.0.0.1:8787, test mode only; Ctrl-C stops it cleanly
 
-# in another terminal (same BLOODPAY_API_KEY)
+# in a SECOND terminal: export the same key there too (each terminal has its own environment)
+export BLOODPAY_API_KEY=bp_test_...
 ./bloodpay payments create --amount 49900 --reference ORD-1 --method upi
 ./bloodpay payments list
 ./bloodpay refund <payment id> --amount 10000
@@ -95,13 +96,35 @@ Other checks:
 blood check      # type check
 blood lint       # style and safety lints
 tools/crashtest.sh 60            # kill -9 the ledger writer at random moments
+tools/shutdowntest.sh            # SIGTERM while a request is in flight: the request finishes, exit 0, ledger clean
 tools/servertest.sh              # kill -9 the SERVER while a client creates payments (about a minute; needs python3)
 tools/eventtest.sh               # kill -9 the event writer and the outbox delivery (short run; pass a number of rounds for a longer one; needs python3)
 ```
 
 Unit tests use no network and no real clock (SPEC rule 8).
 
-## Run the demo
+## Dashboard and demo shop
+
+One command builds a self-contained demo: its own database (`bloodpay-demo.db`, never your real one), 30 days of realistic sample payments, refunds, disputes, reviews and dead letters, and a one-time sign-in link that opens the dashboard.
+
+```sh
+blood build bloodpay.main --release       # writes ./bloodpay
+./bloodpay demo                            # seeds sample data, starts the server, opens the dashboard
+./bloodpay demo --reset                    # throw the sample data away and start again
+./bloodpay demo --no-open --port 8801      # do not open a browser; choose the port
+```
+
+The dashboard is part of the same binary (no CDN, no external fonts). Overview, payments (with a detail drawer: timeline, ledger entries, refunds with confirmation, capture and cancel), ledger, events (with reviews and dead letters), simulator and a demo shop that really pays through the API. Test mode only. In the demo the simulator's webhooks are delivered automatically. The sign-in link exists only in demo mode; `bloodpay serve` never creates one and refuses a demo database.
+
+| Overview | Payment detail | Demo shop |
+|---|---|---|
+| ![Overview](readme-shots/overview.png) | ![Payment detail](readme-shots/payment-detail.png) | ![Demo shop](readme-shots/demo-shop.png) |
+
+Fonts shipped in the binary are under the SIL Open Font License; see `THIRD-PARTY-NOTICES.md`.
+
+Stripe and Razorpay test mode: set `STRIPE_TEST_SECRET_KEY` / `STRIPE_TEST_WEBHOOK_SECRET` and `RAZORPAY_TEST_KEY_ID` / `RAZORPAY_TEST_KEY_SECRET` / `RAZORPAY_TEST_WEBHOOK_SECRET` in the environment before `bloodpay serve`. Webhooks arrive at `POST /webhooks/stripe` and `/webhooks/razorpay`. Live keys are refused. This is tested offline only (replayed responses, signed webhooks); no real call has been made.
+
+## Run the Stage 1 demo
 
 The Stage 1 demo drives simulated payments, refunds and disputes into a real durable ledger file. It "restarts" in the middle, delivers every webhook again (duplicated and shuffled), then checks the books against the provider.
 

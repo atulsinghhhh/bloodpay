@@ -1,0 +1,102 @@
+namespace server
+
+// Browser sessions for the dashboard. The API key is typed ONCE at sign-in, checked against its hash, and never
+// stored, echoed or kept by the page; what the browser holds afterwards is a random session id in an HttpOnly,
+// SameSite=Strict cookie (only its SHA-256 is saved here) plus a CSRF token kept in page memory.
+//
+//   idle 30 minutes, 8 hours at most; ending a session or revoking the API key it came from ends it at once;
+//   every state-changing request needs the CSRF header AND a same-origin Origin or Sec-Fetch-Site;
+//   cookies are accepted ONLY on /ui/... routes, API keys only on /v1/... routes.
+
+pub const SESSION_IDLE: u64 = 1800
+pub const SESSION_MAX: u64 = 28800
+pub const COOKIE_NAME: str = "bp_session"
+
+pub struct Session { who: Who, csrf: str, cookie_id: str }
+
+/// The value of one cookie in a Cookie header.
+pub fn cookie_value(header: str, name: str) -> Option<str> {
+    for part in std.text.split(header, ";") {
+        let p = part.trim()
+        let prefix = "${name}="
+        if p.starts_with(prefix) { return .Some(p[prefix.len()..p.len()].clone()) }
+    }
+    .None
+}
+
+priv fn id_hash(cookie_id: str) -> str { hex(key_hash(cookie_id)) }
+
+/// The Set-Cookie header text for a session (max age in seconds; 0 removes it).
+pub fn set_cookie(value: str, max_age: u64) -> str {
+    "${COOKIE_NAME}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${max_age}"
+}
+
+/// Start a session for a caller whose API key was just checked.
+pub fn session_start(w: Who, now: u64) -> Session needs { Lane, std.sys.Random } fails { ApiError } {
+    let cookie_id = random_b32(32) ?? fail err_internal()
+    let csrf = random_b32(24) ?? fail err_internal()
+    lane(Cmd.Exec { stmts: [exec_stmt("INSERT INTO sessions(id, fmt, key_id, scope, account, csrf, created_at, last_seen, expires_at, revoked_at) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?, 0)",
+        [txt(id_hash(cookie_id)), txt(w.key_id), txt(w.scope), txt(w.account), txt(csrf), uint(now), uint(now), uint(now + SESSION_MAX)].to_vec())].to_vec() })?
+    Session { who: w.clone(), csrf, cookie_id }
+}
+
+pub fn session_end(cookie_id: str, now: u64) -> () needs { Lane } fails { ApiError } {
+    lane(Cmd.Exec { stmts: [exec_stmt("UPDATE sessions SET revoked_at = ? WHERE id = ? AND revoked_at = 0", [uint(now), txt(id_hash(cookie_id))].to_vec())].to_vec() })?
+    ()
+}
+
+/// The session behind the request's cookie. Checks expiry (idle and absolute), that the session and its API
+/// key are not revoked, and, for a state-changing request, the CSRF token and the origin.
+pub fn session_of(c: Ctx, unsafe_method: bool, now: u64) -> Session needs { Lane } fails { ApiError } {
+    let cookie_id = cookie_value(c.cookie, COOKIE_NAME) ?? fail err_unauthorized()
+    if cookie_id.len() < 20 || cookie_id.len() > 100 { fail err_unauthorized() }
+    let rows = rows_of(Cmd.Query { sql: "SELECT s.key_id, s.scope, s.account, s.csrf, s.last_seen, s.expires_at, s.revoked_at, k.revoked_at FROM sessions s JOIN api_keys k ON k.id = s.key_id WHERE s.id = ?", params: [txt(id_hash(cookie_id))].to_vec() })?
+    if rows.len() == 0 { fail err_unauthorized() }
+    let r = rows[0].clone()
+    if cell_int(r, 6) != 0 || cell_int(r, 7) != 0 { fail err_unauthorized() }
+    if now >= cell_int(r, 5).to_u64() { fail ApiError.new(401, "unauthorized", "the session expired: sign in again") }
+    if now > cell_int(r, 4).to_u64() + SESSION_IDLE { fail ApiError.new(401, "unauthorized", "the session was idle too long: sign in again") }
+    let csrf = cell_text(r, 3)
+    if unsafe_method {
+        let sent = c.csrf_token.clone()
+        if sent.len() == 0 || !same_text(sent, csrf) { fail ApiError.new(403, "csrf_failed", "the CSRF token is missing or wrong") }
+        // the request must come from this very page: a matching Origin, or a browser that says it is same-origin
+        if c.origin != "" {
+            if c.origin != "http://${c.host}" { fail ApiError.new(403, "csrf_failed", "the request came from another origin") }
+        } else if c.fetch_site == "" {
+            fail ApiError.new(403, "csrf_failed", "state-changing requests need an Origin header; scripts should use an API key on /v1")
+        }
+        if c.fetch_site != "" && c.fetch_site != "same-origin" && c.fetch_site != "none" { fail ApiError.new(403, "csrf_failed", "the request came from another site") }
+    }
+    // remember the activity (at most once a minute: reading is far more common than writing)
+    if now >= cell_int(r, 4).to_u64() + 60 {
+        lane(Cmd.Exec { stmts: [exec_stmt("UPDATE sessions SET last_seen = ? WHERE id = ?", [uint(now), txt(id_hash(cookie_id))].to_vec())].to_vec() })?
+    }
+    Session { who: Who { key_id: cell_text(r, 0), scope: cell_text(r, 1), account: cell_text(r, 2) }, csrf, cookie_id }
+}
+
+/// Constant-time equality of two texts of any length.
+priv fn same_text(a: str, b: str) -> bool {
+    let x = std.crypto.sha256(std.bytes.of_str(a))
+    let y = std.crypto.sha256(std.bytes.of_str(b))
+    std.crypto.ct_eq(x, y) && a.len() == b.len()
+}
+
+/// One-time sign-in link (demo mode only): the token is random, only its hash is saved, and it works once, for
+/// 60 seconds.
+pub fn login_token_new(key_id: str, now: u64) -> str needs { Lane, std.sys.Random } fails { ApiError } {
+    let token = random_b32(32) ?? fail err_internal()
+    lane(Cmd.Exec { stmts: [exec_stmt("INSERT INTO login_tokens(id, fmt, key_id, expires_at, used_at) VALUES (?, 1, ?, ?, 0)", [txt(id_hash(token)), txt(key_id), uint(now + 60)].to_vec())].to_vec() })?
+    token
+}
+
+/// Spend a login token: the caller it was made for, or an error. A second use fails.
+pub fn login_token_spend(token: str, now: u64) -> Who needs { Lane } fails { ApiError } {
+    if token.len() < 20 || token.len() > 100 { fail err_unauthorized() }
+    let rows = rows_of(Cmd.Query { sql: "SELECT t.key_id, t.expires_at, t.used_at, k.scope, k.account, k.revoked_at FROM login_tokens t JOIN api_keys k ON k.id = t.key_id WHERE t.id = ?", params: [txt(id_hash(token))].to_vec() })?
+    if rows.len() == 0 { fail err_unauthorized() }
+    let r = rows[0].clone()
+    if cell_int(r, 2) != 0 || now >= cell_int(r, 1).to_u64() || cell_int(r, 5) != 0 { fail err_unauthorized() }
+    lane(Cmd.Exec { stmts: [exec_stmt("UPDATE login_tokens SET used_at = ? WHERE id = ? AND used_at = 0", [uint(now), txt(id_hash(token))].to_vec())].to_vec() })?
+    Who { key_id: cell_text(r, 0), scope: cell_text(r, 3), account: cell_text(r, 4) }
+}

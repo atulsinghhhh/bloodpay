@@ -78,11 +78,31 @@ pub fn open_hub(db: str) -> events.Hub needs { std.sys.Fs, std.sys.Random } fail
 
 priv fn chart(mut h: events.Hub) -> () needs { std.sys.Fs } fails { events.HubError } {
     for cur in [money.Currency.INR, money.Currency.USD] {
-        for a in payments.accounts_for("sim", cur) {
-            events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+        for prov in ["sim", "stripe", "razorpay"] {
+            for a in payments.accounts_for(prov, cur) {
+                events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+            }
         }
     }
     ()
+}
+
+/// Stripe and Razorpay TEST keys come only from the environment (never an argument, never printed). A live key,
+/// or a key that does not look like a test key, stops the server with a message that does not contain the key.
+priv struct ExtCfg { stripe: Option<provider_stripe.Config>, razorpay: Option<provider_razorpay.Config> }
+
+priv fn ext_env() -> Option<ExtCfg> needs { std.sys.Env, std.sys.Stdio } {
+    let s: Option<Option<provider_stripe.Config>> = try provider_stripe.Config.from_env()
+    let .Some(st) = s else {
+        warn("bloodpay: the Stripe key in STRIPE_TEST_SECRET_KEY was refused: only test keys (sk_test_ / rk_test_) are accepted; live mode is locked")
+        return .None
+    }
+    let r: Option<Option<provider_razorpay.Config>> = try provider_razorpay.Config.from_env()
+    let .Some(rz) = r else {
+        warn("bloodpay: the Razorpay key in RAZORPAY_TEST_KEY_ID / RAZORPAY_TEST_KEY_SECRET was refused: only rzp_test_ keys are accepted; live mode is locked")
+        return .None
+    }
+    .Some(ExtCfg { stripe: st, razorpay: rz })
 }
 
 priv fn num_or(s: str, d: u64) -> u64 { server.parse_u(s) ?? d }
@@ -128,7 +148,15 @@ priv fn init_cmd(a: Vec<str>) -> () needs { std.sys.Fs, std.sys.Random, std.sys.
     }
 }
 
-priv struct Setup { db: str, seed: u64, settings: server.Settings, cfg: server.ServeCfg, dev: bool, hub: events.Hub }
+priv struct Setup { db: str, seed: u64, settings: server.Settings, cfg: server.ServeCfg, dev: bool, hub: events.Hub, fresh: bool, open_browser: bool }
+
+/// What a ledger file is for: "demo" files are only ever opened by `bloodpay demo`, and `serve` refuses them.
+priv fn purpose_of(mut h: events.Hub) -> str needs { std.sys.Fs } {
+    match try { events.Hub.query(mut h, "SELECT v FROM meta WHERE k = 'purpose'", [])? } {
+        .Ok(rows) => if rows.len() > 0 { server.cell_text(rows[0], 0) } else { "" }
+        .Err(_) => ""
+    }
+}
 
 /// Read the options, open the ledger. None (after printing why) if it cannot start.
 priv fn prepare(a: Vec<str>) -> Option<Setup> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
@@ -144,6 +172,11 @@ priv fn prepare(a: Vec<str>) -> Option<Setup> needs { std.sys.Fs, std.sys.Random
             return .None
         }
     }
+    if purpose_of(mut hub) == "demo" {
+        warn("bloodpay: ${db} is a DEMO database. Open it with `bloodpay demo`, never with `serve` (demo data stays apart from real test data).")
+        events.Hub.close(move hub)
+        return .None
+    }
     let cfg = server.ServeCfg.standard(port.to_u16())
     let dev = flag(a, "--dev-local-webhooks")
     if dev {
@@ -152,7 +185,50 @@ priv fn prepare(a: Vec<str>) -> Option<Setup> needs { std.sys.Fs, std.sys.Random
             .Err(_) => { warn("bloodpay: the local-development exception is not available") }
         }
     }
-    .Some(Setup { db, seed, settings: server.Settings { openapi, audit_gap: 30 }, cfg, dev, hub })
+    .Some(Setup { db, seed, settings: server.Settings { openapi, demo: false, audit_gap: 30 }, cfg, dev, hub, fresh: false, open_browser: false })
+}
+
+/// The demo's own files (a fixed name: it can never be a real ledger). --reset deletes them and starts over.
+priv fn prepare_demo(a: Vec<str>) -> Option<Setup> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let db = "bloodpay-demo.db"
+    if flag(a, "--reset") {
+        for f in ["", "-wal", "-shm", ".sim", ".format1.bak", ".format2.bak", ".format3.bak"] { let _r = try { std.sys.Fs.remove("${db}${f}")? } }
+        say("Demo data removed; starting fresh.\n")
+    }
+    let existed = std.sys.Fs.exists(db) ?? false
+    let hub = match try { open_hub(db)? } {
+        .Ok(h) => h
+        .Err(e) => {
+            warn("bloodpay: cannot open ${db}: ${e}")
+            return .None
+        }
+    }
+    let p = purpose_of(mut hub)
+    if existed && p != "demo" {
+        warn("bloodpay: ${db} exists but is not a demo database. Move or delete it; the demo never touches other ledgers.")
+        events.Hub.close(move hub)
+        return .None
+    }
+    let fresh = events.Hub.payments(hub).len() == 0
+    let m = try { events.Hub.exec(mut hub, [server.exec_stmt("INSERT OR IGNORE INTO meta(k, v) VALUES ('purpose', 'demo')", [])])? }
+    if m is .Err(_) {
+        warn("bloodpay: cannot mark the demo database")
+        events.Hub.close(move hub)
+        return .None
+    }
+    let port = num_or(opt(a, "--port", "8787"), 8787)
+    let cfg = server.ServeCfg.standard(port.to_u16())
+    .Some(Setup { db, seed: num_or(opt(a, "--seed", "1"), 1), settings: server.Settings { openapi: if std.sys.Fs.exists("openapi/bloodpay.json") ?? false { std.sys.Fs.read_text("openapi/bloodpay.json") ?? "" } else { "" }, demo: true, audit_gap: 30 }, cfg, dev: false, hub, fresh, open_browser: !flag(a, "--no-open") })
+}
+
+priv fn open_url(url: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let prog = if std.sys.Fs.exists("/usr/bin/open") ?? false { "open" } else { "xdg-open" }
+    let c = std.sys.command(prog)
+    c.args = [url.clone()].to_vec()
+    match try { std.sys.Process.run_status(c)? } {
+        .Ok(_) => true
+        .Err(_) => false
+    }
 }
 
 pub fn main() {
@@ -163,19 +239,62 @@ pub fn main() {
             std.sys.Process.exit(2)
         }
         if a[0] == "init" { init_cmd(a) }
+        else if a[0] == "demo" {
+            match move prepare_demo(a) {
+                .None => std.sys.Process.exit(3)
+                .Some(su0) => {
+                    let Setup { db, seed, settings, cfg, dev, hub, fresh, open_browser } = move su0
+                    provide { provider_http.SafeLookup } {
+                        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: false }) } {
+                            provide { provider_http.Outbound(cfg.policy) } {
+                                provide { SimFile("${db}.sim"), server.Lane.Hub(move hub) } {
+                                    provide { server.Ext.None, sim.Worlds.Persisted(seed) } {
+                                        say(if fresh { "Seeding 30 days of sample data through the real API (a few seconds)...\n" } else { "Reusing the existing demo data (use --reset to start fresh).\n" })
+                                        match try { server.demo_setup(fresh, server.now_secs())? } {
+                                            .Err(e) => warn("bloodpay: could not prepare the demo: ${e}")
+                                            .Ok(token) => {
+                                                let url = "http://127.0.0.1:${cfg.port}/ui/enter?token=${token}"
+                                                say("\nBloodPay demo (test mode, sample data on its own database ${db}).\nOpen: ${url}\nThis one-time link works once, for 60 seconds.\n")
+                                                if open_browser && !open_url(url) { say("(could not open a browser: open the link above yourself)\n") }
+                                                let r: Option<()> = try server.serve(cfg, settings)
+                                                if r is .None { warn("bloodpay: the server could not start (is the port taken? try --port)") }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         else if a[0] == "serve" {
             match move prepare(a) {
                 .None => std.sys.Process.exit(3)
                 .Some(su0) => {
                     let Setup { db, seed, settings, cfg, dev, hub } = move su0
                     let fetch_cfg = http.ClientFetchConfig { allow_http: dev, allow_private_ips: dev }
-                    provide { provider_http.SafeLookup } {
-                        provide { http.ClientFetch(fetch_cfg) } {
-                            provide { provider_http.Outbound(cfg.policy) } {
-                                provide { SimFile("${db}.sim"), server.Lane.Hub(move hub) } {
-                                    provide { sim.Worlds.Persisted(seed) } {
-                                        let r: Option<()> = try server.serve(cfg, settings)
-                                        if r is .None { warn("bloodpay: the server could not start (is the port taken?)") }
+                    match ext_env() {
+                        .None => {
+                            events.Hub.close(move hub)
+                            std.sys.Process.exit(3)
+                        }
+                        .Some(ex) => {
+                            if ex.stripe is .Some(_) { say("Stripe test mode is on (webhooks: POST /webhooks/stripe)\n") }
+                            if ex.razorpay is .Some(_) { say("Razorpay test mode is on (webhooks: POST /webhooks/razorpay)\n") }
+                            provide { provider_http.SafeLookup } {
+                                provide { http.ClientFetch(fetch_cfg) } {
+                                    provide { provider_http.Live([provider_stripe.HOST, provider_razorpay.HOST]) } {
+                                        provide { server.Ext.With(ex.stripe, ex.razorpay) } {
+                                            provide { provider_http.Outbound(cfg.policy) } {
+                                                provide { SimFile("${db}.sim"), server.Lane.Hub(move hub) } {
+                                                    provide { sim.Worlds.Persisted(seed) } {
+                                                        let r: Option<()> = try server.serve(cfg, settings)
+                                                        if r is .None { warn("bloodpay: the server could not start (is the port taken?)") }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

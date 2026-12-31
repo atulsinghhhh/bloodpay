@@ -14,7 +14,7 @@ pub fn Intervals.standard() -> Intervals { Intervals { sweep: 30, deliver: 5, ex
 /// bounded only for finished calls.
 pub const IDEM_KEEP_SECS: u64 = 604800
 
-pub fn job_sweep(now: u64) -> u64 needs { Lane, sim.Worlds } fails { ApiError } {
+pub fn job_sweep(now: u64) -> u64 needs { Lane, sim.Worlds, Ext } fails { ApiError } {
     let plan = match lane(Cmd.SweepPlan { now })? {
         .Events { v } => v.clone()
         _ => fail err_internal()
@@ -62,7 +62,16 @@ pub fn job_cleanup(now: u64) -> () needs { Lane } fails { ApiError } {
 }
 
 /// Move the simulator's clock by the real time that passed, then push what became due through the webhook path.
-pub fn job_sim(now: u64, elapsed: u64) -> u64 needs { Lane, sim.Worlds } fails { ApiError } {
+pub fn job_sim(now: u64, elapsed: u64) -> u64 needs { Lane, sim.Worlds, Ext } fails { ApiError } {
+    // an idle simulator is left alone: moving its clock would only add a line to its journal
+    let pending = match try { sim.Worlds.exec("sim", sim.Cmd.Pending)? } {
+        .Ok(r) => match r {
+            .Number { n } => n
+            _ => 1
+        }
+        .Err(_) => 1
+    }
+    if pending == 0 { return 0 }
     if elapsed > 0 {
         try { sim.Worlds.exec("sim", sim.Cmd.Advance { ns: elapsed * sim.SECOND })? } catch { e => fail from_provider(e) }
     }
@@ -100,7 +109,7 @@ priv fn job_done(name: str, r: Result<u64, ApiError>, now: u64) -> () needs { La
 }
 
 /// One tick of the timer: run every job whose time has come, one after another.
-pub fn run_due_jobs(mut c: Clocks, iv: Intervals, policy: provider_http.OutboundPolicy, now: u64) -> u64 needs { Lane, sim.Worlds, provider_http.Http, crypto.Crypto } {
+pub fn run_due_jobs(mut c: Clocks, iv: Intervals, policy: provider_http.OutboundPolicy, now: u64) -> u64 needs { Lane, sim.Worlds, Ext, provider_http.Http, crypto.Crypto } {
     let ran: u64 = 0
     if due(mut c, "sim", iv.sim, now) is .Some(el) { job_done("sim", try { job_sim(now, el)? }, now); ran += 1 }
     if due(mut c, "recover", iv.recover, now) is .Some(_) { job_done("recover", try { recover_due(now)? }, now); ran += 1 }

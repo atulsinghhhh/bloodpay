@@ -65,6 +65,7 @@ pub struct Hub {
     priv t: payments.Tracker
     priv cfg: HubConfig
     priv failed: bool
+    priv key: [u8; 16]
 }
 
 /// What `receive` did with an inbound event.
@@ -144,7 +145,7 @@ pub fn Hub.open(path: str, hash_key: [u8; 16], cfg: HubConfig) -> Hub needs { st
     let tr = payments.Tracker.with_cap(cfg.queue_cap)
     let r = try { rebuild(mut s, mut tr)? }
     match r {
-        .Ok(_) => Hub { s, t: tr, cfg, failed: false }
+        .Ok(_) => Hub { s, t: tr, cfg, failed: false, key: hash_key }
         .Err(e) => {
             ledger_store.Store.close(move s)
             fail e
@@ -159,12 +160,23 @@ pub fn Hub.open_unsafe_fast(path: str, hash_key: [u8; 16], cfg: HubConfig) -> Hu
     let tr = payments.Tracker.with_cap(cfg.queue_cap)
     let r = try { rebuild(mut s, mut tr)? }
     match r {
-        .Ok(_) => Hub { s, t: tr, cfg, failed: false }
+        .Ok(_) => Hub { s, t: tr, cfg, failed: false, key: hash_key }
         .Err(e) => {
             ledger_store.Store.close(move s)
             fail e
         }
     }
+}
+
+/// Close a Hub that has failed (or any Hub) and open the same file again: the payment state is rebuilt from the
+/// saved steps, so whatever was not saved is simply not there. Used by the server to heal itself instead of
+/// staying broken until someone restarts it.
+pub fn Hub.recover_open(move h: Hub) -> Hub needs { std.sys.Fs } fails { HubError } {
+    let path = ledger_store.Store.path(h.s)
+    let key = h.key
+    let cfg = h.cfg
+    Hub.close(move h)
+    Hub.open(path, key, cfg)?
 }
 
 pub fn Hub.close(move h: Hub) needs { std.sys.Fs } {
@@ -468,7 +480,8 @@ priv fn post_one(mut s: ledger_store.Store, ps: payments.Posting, now: u64, occu
     let es = try { payments.Posting.entries(ps, ledger_store.Store.ledger(s))? } catch { e => fail HubError.Ledger { e } }
     let last = ledger.Ledger.last_time(ledger_store.Store.ledger(s))
     let at = if now > last { now } else { last }
-    let memo = payments.fit_memo("${ps.memo} [event time ${occurred}]")
+    // only a real unix time (before the year 2100) is worth keeping in the memo: a simulator clock is not
+    let memo = if occurred < 4102444800 { payments.fit_memo("${ps.memo} [event time ${occurred}]") } else { payments.fit_memo(ps.memo) }
     try { ledger_store.Store.post(mut s, ps.key, es.view_of(), memo, at)? } catch { e => fail store_err(e) }
     ()
 }

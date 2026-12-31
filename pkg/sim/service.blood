@@ -36,6 +36,8 @@ pub enum Cmd {
     ResolveDispute { id: str, won: bool }
     CancelPayment { id: str }
     Now
+    /// How many scheduled actions and queued webhooks the world has (read-only).
+    Pending
     Transcript
     BadEvents
 }
@@ -94,6 +96,7 @@ priv fn dispatch(mut w: World, cmd: Cmd) -> Reply fails { providers.ProviderErro
             Reply.Done
         }
         .Now => Reply.Number { n: World.now(w) }
+        .Pending => Reply.Number { n: World.pending(w) }
         .Transcript => Reply.Text { t: World.transcript(w) }
         .BadEvents => Reply.Number { n: World.bad_events(w) }
     }

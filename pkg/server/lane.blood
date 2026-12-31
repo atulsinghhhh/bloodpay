@@ -86,6 +86,29 @@ priv fn read_view(mut hub: events.Hub, what: str, a: str, after: i64, limit: u64
     if what == "keys" { return match try { keys_json(mut hub)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
     if what == "jobs" { return match try { jobs_json(mut hub)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
     if what == "summary" { return match try { summary_json(mut hub)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "changes" { return match try { changes_json(mut hub)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+    if what == "series" {
+        let p = std.text.split(a, "|")
+        if p.len() != 3 { return Out.Err { e: events.HubError.NotFound } }
+        return Out.Text { v: series_json(hub, p[0].clone(), parse_u(p[1]) ?? 30, parse_u(p[2]) ?? 0) }
+    }
+    if what == "timeline" || what == "pledger" {
+        return match payment_any(hub, a) {
+            .Some(p) => if what == "timeline" {
+                match try { timeline_json(mut hub, p)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } }
+            } else { Out.Text { v: payment_ledger_json(hub, p) } }
+            .None => Out.Err { e: events.HubError.NotFound }
+        }
+    }
+    if what == "payment_by_ref" {
+        for p in events.Hub.payments(hub) {
+            if p.reference == a { return match try { payment_json(mut hub, p)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } } }
+        }
+        return Out.Err { e: events.HubError.NotFound }
+    }
+    if what == "txs" {
+        return Out.Text { v: txs_page(hub, a, after, limit) }
+    }
     if what == "accounts" { return Out.Text { v: ledger_accounts(hub, after, limit) } }
     if what == "trial_balance" { return Out.Text { v: trial_balance(hub) } }
     if what == "entries" {
@@ -118,11 +141,11 @@ priv fn run_cmd(mut hub: events.Hub, cmd: Cmd) -> Out needs { std.sys.Fs } {
         .IntentsDue { now, limit } => match try { events.Hub.intents_due(mut hub, now, limit)? } { .Ok(v) => Out.Intents { v }, .Err(e) => Out.Err { e } }
         .GetPayment { id } => {
             // by OUR id, or by the provider's id (an alias of ours)
-            let p = events.Hub.payment(hub, "sim", id)
+            let p = payment_any(hub, id)
             Out.Payment { v: p }
         }
         .PaymentJson { id } => {
-            match events.Hub.payment(hub, "sim", id) {
+            match payment_any(hub, id) {
                 .Some(p) => match try { payment_json(mut hub, p)? } { .Ok(t) => Out.Text { v: t }, .Err(e) => Out.Err { e } }
                 .None => Out.Err { e: events.HubError.NotFound }
             }
@@ -152,11 +175,29 @@ priv fn run_cmd(mut hub: events.Hub, cmd: Cmd) -> Out needs { std.sys.Fs } {
     }
 }
 
+/// A payment by our id (or the provider's id), whichever provider it belongs to.
+priv fn payment_any(hub: events.Hub, id: str) -> Option<providers.Payment> {
+    for name in ["sim", "stripe", "razorpay"] {
+        let p = events.Hub.payment(hub, name, id)
+        if p is .Some(_) { return p }
+    }
+    .None
+}
+
 priv fn run_in(mut o: Option<events.Hub>, cmd: Cmd) -> Out needs { std.sys.Fs } {
     match move o {
         .Some(hub) => {
             let r = run_cmd(mut hub, cmd)
-            o = .Some(move hub)
+            if events.Hub.is_failed(hub) {
+                // an earlier write failed after the ledger in memory had moved: reopen the file (state is rebuilt
+                // from what was saved) so the server heals itself. This request still reports its failure.
+                match try { events.Hub.recover_open(move hub)? } {
+                    .Ok(h2) => { o = .Some(move h2) }
+                    .Err(_) => { o = .None }
+                }
+            } else {
+                o = .Some(move hub)
+            }
             r
         }
         .None => {

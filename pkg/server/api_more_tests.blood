@@ -13,11 +13,11 @@ priv fn count_of(r: Resp, needle: str) -> u64 {
     n
 }
 
-priv fn new_payment(ref_: str, key: str) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn new_payment(ref_: str, key: str) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     post("payments.create", np(), "{\"amount\":1000,\"reference\":\"${ref_}\"}", WRITER, key)
 }
 
-priv fn paging_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn paging_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     for i in 0..5 { assert new_payment("P-${i}", "pg-${i}").status == 201 }
     pump(T0 + 30)
     let p1 = get("payments.list", np(), "limit=2", READER)
@@ -54,7 +54,7 @@ priv fn paging_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
 
 priv fn t_paging(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(8) } { paging_body() }
+    provide { Lane.Hub(move h), sim.Worlds.Memory(8), Ext.None } { paging_body() }
 }
 
 test "api: cursor pagination is stable under inserts, bound to its listing; payments filter by state" {
@@ -66,7 +66,7 @@ test "api: cursor pagination is stable under inserts, bound to its listing; paym
     }
 }
 
-priv fn misc_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn misc_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     // webhooks: a bad signature is refused; a good one is stored once, and a repeat is a duplicate
     let c = new_payment("W-1", "w1")
     assert c.status == 201
@@ -132,7 +132,7 @@ priv fn misc_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
 
 priv fn t_misc(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(9) } { misc_body() }
+    provide { Lane.Hub(move h), sim.Worlds.Memory(9), Ext.None } { misc_body() }
 }
 
 test "api: webhooks (signature, duplicates, reused ids), events, reviews, audit limit, simulator controls, ledger views" {
@@ -144,7 +144,7 @@ test "api: webhooks (signature, duplicates, reused ids), events, reviews, audit 
     }
 }
 
-priv fn endpoints_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn endpoints_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     // outgoing webhooks cannot target internal addresses, even through the API
     assert post("endpoints.create", np(), "{\"id\":\"a\",\"url\":\"http://127.0.0.1:9/x\",\"secret\":\"whsec_test_0123456789abcdef\"}", ADMIN, "").status == 422
     assert post("endpoints.create", np(), "{\"id\":\"a\",\"url\":\"https://169.254.169.254/x\",\"secret\":\"whsec_test_0123456789abcdef\"}", ADMIN, "").status == 422
@@ -175,7 +175,7 @@ priv fn np_params() -> Vec<ledger_store.Param> { [] }
 
 priv fn t_endpoints(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(10) } { endpoints_body() }
+    provide { Lane.Hub(move h), sim.Worlds.Memory(10), Ext.None } { endpoints_body() }
 }
 
 test "api: endpoints refuse internal addresses; secrets are never listed; dead letters are listed" {
@@ -187,7 +187,7 @@ test "api: endpoints refuse internal addresses; secrets are never listed; dead l
     }
 }
 
-priv fn retention_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn retention_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     // a finished call's idempotency record is kept 7 days then removed ...
     assert new_payment("R-1", "ret-1").status == 201
     // ... but one whose call is still OPEN (unknown outcome) is never removed
@@ -206,7 +206,7 @@ priv fn retention_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
 
 priv fn t_retention(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(11) } { retention_body() }
+    provide { Lane.Hub(move h), sim.Worlds.Memory(11), Ext.None } { retention_body() }
 }
 
 test "api: idempotency records are kept 7 days, but never while their call is still open" {

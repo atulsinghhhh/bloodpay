@@ -13,13 +13,40 @@ pub struct Route {
     /// requires an Idempotency-Key header
     idem: bool
     name: str
+    /// Reached by the dashboard: authenticated by a browser SESSION (cookie + CSRF token), never by an API key.
+    /// These routes are not in the OpenAPI file (the dashboard is not a public API).
+    ui: bool
 }
 
 priv fn r(method: str, path: str, auth: str, idem: bool, name: str) -> Route {
-    Route { method: method.clone(), path: path.clone(), auth: auth.clone(), idem, name: name.clone() }
+    Route { method: method.clone(), path: path.clone(), auth: auth.clone(), idem, name: name.clone(), ui: false }
 }
 
+priv fn u(method: str, path: str, session: bool, name: str) -> Route {
+    Route { method: method.clone(), path: path.clone(), auth: if session { "session" } else { "none" }, idem: false, name: name.clone(), ui: true }
+}
+
+/// The base routes plus, for every authenticated /v1 route, its dashboard twin under /ui/api (same handler,
+/// session instead of API key), plus the dashboard's own routes.
 pub fn route_table() -> Vec<Route> {
+    let out = api_routes()
+    let base = api_routes()
+    for x in base {
+        if x.path.starts_with("/v1/") && x.auth != "none" {
+            out.push(Route { method: x.method.clone(), path: "/ui/api/${x.path[4..x.path.len()]}", auth: x.auth.clone(), idem: x.idem, name: x.name.clone(), ui: true })
+        }
+    }
+    out.push(u("POST", "/ui/session", false, "ui.session_create"))
+    out.push(u("DELETE", "/ui/session", true, "ui.session_delete"))
+    out.push(u("GET", "/ui/me", true, "ui.me"))
+    out.push(u("GET", "/ui/enter", false, "ui.enter"))
+    out.push(u("GET", "/ui/", false, "ui.index"))
+    out.push(u("GET", "/ui/assets/{file}", false, "ui.asset"))
+    out.push(u("GET", "/", false, "ui.root"))
+    out
+}
+
+priv fn api_routes() -> Vec<Route> {
     [
         r("GET", "/healthz", "none", false, "healthz")
         r("GET", "/readyz", "none", false, "readyz")
@@ -33,8 +60,18 @@ pub fn route_table() -> Vec<Route> {
         r("GET", "/v1/payments/{id}/refunds", "read", false, "refunds.list")
         r("GET", "/v1/refunds/{id}", "read", false, "refunds.get")
         r("GET", "/v1/summary", "read", false, "summary")
+        r("GET", "/v1/summary/series", "read", false, "summary.series")
+        r("GET", "/v1/changes", "read", false, "changes")
+        r("GET", "/v1/payments/{id}/timeline", "read", false, "payments.timeline")
+        r("GET", "/v1/payments/{id}/ledger", "read", false, "payments.ledger")
+        r("GET", "/v1/shop/products", "read", false, "shop.products")
+        r("POST", "/v1/shop/products", "admin", false, "shop.product_create")
+        r("GET", "/v1/shop/orders", "read", false, "shop.orders")
+        r("GET", "/v1/shop/orders/{id}", "read", false, "shop.order_get")
+        r("POST", "/v1/shop/orders", "write", true, "shop.order_create")
         r("GET", "/v1/ledger/accounts", "read", false, "ledger.accounts")
         r("GET", "/v1/ledger/accounts/{id}/entries", "read", false, "ledger.entries")
+        r("GET", "/v1/ledger/transactions", "read", false, "ledger.txs")
         r("GET", "/v1/ledger/transactions/{id}", "read", false, "ledger.tx")
         r("GET", "/v1/ledger/trial-balance", "read", false, "ledger.trial_balance")
         r("POST", "/v1/ledger/audit", "admin", false, "ledger.audit")
@@ -57,6 +94,8 @@ pub fn route_table() -> Vec<Route> {
         r("POST", "/v1/keys", "admin", false, "keys.create")
         r("DELETE", "/v1/keys/{id}", "admin", false, "keys.revoke")
         r("POST", "/webhooks/sim", "none", false, "webhooks.sim")
+        r("POST", "/webhooks/stripe", "none", false, "webhooks.stripe")
+        r("POST", "/webhooks/razorpay", "none", false, "webhooks.razorpay")
         r("POST", "/v1/sim/scenarios", "write", false, "sim.scenarios")
         r("POST", "/v1/sim/advance", "write", false, "sim.advance")
         r("POST", "/v1/sim/mix", "write", false, "sim.mix")
@@ -67,6 +106,6 @@ pub fn route_table() -> Vec<Route> {
 }
 
 pub fn route_named(name: str) -> Option<Route> {
-    for x in route_table() { if x.name == name { return .Some(x.clone()) } }
+    for x in route_table() { if x.name == name && !x.ui { return .Some(x.clone()) } }
     .None
 }

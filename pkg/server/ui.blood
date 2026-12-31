@@ -1,0 +1,207 @@
+namespace server
+
+// The dashboard's routes: the page and its files (compiled in), sign-in and sign-out, and the one-time demo
+// link. Everything else the dashboard does goes through /ui/api/... twins of the /v1 routes, with a session.
+
+/// Strict: only our own files, no inline script or style, no framing, no other origins.
+/// Wrong keys allowed per minute at the sign-in form before it answers 429.
+pub const LOGIN_FAILS_PER_MINUTE: i64 = 8
+
+pub const UI_CSP: str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+
+/// Headers every UI answer carries.
+pub fn secure_ui(r: Resp) -> Resp {
+    r.with("Content-Security-Policy", UI_CSP).with("X-Content-Type-Options", "nosniff").with("Referrer-Policy", "no-referrer").with("X-Frame-Options", "DENY")
+}
+
+priv fn serve_asset(name: str, c: Ctx) -> Resp fails { ApiError } {
+    let a = ui_assets.lookup(name) ?? fail err_not_found("that file")
+    let etag = "\"${a.sha[0..16]}\""
+    if c.if_none_match == etag { return secure_ui(Resp.json(304, "").with("ETag", etag)) }
+    let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(a.b64).view_of(), std.enc.Base64.Standard)? } catch { _ => fail err_internal() }
+    secure_ui(Resp.file(a.ctype, bytes).with("ETag", etag).with("Cache-Control", if name == "index.html" { "no-cache" } else { "no-cache" }))
+}
+
+priv fn redirect(to: str) -> Resp { Resp.json(302, "").with("Location", to) }
+
+pub fn ui_route(c: Ctx, rt: Route, settings: Settings, now: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
+    let name = rt.name.clone()
+    if name == "ui.root" { return redirect("/ui/") }
+    if name == "ui.index" { return serve_asset("index.html", c)? }
+    if name == "ui.asset" {
+        if c.params.len() == 0 { fail err_not_found("that file") }
+        return serve_asset(c.params[0].clone(), c)?
+    }
+    if name == "ui.session_create" {
+        let o = body_object(c)?
+        let key = f_str(o, "key")? ?? fail err_invalid("key is required")
+        if key.contains("_live_") { fail ApiError.new(401, "unauthorized", "live keys are never accepted: this server is test mode only") }
+        // the key is checked against its hash and then forgotten: it is not stored, logged or echoed
+        // a simple limit on guessing (a failed try is a row in login_tokens with key '-', which never matches a real key): too many wrong keys in the last minute and sign-in is refused for a while
+        let recent = rows_of(Cmd.Query { sql: "SELECT count(*) FROM login_tokens WHERE key_id = '-' AND used_at > ?", params: [uint(if now > 60 { now - 60 } else { 0 })].to_vec() })?
+        if recent.len() > 0 && cell_int(recent[0], 0) >= LOGIN_FAILS_PER_MINUTE { fail ApiError.new(429, "rate_limited", "too many failed sign-ins: wait a minute and try again") }
+        let w = match try { who_of_token(key)? } {
+            .Ok(x) => x.clone()
+            .Err(e) => {
+                lane(Cmd.Exec { stmts: [exec_stmt("DELETE FROM login_tokens WHERE key_id = '-' AND used_at < ?", [uint(if now > 600 { now - 600 } else { 0 })].to_vec()), exec_stmt("INSERT INTO login_tokens(id, fmt, key_id, expires_at, used_at) VALUES (?, 1, '-', 0, ?)", [txt(random_b32(16) ?? "x"), uint(now)].to_vec())].to_vec() })?
+                fail e
+            }
+        }
+        let s = session_start(w, now)?
+        return Resp.json(200, "{\"csrf\":${q(s.csrf)},\"scope\":${q(w.scope)},\"account\":${q(w.account)},\"expires_in\":${SESSION_MAX}}").with("Set-Cookie", set_cookie(s.cookie_id, SESSION_MAX)).with("Cache-Control", "no-store")
+    }
+    if name == "ui.enter" {
+        // the one-time sign-in link exists ONLY in demo mode
+        if !settings.demo { fail err_not_found("that page") }
+        let token = query_param(c.query, "token") ?? fail err_unauthorized()
+        let w = login_token_spend(token, now)?
+        let s = session_start(w, now)?
+        return redirect("/ui/").with("Set-Cookie", set_cookie(s.cookie_id, SESSION_MAX)).with("Cache-Control", "no-store")
+    }
+    // everything below needs a session; a state-changing request also needs the CSRF token and a same-origin request
+    let sess = session_of(c, rt.method != "GET", now)?
+    if name == "ui.session_delete" {
+        session_end(sess.cookie_id, now)?
+        return Resp.json(200, "{\"signed_out\":true}").with("Set-Cookie", set_cookie("gone", 0))
+    }
+    if name == "ui.me" {
+        return Resp.json(200, "{\"scope\":${q(sess.who.scope)},\"account\":${q(sess.who.account)},\"key_id\":${q(sess.who.key_id)},\"csrf\":${q(sess.csrf)},\"demo\":${if settings.demo { "true" } else { "false" }},\"idle_seconds\":${SESSION_IDLE},\"max_seconds\":${SESSION_MAX}}").with("Cache-Control", "no-store")
+    }
+    need(sess.who, rt.auth)?
+    api_dispatch(c, rt, sess.who, settings, now)?
+}
+
+// ── the demo shop ────────────────────────────────────────────────────────────
+
+priv fn product_json(r: Vec<ledger_store.Param>) -> str {
+    "{\"id\":${q(cell_text(r, 0))},\"object\":\"product\",\"name\":${q(cell_text(r, 1))},\"description\":${q(cell_text(r, 2))},\"price\":${cell_int(r, 3)},\"currency\":${q(cell_text(r, 4))},\"art\":${q(cell_text(r, 5))}}"
+}
+
+/// An order as the API shows it. Its STATUS comes from the payment's confirmed state (events from the provider),
+/// never from what a browser says: paid = captured (or refunded after capture), failed = failed or cancelled.
+priv fn order_json(r: Vec<ledger_store.Param>) -> str needs { Lane } {
+    // columns: id, items, total, currency, created_at, customer_name, customer_email, outcome
+    let id = cell_text(r, 0)
+    let status = "created"
+    let pay = ""
+    let pstate = ""
+    match Lane.run(Cmd.Read { what: "payment_by_ref", a: id.clone(), after: 0, limit: 1 }) {
+        .Text { v } => {
+            pay = json_text(v, "id")
+            pstate = json_text(v, "state")
+        }
+        _ => ()
+    }
+    if pstate == "refunded" { status = "refunded" }
+    else if pstate == "captured" || pstate == "partially_refunded" { status = "paid" }
+    else if pstate == "failed" || pstate == "cancelled" { status = "failed" }
+    else if pstate != "" { status = "pending" }
+    "{\"id\":${q(id)},\"object\":\"order\",\"items\":${cell_text(r, 1)},\"total\":${cell_int(r, 2)},\"currency\":${q(cell_text(r, 3))},\"status\":${q(status)},\"payment_id\":${q(pay)},\"payment_state\":${q(pstate)},\"created_at\":${cell_int(r, 4)},\"customer_name\":${q(cell_text(r, 5))},\"customer_email\":${q(cell_text(r, 6))},\"outcome\":${q(cell_text(r, 7))}}"
+}
+
+pub fn json_text(body: str, key: str) -> str {
+    match try { provider_http.json_object(std.bytes.of_str(body).view_of(), false)? } {
+        .Ok(o) => match try { provider_http.jstr(o, key, false)? } {
+            .Ok(v) => v ?? ""
+            .Err(_) => ""
+        }
+        .Err(_) => ""
+    }
+}
+
+priv const ORDER_COLS: str = "id, items, total, currency, created_at, customer_name, customer_email, outcome"
+
+pub fn shop_route(c: Ctx, w: Who, rt: Route, now: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
+    let name = rt.name.clone()
+    if name == "shop.products" {
+        let rows = rows_of(Cmd.Query { sql: "SELECT id, name, description, price, currency, art FROM shop_products WHERE active = 1 ORDER BY sort, id", params: no_params() })?
+        let items: Vec<str> = []
+        for r in rows { items.push(product_json(r)) }
+        return Resp.json(200, page_json(items, false, .None))
+    }
+    if name == "shop.product_create" {
+        let o = body_object(c)?
+        let id = f_str(o, "id")? ?? fail err_invalid("id is required")
+        let nm = f_str(o, "name")? ?? fail err_invalid("name is required")
+        let price = f_int(o, "price")? ?? fail err_invalid("price is required (minor units)")
+        let cur = f_str(o, "currency")? ?? "INR"
+        let desc = f_str(o, "description")? ?? ""
+        let art = f_str(o, "art")? ?? "bowl"
+        if !plain_text_ok(id, 40) || id.len() == 0 || !plain_text_ok(nm, 80) || nm.len() == 0 || !plain_text_ok(desc, 200) || !plain_text_ok(art, 20) { fail err_invalid("id, name, description and art must be plain text of a sensible length") }
+        if price < 1 || price > 100000000 || (cur != "INR" && cur != "USD") { fail err_invalid("price must be between 1 and 100000000 and currency INR or USD") }
+        lane(Cmd.Exec { stmts: [exec_stmt("INSERT OR REPLACE INTO shop_products(id, fmt, name, description, price, currency, art, sort, active) VALUES (?, 1, ?, ?, ?, ?, ?, (SELECT COALESCE(max(sort), 0) + 1 FROM shop_products), 1)", [txt(id), txt(nm), txt(desc), int(price), txt(cur), txt(art)].to_vec())].to_vec() })?
+        return Resp.json(201, "{\"ok\":true}")
+    }
+    if name == "shop.orders" {
+        let rows = rows_of(Cmd.Query { sql: "SELECT ${ORDER_COLS} FROM shop_orders ORDER BY created_at DESC, id DESC LIMIT 50", params: no_params() })?
+        let items: Vec<str> = []
+        for r in rows { items.push(order_json(r)) }
+        return Resp.json(200, page_json(items, false, .None))
+    }
+    if name == "shop.order_get" {
+        if c.params.len() == 0 { fail err_not_found("order") }
+        let rows = rows_of(Cmd.Query { sql: "SELECT ${ORDER_COLS} FROM shop_orders WHERE id = ?", params: [txt(c.params[0].clone())].to_vec() })?
+        if rows.len() == 0 { fail err_not_found("order") }
+        return Resp.json(200, order_json(rows[0].clone()))
+    }
+    // shop.order_create
+    need(w, "write")?
+    let o = body_object(c)?
+    let outcome = f_str(o, "outcome")? ?? "success"
+    if outcome != "success" && outcome != "failure" && outcome != "pending" { fail err_invalid("outcome must be success, failure or pending") }
+    let method = f_str(o, "method")? ?? "upi"
+    if method != "card" && method != "upi" && method != "netbanking" { fail err_invalid("method must be card, upi or netbanking") }
+    let cname = f_str(o, "customer_name")? ?? ""
+    let cmail = f_str(o, "customer_email")? ?? ""
+    if !plain_text_ok(cname, 100) || !plain_text_ok(cmail, 120) { fail err_invalid("customer_name and customer_email must be plain text") }
+    let raw_items = try { provider_http.jarr(o, "items", false)? } catch { _ => fail err_invalid("items must be a list") }
+    if raw_items.len() == 0 || raw_items.len() > 10 { fail err_invalid("send 1 to 10 items") }
+    // PRICES COME FROM THE SERVER'S CATALOG: only ids and quantities are read from the request
+    let total: i64 = 0
+    let cur = ""
+    let lines: Vec<str> = []
+    let seen: Vec<str> = []
+    for raw in raw_items {
+        let it = try { provider_http.json_object(raw.view_of(), false)? } catch { _ => fail err_invalid("each item must be an object") }
+        let pid = f_str(it, "id")? ?? fail err_invalid("each item needs an id")
+        let qty = f_int(it, "qty")? ?? 1
+        if qty < 1 || qty > 20 { fail err_invalid("qty must be between 1 and 20") }
+        for sdup in seen { if sdup == pid { fail err_invalid("an item appears twice") } }
+        seen.push(pid.clone())
+        let rows = rows_of(Cmd.Query { sql: "SELECT id, name, price, currency FROM shop_products WHERE id = ? AND active = 1", params: [txt(pid)].to_vec() })?
+        if rows.len() == 0 { fail err_invalid("unknown product ${pid}") }
+        let price = cell_int(rows[0], 2)
+        let pc = cell_text(rows[0], 3)
+        if cur != "" && cur != pc { fail err_invalid("all items must be in one currency") }
+        cur = pc
+        total = total + price * qty
+        lines.push("{\"id\":${q(pid)},\"name\":${q(cell_text(rows[0], 1))},\"qty\":${qty},\"price\":${price}}")
+    }
+    // a repeat of the same request (same Idempotency-Key) is answered from its saved answer, before anything is made
+    let chk = idem_check(c, w, "POST", "/v1/shop/orders")?
+    let idem = match chk {
+        .Replay { r } => return r
+        .Go { idem } => idem
+    }
+    let oid = "ord_${random_b32(8) ?? fail err_internal()}"
+    let items_json = "[${join_commas(lines)}]"
+    lane(Cmd.Exec { stmts: [exec_stmt("INSERT INTO shop_orders(id, fmt, account, items, total, currency, payment, outcome, customer_name, customer_email, created_at) VALUES (?, 1, ?, ?, ?, ?, '', ?, ?, ?, ?)", [txt(oid), txt(w.account), txt(items_json), int(total), txt(cur), txt(outcome), txt(cname), txt(cmail), uint(now)].to_vec())].to_vec() })?
+    // the simulator decides the outcome of the NEXT payment: success, a decline, or a delayed success
+    let scenario = if outcome == "failure" { sim.Scenario.Decline } else if outcome == "pending" { sim.Scenario.DelayedSuccess { after: 20 * sim.SECOND } } else { sim.Scenario.Success }
+    try { sim.Worlds.exec("sim", sim.Cmd.Script { s: scenario })? } catch { e => fail from_provider(e) }
+    let currency = try { money.Currency.from_code(cur)? } catch { _ => fail err_internal() }
+    let in_ = CreateIn { amount: total, currency, reference: oid.clone(), method, auto: true, description: "Order ${oid}", provider: "sim", customer_name: cname, customer_email: cmail }
+    // the answer carries the payment's `reference`, which IS the order id (a repeat of this request replays the same answer)
+    create_core(in_, idem, w, now, c.request_id)?
+}
+
+priv fn join_commas(xs: Vec<str>) -> str {
+    let o = std.bytes.Bytes.with_capacity(128)
+    let first = true
+    for x in xs {
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str(x)
+    }
+    o.to_str() ?? ""
+}

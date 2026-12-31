@@ -2,7 +2,7 @@ namespace server
 
 // Unknown outcomes and how recovery handles them.
 
-priv fn scenario(s: str) -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn scenario(s: str) -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     assert post("sim.scenarios", np(), "{\"scenario\":\"${s}\"}", WRITER, "").status == 200
 }
 
@@ -17,7 +17,7 @@ priv fn caps(i: providers.Idem) -> providers.Capabilities {
     providers.Capabilities { create: i, capture: i, cancel: i, refund: i, checkout: i, partial_capture: true, server_side_payments: true }
 }
 
-priv fn payments_in_state(state: str) -> u64 needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn payments_in_state(state: str) -> u64 needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     let r = get("payments.list", np(), "state=${state}", READER)
     if r.status != 200 { return 9999 }
     let n: u64 = 0
@@ -25,12 +25,24 @@ priv fn payments_in_state(state: str) -> u64 needs { Lane, sim.Worlds, std.sys.R
     n
 }
 
-priv fn recovery_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn recovery_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     // a decline is a definite answer: 402, the intent failed, nothing waits
     scenario("decline")
     let d = post("payments.create", np(), "{\"amount\":1000,\"reference\":\"D-1\"}", WRITER, "d1")
     assert d.status == 402 && d.body.contains("payment_declined")
     assert intent_state(1) == "failed"
+    // the declined payment is FAILED (not "created"), and the state filter finds it
+    let did = jf(d, "payment_id")
+    assert did.starts_with("bpay_")
+    let gd = get("payments.get", [did.clone()].to_vec(), "", READER)
+    assert jf(gd, "state") == "failed" && gd.body.contains("\"failure\":\"card_declined\"")
+    let fl = get("payments.list", np(), "state=failed", READER)
+    assert count_of(fl, "\"object\":\"payment\"") == 1 && fl.body.contains(did)
+    assert get("payments.list", np(), "state=created", READER).body.contains(did) == false
+    let sm = get("summary", np(), "", READER)
+    assert sm.body.contains("\"payments_failed\":1") && sm.body.contains("\"payments_in_progress\":0")
+    // doing it again (the recovery job repairs a crash between the decline and its event) changes nothing
+    assert (try { local_failures(T0 + 20)? }) is .Ok(0)
     // the request reached the provider and the ANSWER was lost: 202, then recovery finds the payment by our reference
     scenario("timeout_processed")
     let t = post("payments.create", np(), "{\"amount\":2000,\"reference\":\"T-1\"}", WRITER, "t1")
@@ -59,14 +71,14 @@ priv fn recovery_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
     Hub_check()
 }
 
-priv fn rd(now: u64) -> u64 needs { Lane, sim.Worlds } {
+priv fn rd(now: u64) -> u64 needs { Lane, sim.Worlds, Ext } {
     match try { recover_due(now)? } {
         .Ok(n) => n
         .Err(_) => 9999
     }
 }
 
-priv fn ro(it: events.Intent, c: providers.Capabilities, now: u64) -> Recovered needs { Lane, sim.Worlds } {
+priv fn ro(it: events.Intent, c: providers.Capabilities, now: u64) -> Recovered needs { Lane, sim.Worlds, Ext } {
     match try { recover_one(it, c, now)? } {
         .Ok(r) => r
         .Err(_) => Recovered.Failed
@@ -79,7 +91,7 @@ priv fn Hub_check() -> () needs { Lane } {
 
 priv fn t_recovery(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(3) } {
+    provide { Lane.Hub(move h), sim.Worlds.Memory(3), Ext.None } {
         recovery_body()
     }
 }
@@ -107,7 +119,7 @@ priv fn manual_intent(kind: str, payment: str, provider_id: str, amount: i64, re
     }
 }
 
-priv fn noprotect_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn noprotect_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     let c = post("payments.create", np(), "{\"amount\":5000,\"reference\":\"N-1\"}", WRITER, "n1")
     let pid = jf(c, "id")
     let prov = jf(c, "provider_id")
@@ -151,7 +163,7 @@ priv fn noprotect_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
 
 priv fn t_noprotect(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(4) } {
+    provide { Lane.Hub(move h), sim.Worlds.Memory(4), Ext.None } {
         noprotect_body()
     }
 }

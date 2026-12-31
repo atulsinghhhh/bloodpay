@@ -4,7 +4,7 @@ namespace server
 
 priv fn body_of(r: http.TestRes) -> str { std.bytes.Bytes.from_vec(r.body.clone()).to_str() ?? "" }
 
-priv fn http_body() -> () needs { Lane, sim.Worlds, std.sys.Random, std.sys.Clock } fails { http.RouteConflict } {
+priv fn http_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random, std.sys.Clock } fails { http.RouteConflict } {
     provide { Api(Settings.standard()) } {
         let ts = http.TestServer.new()?
         let h = ts.call(http.TestReq.get("/healthz").host("127.0.0.1:8787"))
@@ -42,7 +42,7 @@ priv fn http_body() -> () needs { Lane, sim.Worlds, std.sys.Random, std.sys.Cloc
 
 priv fn t_http(path: str) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(1) } {
+    provide { Lane.Hub(move h), sim.Worlds.Memory(1), Ext.None } {
         let r = try { http_body()? }
         assert r is .Ok(_)
     }
@@ -119,7 +119,7 @@ priv fn t_hang(path: str) -> () needs { std.sys.Fs, std.sys.Random, std.tasks.Ta
         events.Hub.close(move h)
         fail e
     }
-    provide { Lane.Hub(move h), sim.Worlds.Memory(1), GateMem, HangingReceiver, crypto.Unaudited } {
+    provide { Lane.Hub(move h), sim.Worlds.Memory(1), Ext.None, GateMem, HangingReceiver, crypto.Unaudited } {
         let ok: bool = scope {
             let t = fork { deliver_once() }
             let waited: u64 = 0

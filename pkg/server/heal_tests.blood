@@ -1,0 +1,103 @@
+namespace server
+
+// A write that fails after the ledger moved in memory must not leave the server broken: the lane reopens the file.
+
+priv fn exec_sql(sql: str) -> Out needs { Lane } {
+    Lane.run(Cmd.Exec { stmts: [exec_stmt(sql, no_params())].to_vec() })
+}
+
+priv fn heal_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    let c = post("payments.create", np(), "{\"amount\":1000,\"reference\":\"HEAL-1\"}", WRITER, "h1")
+    assert c.status == 201
+    // make the NEXT event commit fail (a trigger that aborts the outcome insert): the ledger posting is already in memory
+    assert exec_sql("CREATE TRIGGER boom BEFORE INSERT ON event_outcomes BEGIN SELECT RAISE(ABORT, 'boom'); END") is .Unit
+    let hooks = match try { sim.poll("sim")? } {
+        .Ok(h) => h.clone()
+        .Err(_) => []
+    }
+    assert hooks.len() > 0
+    // a statement-only failure (an event with no posting): only that request fails, the Hub stays healthy at once
+    let first = Ctx { route: route_id("webhooks.sim"), params: [], query: "", body: std.bytes.of_str(hooks[0].body), authorization: "", idem_key: "", content_type: "application/json", host: "127.0.0.1", request_id: 8, signature: hooks[0].signature.clone() }
+    let soft = handle_ctx(first, Settings.standard(), T0 + 40)
+    assert soft.status == 409 && Lane.run(Cmd.Status) is .Bool { v: true }
+    // an event WITH a posting (the capture): the ledger moved in memory before the commit failed
+    let hk1 = hooks[0].clone()
+    for h in hooks { if h.body.contains("payment.captured") { hk1 = h.clone() } }
+    let ctx = Ctx { route: route_id("webhooks.sim"), params: [], query: "", body: std.bytes.of_str(hk1.body), authorization: "", idem_key: "", content_type: "application/json", host: "127.0.0.1", request_id: 9, signature: hk1.signature.clone() }
+    let bad = handle_ctx(ctx, Settings.standard(), T0 + 50)
+    assert bad.status >= 500
+    // the server healed itself: it is ready again, and the failed event left no trace
+    assert Lane.run(Cmd.Status) is .Bool { v: true }
+    assert get("ledger.trial_balance", np(), "", READER).status == 200
+    assert !get("ledger.trial_balance", np(), "", READER).body.contains("\"balance\":1000")
+    // remove the trigger and the same webhook is accepted (it was never saved)
+    assert exec_sql("DROP TRIGGER boom") is .Unit
+    let good = handle_ctx(ctx, Settings.standard(), T0 + 60)
+    assert good.status == 200 && good.body.contains("New")
+    assert get("ledger.trial_balance", np(), "", READER).body.contains("\"sum_of_balances\":0")
+    assert call_at(T0 + 100, "ledger.audit", np(), "", "", ADMIN, "").body.contains("\"ok\":true")
+}
+
+priv fn t_heal(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { Lane.Hub(move h), sim.Worlds.Memory(21), Ext.None } { heal_body() }
+}
+
+test "lane: a failed write that had moved the ledger in memory reopens the file; the server keeps serving and nothing half-saved remains" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_heal("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}
+
+// ── an idle simulator does not grow its journal ──────────────────────────────
+
+pub shareable service LineCount {
+    fn n() -> u64
+}
+
+priv layer CountJournal(): sim.SimJournal, LineCount {
+    let c: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn lines() -> Vec<str> { [] }
+    fn append(line: str) { let _ = c.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn n() -> u64 { c.load(std.sync.Ordering.Acquire) }
+}
+
+priv fn tick(now: u64, elapsed: u64) -> () needs { Lane, sim.Worlds, Ext } {
+    let _r = try { job_sim(now, elapsed)? }
+}
+
+priv fn idle_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random, LineCount } {
+    // nothing scheduled: a hundred ticks write nothing
+    for i in 0..100 { tick(T0 + i * 5, 5) }
+    assert LineCount.n() == 0
+    // work arrives: lines are written while it is processed (the clock moves, webhooks are pushed)
+    assert post("payments.create", np(), "{\"amount\":1000,\"reference\":\"IDLE-1\"}", WRITER, "idle1").status == 201
+    let after_create = LineCount.n()
+    assert after_create > 0
+    for i in 0..10 { tick(T0 + 1000 + i * 5, 5) }
+    let busy = LineCount.n()
+    // ... and once it is done and idle again, nothing more is written
+    for i in 0..100 { tick(T0 + 2000 + i * 5, 5) }
+    assert LineCount.n() == busy
+    // the webhook did arrive
+    assert get("payments.list", np(), "state=captured", READER).body.contains("IDLE-1")
+}
+
+priv fn t_idle(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
+    let h = setup(path)?
+    provide { CountJournal() } {
+        provide { Lane.Hub(move h), sim.Worlds.Persisted(22), Ext.None } { idle_body() }
+    }
+}
+
+test "simulator: an idle simulator writes nothing to its journal, however many timer ticks pass" {
+    provide { std.sys.Host } {
+        let d = std.test.TempDir.with_prefix("srv")?
+        let r = try { t_idle("${std.test.TempDir.path(d)}/s.db")? }
+        std.test.TempDir.close_quiet(move d)
+        assert r is .Ok(_)
+    }
+}

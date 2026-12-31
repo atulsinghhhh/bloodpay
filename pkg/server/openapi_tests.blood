@@ -66,6 +66,7 @@ priv fn op_text(text: str, name: str) -> str {
 priv fn check_ops(text: str) -> Vec<str> {
     let problems: Vec<str> = []
     for rt in route_table() {
+        if rt.ui { continue }
         let t = op_text(text, rt.name)
         if t.len() == 0 { problems.push("${rt.method} ${rt.path}: operation ${rt.name} missing from the file"); continue }
         if !t.contains("\"x-route\": \"${rt.method} ${rt.path}\"") { problems.push("${rt.name}: the file lists a different method or path") }
@@ -97,7 +98,8 @@ test "openapi: the file and the route table list exactly the same operations, wi
         let table = route_table()
         let from_spec = spec_routes(text)
         let want: Vec<str> = []
-        for rt in table { want.push("${rt.method} ${rt.path}") }
+        // the dashboard's own routes and their /ui/api twins are not part of the public API file
+        for rt in table { if !rt.ui { want.push("${rt.method} ${rt.path}") } }
         for w in want { assert has(from_spec, w) }
         for s in from_spec { assert has(want, s) }
         assert from_spec.len() == want.len()
@@ -152,7 +154,7 @@ priv fn documented(text: str, name: str, status: u16) -> bool {
     }
 }
 
-priv fn shapes_body(text: str) -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn shapes_body(text: str) -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     let c = post("payments.create", np(), "{\"amount\":1000,\"reference\":\"OA-1\"}", WRITER, "oa1")
     assert documented(text, "payments.create", c.status)
     pump(T0 + 30)
@@ -169,7 +171,7 @@ priv fn shapes_body(text: str) -> () needs { Lane, sim.Worlds, std.sys.Random } 
 
 priv fn t_shapes(path: str, text: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(12) } { shapes_body(text) }
+    provide { Lane.Hub(move h), sim.Worlds.Memory(12), Ext.None } { shapes_body(text) }
 }
 
 test "openapi: real answers use only status codes the file documents for that operation" {

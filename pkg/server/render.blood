@@ -41,10 +41,23 @@ pub fn create_state_of(mut h: events.Hub, payment: str) -> str needs { std.sys.F
     ps(rows[0], 0)
 }
 
+/// A text field of the request that created the payment (customer name and email, description).
+priv fn request_field(req: str, key: str) -> str {
+    match try { provider_http.json_object(std.bytes.of_str(req).view_of(), false)? } {
+        .Ok(o) => match try { provider_http.jstr(o, key, false)? } {
+            .Ok(v) => v ?? ""
+            .Err(_) => ""
+        }
+        .Err(_) => ""
+    }
+}
+
 pub fn payment_json(mut h: events.Hub, p: providers.Payment) -> str needs { std.sys.Fs } fails { events.HubError } {
     let pid = provider_id_of(mut h, p.id)?
     let cs = create_state_of(mut h, p.id)?
-    "{\"id\":${q(p.id)},\"object\":\"payment\",\"provider\":${q(p.provider)},\"provider_id\":${q(pid)},\"reference\":${q(p.reference)},\"amount\":${p.amount},\"currency\":${q(money.Currency.code(p.currency))},\"state\":${q(providers.PaymentState.name(p.state))},\"authorized\":${p.authorized},\"captured\":${p.captured},\"refunded\":${providers.Payment.refunded(p)},\"refundable\":${providers.Payment.refundable(p)},\"disputes_lost\":${providers.Payment.lost(p)},\"method\":${q(providers.Method.name(p.method))},\"created_at\":${p.created_at},\"updated_at\":${p.updated_at},\"late_success\":${if p.late_success { "true" } else { "false" }},\"paid_twice\":${if p.duplicates.len() > 0 { "true" } else { "false" }},\"failure\":${q(p.failure)},\"create_call\":${q(cs)},\"livemode\":false}"
+    let reqs = qr(mut h, "SELECT request FROM intents WHERE kind IN ('create', 'checkout') AND payment = ? ORDER BY id LIMIT 1", [tp(p.id)].to_vec())?
+    let req = if reqs.len() > 0 { ps(reqs[0], 0) } else { "{}" }
+    "{\"id\":${q(p.id)},\"object\":\"payment\",\"provider\":${q(p.provider)},\"provider_id\":${q(pid)},\"reference\":${q(p.reference)},\"amount\":${p.amount},\"currency\":${q(money.Currency.code(p.currency))},\"state\":${q(providers.PaymentState.name(p.state))},\"authorized\":${p.authorized},\"captured\":${p.captured},\"refunded\":${providers.Payment.refunded(p)},\"refundable\":${providers.Payment.refundable(p)},\"disputes_lost\":${providers.Payment.lost(p)},\"method\":${q(providers.Method.name(p.method))},\"created_at\":${p.created_at},\"updated_at\":${p.updated_at},\"late_success\":${if p.late_success { "true" } else { "false" }},\"paid_twice\":${if p.duplicates.len() > 0 { "true" } else { "false" }},\"failure\":${q(p.failure)},\"create_call\":${q(cs)},\"customer_name\":${q(request_field(req, "customer_name"))},\"customer_email\":${q(request_field(req, "customer_email"))},\"description\":${q(request_field(req, "description"))},\"livemode\":false}"
 }
 
 /// One page of payments, optionally only those in `state` ("" = all). Position = registration order.
@@ -104,8 +117,14 @@ pub fn refund_by_id(mut h: events.Hub, id: i64) -> Option<str> needs { std.sys.F
     .Some(refund_json(rows[0].clone()))
 }
 
-pub fn events_page(mut h: events.Hub, status: str, after: i64, limit: u64) -> str needs { std.sys.Fs } fails { events.HubError } {
-    let rows = qr(mut h, "SELECT ord, provider, event_id, kind, payment_id, status, received_at, occurred_at, attempts FROM events_in WHERE (? = '' OR status = ?) AND ord > ? ORDER BY ord LIMIT ?", [tp(status), tp(status), ip(after), ip((limit + 1).to_i64())].to_vec())?
+pub fn events_page(mut h: events.Hub, filter: str, after: i64, limit: u64) -> str needs { std.sys.Fs } fails { events.HubError } {
+    // filter = "<status>|<payment id>" (either part may be empty); a payment is matched by our id and the provider's
+    let parts = std.text.split(filter, "|")
+    let status = if parts.len() > 0 { parts[0].clone() } else { "" }
+    let pay = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let pay_prov = if pay == "" { "" } else { provider_id_of(mut h, pay)? }
+    let status = status
+    let rows = qr(mut h, "SELECT ord, provider, event_id, kind, payment_id, status, received_at, occurred_at, attempts, (SELECT i.payment FROM intents i WHERE i.provider_ref = events_in.payment_id AND i.kind = 'create' LIMIT 1) FROM events_in WHERE (? = '' OR status = ?) AND (? = '' OR payment_id = ? OR payment_id = ?) AND ord > ? ORDER BY ord LIMIT ?", [tp(status), tp(status), tp(pay), tp(pay), tp(if pay_prov == "" { pay } else { pay_prov }), ip(after), ip((limit + 1).to_i64())].to_vec())?
     let items: Vec<str> = []
     let last: i64 = after
     for r in rows {
@@ -114,17 +133,32 @@ pub fn events_page(mut h: events.Hub, status: str, after: i64, limit: u64) -> st
         last = pi(r, 0)
     }
     let more = rows.len() > limit
-    page_json(items, more, if more { .Some(cursor_make("events:${status}", last)) } else { .None })
+    page_json(items, more, if more { .Some(cursor_make("events:${filter}", last)) } else { .None })
 }
 
 pub fn event_json(r: Vec<ledger_store.Param>) -> str {
-    "{\"id\":${pi(r, 0)},\"object\":\"event\",\"provider\":${q(ps(r, 1))},\"event_id\":${q(ps(r, 2))},\"kind\":${q(ps(r, 3))},\"payment_id\":${q(ps(r, 4))},\"status\":${q(ps(r, 5))},\"received_at\":${pi(r, 6)},\"occurred_at\":${pi(r, 7)},\"lookups\":${pi(r, 8)}}"
+    let ours = if ps(r, 9) != "" { ps(r, 9) } else if ps(r, 4).starts_with("bpay_") { ps(r, 4) } else { "" }
+    "{\"id\":${pi(r, 0)},\"object\":\"event\",\"payment\":${q(ours)},\"provider\":${q(ps(r, 1))},\"event_id\":${q(ps(r, 2))},\"kind\":${q(ps(r, 3))},\"payment_id\":${q(ps(r, 4))},\"status\":${q(ps(r, 5))},\"received_at\":${pi(r, 6)},\"occurred_at\":${pi(r, 7)},\"lookups\":${pi(r, 8)}}"
 }
 
 pub fn event_by_id(mut h: events.Hub, id: i64) -> Option<str> needs { std.sys.Fs } fails { events.HubError } {
-    let rows = qr(mut h, "SELECT ord, provider, event_id, kind, payment_id, status, received_at, occurred_at, attempts FROM events_in WHERE ord = ?", [ip(id)].to_vec())?
+    let rows = qr(mut h, "SELECT ord, provider, event_id, kind, payment_id, status, received_at, occurred_at, attempts, (SELECT i.payment FROM intents i WHERE i.provider_ref = events_in.payment_id AND i.kind = 'create' LIMIT 1), body FROM events_in WHERE ord = ?", [ip(id)].to_vec())?
     if rows.len() == 0 { return .None }
-    .Some(event_json(rows[0].clone()))
+    let body = match rows[0][10] {
+        .Blob { v } => if v.len() > 4000 { "(body too long to show)" } else { std.bytes.Bytes.from_vec(v.clone()).to_str() ?? "(not text)" }
+        _ => ""
+    }
+    let outs = qr(mut h, "SELECT outcome, posting_key, posting_amount FROM event_outcomes WHERE ord = ? ORDER BY id", [ip(id)].to_vec())?
+    let o: Vec<str> = []
+    for r in outs { o.push("{\"outcome\":${q(ps(r, 0))},\"posting_key\":${q(ps(r, 1))},\"posting_amount\":${pi(r, 2)}}") }
+    let list = std.bytes.Bytes.with_capacity(64)
+    let first = true
+    for x in o {
+        if !first { list.push_str(",") }
+        first = false
+        list.push_str(x)
+    }
+    .Some(with_field(with_field(event_json(rows[0].clone()), "body", q(body)), "outcomes", "[${list.to_str() ?? ""}]"))
 }
 
 pub fn reviews_page(mut h: events.Hub, state: str, after: i64, limit: u64) -> str needs { std.sys.Fs } fails { events.HubError } {
@@ -143,16 +177,24 @@ pub fn reviews_page(mut h: events.Hub, state: str, after: i64, limit: u64) -> st
 }
 
 pub fn outbox_page(mut h: events.Hub, state: str, after: i64, limit: u64) -> str needs { std.sys.Fs } fails { events.HubError } {
-    let rows = qr(mut h, "SELECT id, event_id, endpoint, type, state, attempts, series, last_error, created_at, next_at FROM outbox WHERE (? = '' OR state = ?) AND id > ? ORDER BY id LIMIT ?", [tp(state), tp(state), ip(after), ip((limit + 1).to_i64())].to_vec())?
+    let rows = qr(mut h, "SELECT id, event_id, endpoint, type, state, attempts, series, last_error, created_at, next_at, payload FROM outbox WHERE (? = '' OR state = ?) AND id > ? ORDER BY id LIMIT ?", [tp(state), tp(state), ip(after), ip((limit + 1).to_i64())].to_vec())?
     let items: Vec<str> = []
     let last: i64 = after
     for r in rows {
         if items.len() >= limit { break }
-        items.push("{\"id\":${pi(r, 0)},\"object\":\"outgoing_webhook\",\"event_id\":${q(ps(r, 1))},\"endpoint\":${q(ps(r, 2))},\"type\":${q(ps(r, 3))},\"state\":${q(ps(r, 4))},\"attempts\":${pi(r, 5)},\"series\":${pi(r, 6)},\"last_error\":${q(ps(r, 7))},\"created_at\":${pi(r, 8)},\"next_at\":${pi(r, 9)}}")
+        items.push("{\"id\":${pi(r, 0)},\"object\":\"outgoing_webhook\",\"event_id\":${q(ps(r, 1))},\"endpoint\":${q(ps(r, 2))},\"type\":${q(ps(r, 3))},\"state\":${q(ps(r, 4))},\"attempts\":${pi(r, 5)},\"series\":${pi(r, 6)},\"last_error\":${q(ps(r, 7))},\"created_at\":${pi(r, 8)},\"next_at\":${pi(r, 9)},\"payload\":${q(payload_text(r, 10))}}")
         last = pi(r, 0)
     }
     let more = rows.len() > limit
     page_json(items, more, if more { .Some(cursor_make("outbox:${state}", last)) } else { .None })
+}
+
+priv fn payload_text(r: Vec<ledger_store.Param>, i: u64) -> str {
+    if i >= r.len() { return "" }
+    match r[i] {
+        .Blob { v } => if v.len() > 4000 { "" } else { std.bytes.Bytes.from_vec(v.clone()).to_str() ?? "" }
+        _ => ""
+    }
 }
 
 pub fn endpoints_page(mut h: events.Hub, after: i64, limit: u64) -> str needs { std.sys.Fs } fails { events.HubError } {
@@ -329,16 +371,6 @@ pub fn summary_json(mut h: events.Hub) -> str needs { std.sys.Fs } fails { event
         else { n_pending[i] = n_pending[i] + 1 }
         if providers.Payment.refunded(p) > 0 { n_refunded[i] = n_refunded[i] + 1 }
     }
-    // a payment whose creation the provider refused (a decline) never gets events: it is a failed payment
-    let declined = qr(mut h, "SELECT currency, count(*) FROM intents WHERE kind = 'create' AND state = 'failed' GROUP BY currency", no_params())?
-    for d in declined {
-        for i in 0..cur.len() {
-            if cur[i] == ps(d, 0) {
-                n_failed[i] = n_failed[i] + pi(d, 1)
-                n_pending[i] = n_pending[i] - pi(d, 1)
-            }
-        }
-    }
     let items: Vec<str> = []
     for i in 0..cur.len() {
         let rate = permille(n_ok[i], n_ok[i] + n_failed[i])
@@ -354,4 +386,200 @@ pub fn summary_json(mut h: events.Hub) -> str needs { std.sys.Fs } fails { event
         o.push_str(x)
     }
     "{\"currencies\":[${o.to_str() ?? ""}],\"payments\":${all.len()},\"open_reviews\":${pi(r0, 0)},\"dead_letters\":${pi(r0, 1)},\"waiting_events\":${pi(r0, 2)},\"open_intents\":${pi(r0, 3)},\"livemode\":false}"
+}
+
+// ── dashboard views ──────────────────────────────────────────────────────────
+
+/// Counters that move whenever something happens: the dashboard polls this and refetches what changed.
+pub fn changes_json(mut h: events.Hub) -> str needs { std.sys.Fs } fails { events.HubError } {
+    let rows = qr(mut h, "SELECT (SELECT COALESCE(max(id), 0) FROM steps), (SELECT COALESCE(max(ord), 0) FROM events_in), (SELECT COALESCE(max(id), 0) FROM intents), (SELECT COALESCE(max(id), 0) FROM reviews), (SELECT COALESCE(max(id), 0) FROM review_resolutions), (SELECT COALESCE(max(id), 0) FROM outbox), (SELECT COALESCE(max(id), 0) FROM outbox_attempts), (SELECT COALESCE(max(updated_at), 0) FROM intents), (SELECT COALESCE(max(id), 0) FROM shop_orders)", no_params())?
+    let r = if rows.len() > 0 { rows[0].clone() } else { [] }
+    "{\"steps\":${pi(r, 0)},\"events\":${pi(r, 1)},\"intents\":${pi(r, 2)},\"reviews\":${pi(r, 3)},\"resolutions\":${pi(r, 4)},\"outbox\":${pi(r, 5)},\"attempts\":${pi(r, 6)},\"intent_updates\":${pi(r, 7)},\"orders\":${pi(r, 8)},\"ledger\":${ledger.Ledger.tx_count(events.Hub.ledger(h))},\"payments\":${events.Hub.payments(h).len()}}"
+}
+
+/// A calendar day (UTC) as YYYY-MM-DD from days since 1970-01-01 (integer arithmetic only).
+pub fn day_text(z0: u64) -> str {
+    let z = z0.to_i64() + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    let ms = if m < 10 { "0${m}" } else { "${m}" }
+    let ds = if d < 10 { "0${d}" } else { "${d}" }
+    "${yy}-${ms}-${ds}"
+}
+
+/// Per UTC day of creation, the last `days` days up to `now`: money captured, refunded, how many payments, how many failed.
+pub fn series_json(h: events.Hub, currency: str, days: u64, now: u64) -> str {
+    let today = now / 86400
+    let first = if today + 1 > days { today + 1 - days } else { 0 }
+    let n = today + 1 - first
+    let cap: Vec<i64> = []
+    let refd: Vec<i64> = []
+    let cnt: Vec<i64> = []
+    let bad: Vec<i64> = []
+    for i in 0..n { cap.push(0); refd.push(0); cnt.push(0); bad.push(0) }
+    for p in events.Hub.payments(h) {
+        if money.Currency.code(p.currency) != currency { continue }
+        let d = p.created_at / 86400
+        if d < first || d > today { continue }
+        let i = d - first
+        cnt[i] = cnt[i] + 1
+        cap[i] = cap[i] + p.captured
+        refd[i] = refd[i] + providers.Payment.refunded(p)
+        if p.state == providers.PaymentState.Failed || p.state == providers.PaymentState.Cancelled { bad[i] = bad[i] + 1 }
+    }
+    let items: Vec<str> = []
+    for i in 0..n { items.push("{\"day\":${q(day_text(first + i))},\"captured\":${cap[i]},\"refunded\":${refd[i]},\"payments\":${cnt[i]},\"failed\":${bad[i]}}") }
+    let o = std.bytes.Bytes.with_capacity(256)
+    let firstx = true
+    for x in items {
+        if !firstx { o.push_str(",") }
+        firstx = false
+        o.push_str(x)
+    }
+    "{\"currency\":${q(currency)},\"days\":[${o.to_str() ?? ""}]}"
+}
+
+/// What happened to one payment, oldest first: our calls to the provider, the provider's events (with what each
+/// did) and the reviews they opened.
+pub fn timeline_json(mut h: events.Hub, p: providers.Payment) -> str needs { std.sys.Fs } fails { events.HubError } {
+    let pid = provider_id_of(mut h, p.id)?
+    let items: Vec<(i64, str)> = []
+    let calls = qr(mut h, "SELECT kind, state, amount, currency, error, created_at, updated_at FROM intents WHERE payment = ? ORDER BY id", [tp(p.id)].to_vec())?
+    for r in calls {
+        let kind = ps(r, 0)
+        let state = ps(r, 1)
+        let title = if kind == "create" { "Payment created" } else if kind == "capture" { "Capture requested" } else if kind == "cancel" { "Cancel requested" } else if kind == "refund" { "Refund requested" } else { kind.clone() }
+        let tone = if state == "failed" { "bad" } else if state == "pending" || state == "stuck" { "cur" } else { "ok" }
+        let detail = if state == "failed" { "the provider refused: ${ps(r, 4)}" } else if state == "pending" { "sent to the provider, waiting for a clear answer" } else if state == "stuck" { "still unclear after retries: a person must look (${ps(r, 4)})" } else { "answered by the provider (${state})" }
+        items.push((pi(r, 5), "{\"at\":${pi(r, 5)},\"kind\":\"intent\",\"title\":${q(title)},\"detail\":${q(detail)},\"tone\":${q(tone)}}"))
+    }
+    let evs = qr(mut h, "SELECT e.ord, e.event_id, e.kind, e.status, e.received_at, o.outcome FROM events_in e LEFT JOIN event_outcomes o ON o.ord = e.ord WHERE e.payment_id = ? OR e.payment_id = ? ORDER BY e.ord, o.id", [tp(p.id), tp(if pid == "" { p.id } else { pid })].to_vec())?
+    let seen: Vec<i64> = []
+    for r in evs {
+        let ord = pi(r, 0)
+        let dup = false
+        for s in seen { if s == ord { dup = true } }
+        if dup { continue }
+        seen.push(ord)
+        let outcome = ps(r, 5)
+        let kind = ps(r, 2)
+        let tone = if outcome == "applied" { if kind == "payment.failed" || kind == "payment.cancelled" || kind == "dispute.lost" { "bad" } else { "ok" } } else if outcome == "conflict" || outcome == "duplicate_success" || outcome == "late_success" { "bad" } else { "neutral" }
+        let detail = "event ${ps(r, 1)} · ${if outcome == "" { ps(r, 3) } else { outcome }}"
+        items.push((pi(r, 4), "{\"at\":${pi(r, 4)},\"kind\":\"event\",\"title\":${q(kind)},\"detail\":${q(detail)},\"tone\":${q(tone)}}"))
+    }
+    let revs = qr(mut h, "SELECT id, opened_at, kind, body FROM reviews WHERE ref LIKE ? OR body LIKE ? ORDER BY id", [tp("%${p.id}%"), tp("%${p.id}%")].to_vec())?
+    for r in revs { items.push((pi(r, 1), "{\"at\":${pi(r, 1)},\"kind\":\"review\",\"title\":${q("Review: ${ps(r, 2)}")},\"detail\":${q(ps(r, 3))},\"tone\":\"bad\"}")) }
+    // oldest first (stable for equal times)
+    let order: Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    let i: u64 = 1
+    while i < order.len() {
+        let j = i
+        while j > 0 && items[order[j - 1]].0 > items[order[j]].0 {
+            let tmp = order[j]
+            order[j] = order[j - 1]
+            order[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    let o = std.bytes.Bytes.with_capacity(256)
+    let first = true
+    for k in order {
+        if !first { o.push_str(",") }
+        first = false
+        o.push_str(items[k].1)
+    }
+    "{\"data\":[${o.to_str() ?? ""}]}"
+}
+
+/// The ledger transactions that belong to one payment (their memo names it).
+pub fn payment_ledger_json(h: events.Hub, p: providers.Payment) -> str {
+    let l = events.Hub.ledger(h)
+    let n = ledger.Ledger.tx_count(l)
+    let items: Vec<str> = []
+    let id: u64 = 1
+    while id <= n {
+        match try { ledger.Ledger.get_transaction(l, id)? } {
+            .Ok(tx) => {
+                if tx.memo.contains(p.id) {
+                    let es: Vec<str> = []
+                    for e in tx.entries {
+                        let code = match try { ledger.Ledger.get_account(l, e.account)? } {
+                            .Ok(a) => a.code.clone()
+                            .Err(_) => "?"
+                        }
+                        es.push("{\"account\":${q(code)},\"amount\":${e.amount}}")
+                    }
+                    let o = std.bytes.Bytes.with_capacity(64)
+                    let first = true
+                    for x in es {
+                        if !first { o.push_str(",") }
+                        first = false
+                        o.push_str(x)
+                    }
+                    items.push("{\"id\":${tx.id},\"at\":${tx.at},\"memo\":${q(tx.memo)},\"entries\":[${o.to_str() ?? ""}]}")
+                }
+            }
+            .Err(_) => ()
+        }
+        id += 1
+    }
+    page_json(items, false, .None)
+}
+
+/// Ledger transactions, newest first, optionally only those touching one account or naming one payment.
+/// `before` is the id of the last transaction already seen (0 = start at the newest).
+pub fn txs_page(h: events.Hub, filter: str, before: i64, limit: u64) -> str {
+    let fp = std.text.split(filter, "|")
+    let account = parse_u(fp[0].clone()) ?? 0
+    let payment = if fp.len() > 1 { fp[1].clone() } else { "" }
+    let l = events.Hub.ledger(h)
+    let n = ledger.Ledger.tx_count(l)
+    let id = if before > 0 && before.to_u64() <= n { before.to_u64() - 1 } else { n }
+    let items: Vec<str> = []
+    let last = before
+    let more = false
+    while id >= 1 {
+        match try { ledger.Ledger.get_transaction(l, id)? } {
+            .Ok(tx) => {
+                let touches = account == 0
+                for e in tx.entries { if e.account == account { touches = true } }
+                if touches && (payment == "" || tx.memo.contains(payment)) {
+                    if items.len() >= limit { more = true; break }
+                    let es: Vec<str> = []
+                    for e in tx.entries {
+                        let code = match try { ledger.Ledger.get_account(l, e.account)? } {
+                            .Ok(a) => a.code.clone()
+                            .Err(_) => "?"
+                        }
+                        es.push("{\"account_id\":${e.account},\"account\":${q(code)},\"amount\":${e.amount}}")
+                    }
+                    let o = std.bytes.Bytes.with_capacity(64)
+                    let first = true
+                    for x in es {
+                        if !first { o.push_str(",") }
+                        first = false
+                        o.push_str(x)
+                    }
+                    let rev = match try { ledger.Ledger.reversed_by(l, tx.id)? } {
+                        .Ok(r) => r is .Some(_)
+                        .Err(_) => false
+                    }
+                    items.push("{\"id\":${tx.id},\"object\":\"transaction\",\"memo\":${q(tx.memo)},\"at\":${tx.at},\"reversed\":${if rev { "true" } else { "false" }},\"is_reversal\":${if tx.reverses is .Some(_) { "true" } else { "false" }},\"entries\":[${o.to_str() ?? ""}]}")
+                    last = tx.id.to_i64()
+                }
+            }
+            .Err(_) => ()
+        }
+        id -= 1
+    }
+    page_json(items, more, if more { .Some(cursor_make("txs:${filter}", last)) } else { .None })
 }

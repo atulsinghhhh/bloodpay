@@ -30,8 +30,10 @@ priv fn setup(path: str) -> events.Hub needs { std.sys.Fs } fails { events.HubEr
 
 priv fn prepare(mut h: events.Hub) -> () needs { std.sys.Fs } fails { events.HubError } {
     for cur in [money.Currency.INR, money.Currency.USD] {
-        for a in payments.accounts_for("sim", cur) {
-            events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+        for prov in ["sim", "stripe", "razorpay"] {
+            for a in payments.accounts_for(prov, cur) {
+                events.Hub.open_account(mut h, "open-${a.code}", a.code, a.currency, a.normal, a.no_negative, 1)?
+            }
         }
     }
     events.Hub.exec(mut h, [
@@ -42,15 +44,15 @@ priv fn prepare(mut h: events.Hub) -> () needs { std.sys.Fs } fails { events.Hub
     ].to_vec())?
 }
 
-priv fn call_at(now: u64, name: str, params: Vec<str>, query: str, body: str, key: str, idem: str) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn call_at(now: u64, name: str, params: Vec<str>, query: str, body: str, key: str, idem: str) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     handle_ctx(Ctx { route: route_id(name), params: params.clone(), query: query.clone(), body: std.bytes.of_str(body), authorization: if key == "" { "" } else { "Bearer ${key}" }, idem_key: idem.clone(), content_type: "application/json", host: "127.0.0.1:8787", request_id: 7, signature: "" }, Settings.standard(), now)
 }
 
-priv fn get(name: str, params: Vec<str>, query: str, key: str) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn get(name: str, params: Vec<str>, query: str, key: str) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     call_at(T0 + 10, name, params, query, "", key, "")
 }
 
-priv fn post(name: str, params: Vec<str>, body: str, key: str, idem: str) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn post(name: str, params: Vec<str>, body: str, key: str, idem: str) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     call_at(T0 + 10, name, params, "", body, key, idem)
 }
 
@@ -69,7 +71,7 @@ priv fn jf(r: Resp, key: str) -> str {
 
 // ── authentication ───────────────────────────────────────────────────────────
 
-priv fn auth_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn auth_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     assert get("payments.list", np(), "", "").status == 401
     assert get("payments.list", np(), "", "bp_test_wrongwrongwrongwrongwrong").status == 401
     let live = get("payments.list", np(), "", "sk_live_abcdefghijklmnop")
@@ -99,7 +101,7 @@ priv fn auth_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
 
 priv fn t_auth(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(1) } {
+    provide { Lane.Hub(move h), sim.Worlds.Memory(1), Ext.None } {
         auth_body()
     }
 }
@@ -120,14 +122,14 @@ test "api: keys authenticate, scopes are enforced, live keys are refused, revoke
 
 // ── payments, idempotency, the whole life of a payment ───────────────────────
 
-priv fn pump(now: u64) -> u64 needs { Lane, sim.Worlds } {
+priv fn pump(now: u64) -> u64 needs { Lane, sim.Worlds, Ext } {
     match try { sim_pump(now)? } {
         .Ok(n) => n
         .Err(_) => 9999
     }
 }
 
-priv fn flow_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
+priv fn flow_body() -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     // missing idempotency key, bad bodies
     assert post("payments.create", np(), "{\"amount\":1000}", WRITER, "").status == 400
     assert post("payments.create", np(), "{\"amount\":1000}", WRITER, "").body.contains("idempotency_key_required")
@@ -179,7 +181,7 @@ priv fn flow_body() -> () needs { Lane, sim.Worlds, std.sys.Random } {
 
 priv fn t_flow(path: str) -> () needs { std.sys.Fs, std.sys.Random } fails { events.HubError } {
     let h = setup(path)?
-    provide { Lane.Hub(move h), sim.Worlds.Memory(2) } {
+    provide { Lane.Hub(move h), sim.Worlds.Memory(2), Ext.None } {
         flow_body()
     }
 }

@@ -18,6 +18,8 @@ Package {
         Dep { name: "upi", source: .Path { path: "../../pkg/upi" }, caps: [] }
         Dep { name: "qr", source: .Path { path: "../../pkg/qr" }, caps: [] }
         Dep { name: "provider_http", source: .Path { path: "../../pkg/provider_http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "provider_stripe", source: .Path { path: "../../pkg/provider_stripe" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "provider_razorpay", source: .Path { path: "../../pkg/provider_razorpay" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "crypto", source: .Blood, caps: [] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

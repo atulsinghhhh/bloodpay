@@ -1,0 +1,172 @@
+namespace server
+
+// Demo mode: realistic sample data spread over the past 30 days, made by running REAL simulator scenarios through
+// the REAL API handlers (with a past clock), so every number the dashboard shows is real data from this ledger.
+// Used only by `bloodpay demo`, on its own database file.
+
+@derive(Copy)
+priv struct Rng { s: u64 }
+
+priv struct DemoProduct { id: str, name: str, desc: str, price: i64, art: str }
+
+priv fn Rng.next(mut r: Rng) -> u64 {
+    r.s = std.rand.splitmix_word(r.s, 7)
+    r.s
+}
+priv fn Rng.below(mut r: Rng, n: u64) -> u64 { Rng.next(mut r) % n }
+
+priv fn dcall(now: u64, name: str, params: Vec<str>, body: str, key: str, idem: str) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    handle_ctx(Ctx { route: route_index(name), params: params.clone(), query: "", body: std.bytes.of_str(body), authorization: "Bearer ${key}", idem_key: idem.clone(), content_type: "application/json", host: "127.0.0.1", request_id: 1, signature: "" }, Settings.standard(), now)
+}
+
+priv fn route_index(name: str) -> u32 {
+    let t = route_table()
+    for i in 0..t.len() { if t[i].name == name && !t[i].ui { return (i + 1).to_u32() } }
+    0
+}
+
+priv fn demo_scenario(s: str) -> () needs { sim.Worlds } {
+    let sc = if s == "decline" { sim.Scenario.Decline } else if s == "insufficient" { sim.Scenario.InsufficientFunds } else if s == "late" { sim.Scenario.LateSuccess { fail_after: 2 * sim.SECOND, success_after: 6 * sim.SECOND } } else { sim.Scenario.Success }
+    let _r = try { sim.Worlds.exec("sim", sim.Cmd.Script { s: sc })? }
+}
+
+priv fn names() -> Vec<str> {
+    ["Aarav Mehta", "Diya Sharma", "Kabir Singh", "Ananya Iyer", "Rohan Gupta", "Ishita Nair", "Vihaan Patel", "Meera Reddy", "Arjun Khanna", "Saanvi Joshi", "Dev Malhotra", "Kavya Menon", "Aditya Rao", "Tara Bose", "Nikhil Verma", "Riya Kapoor", "Yash Agarwal", "Neha Pillai", "Karan Bhatia", "Pooja Desai", "Manav Chopra", "Zoya Khan", "Sameer Joshi", "Lakshmi Iyer"].to_vec()
+}
+
+/// Admin key, one-time sign-in token, products and (on a fresh file) 30 days of payments. Returns the sign-in token.
+pub fn demo_setup(fresh: bool, now: u64) -> str needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
+    let made = new_key_text() ?? fail err_internal()
+    lane(Cmd.Exec { stmts: [key_insert(made, "admin", "demo", "acct_demo", now)].to_vec() })?
+    let key = made.token.clone()
+    if fresh { demo_seed(key, now)? }
+    login_token_new(made.id, now)?
+}
+
+priv fn demo_seed(key: str, now: u64) -> () needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
+    let products: Vec<DemoProduct> = [
+        DemoProduct { id: "bowl-01", name: "Handmade ceramic bowl", desc: "Hand-thrown stoneware, 18 cm", price: 129900, art: "bowl" }
+        DemoProduct { id: "cup-set", name: "Terracotta cup set", desc: "Set of four, unglazed outside", price: 89900, art: "cup" }
+        DemoProduct { id: "vase-01", name: "Glazed floor vase", desc: "Deep red glaze, 40 cm", price: 245000, art: "vase" }
+        DemoProduct { id: "plate-01", name: "Serving plate", desc: "Wide rim, dishwasher safe", price: 115000, art: "plate" }
+        DemoProduct { id: "lamp-01", name: "Clay table lamp", desc: "Linen shade included", price: 320000, art: "lamp" }
+        DemoProduct { id: "tray-01", name: "Wooden serving tray", desc: "Sheesham wood, 40 x 25 cm", price: 79900, art: "tray" }
+    ].to_vec()
+    for p in products {
+        let r = dcall(now, "shop.product_create", [], "{\"id\":${q(p.id)},\"name\":${q(p.name)},\"description\":${q(p.desc)},\"price\":${p.price},\"currency\":\"INR\",\"art\":${q(p.art)}}", key, "")
+        if r.status != 201 { fail ApiError.new(500, "internal", "seeding the shop failed: ${r.body}") }
+    }
+    let rng = Rng { s: 20261230 }
+    let who = names()
+    let start = (now / 86400 - 29) * 86400
+    let methods = ["upi", "card", "netbanking", "wallet"].to_vec()
+    let n_paid: u64 = 0
+    for day in 0..30 {
+        // busier towards the end of the month, with a weekly rhythm
+        let count = 4 + Rng.below(mut rng, 5) + day / 4 + (if day % 7 == 5 || day % 7 == 6 { 3 } else { 0 })
+        for k in 0..count {
+            let t = start + day * 86400 + 9 * 3600 + k * (36000 / count) + Rng.below(mut rng, 900)
+            if t + 600 > now { continue }
+            let roll = Rng.below(mut rng, 100)
+            let sc = if roll < 8 { "decline" } else if roll < 11 { "insufficient" } else if roll < 14 { "late" } else { "success" }
+            let amount = ((500 + Rng.below(mut rng, 5500)) * 100 / 50 * 50).to_i64()
+            let nm = who[Rng.below(mut rng, who.len())].clone()
+            let mail = "${nm.lower().replace(" ", ".")}@example.com"
+            let method = methods[Rng.below(mut rng, methods.len())].clone()
+            let reference = "ORD-${1000 + n_paid}"
+            n_paid += 1
+            let via_shop = Rng.below(mut rng, 100) < 30 && sc == "success"
+            let r = if via_shop {
+                let pr = products[Rng.below(mut rng, products.len())].clone()
+                let qn = 1 + Rng.below(mut rng, 2)
+                dcall(t, "shop.order_create", [], "{\"items\":[{\"id\":${q(pr.id)},\"qty\":${qn}}],\"outcome\":\"success\",\"method\":\"upi\",\"customer_name\":${q(nm)},\"customer_email\":${q(mail)}}", key, "seed-${day}-${k}")
+            } else {
+                // a scripted scenario is consumed by exactly one payment (a shop order scripts its own)
+                demo_scenario(sc)
+                dcall(t, "payments.create", [], "{\"amount\":${amount},\"reference\":${q(reference)},\"method\":${q(method)},\"customer_name\":${q(nm)},\"customer_email\":${q(mail)},\"description\":\"Mitti Studio order\"}", key, "seed-${day}-${k}")
+            }
+            // the provider's webhooks arrive a few seconds later
+            let _a = try { sim_pump(t + 4)? }
+            let _b = try { sim_pump(t + 8)? }
+            // some captured payments are refunded (part or all) later the same or the next day
+            let pid = jf_text(r.body, "id")
+            if pid != "" && sc == "success" && Rng.below(mut rng, 100) < 11 {
+                let g = dcall(t + 3600, "payments.get", [pid.clone()], "", key, "")
+                let cap = jf_int(g.body, "captured")
+                if cap > 0 {
+                    let part = if Rng.below(mut rng, 100) < 55 { cap * 4 / 10 / 100 * 100 } else { cap }
+                    let rt = t + 3600 + Rng.below(mut rng, 7200)
+                    let _r = dcall(rt, "refunds.create", [pid.clone()], "{\"amount\":${if part < 100 { cap } else { part }}}", key, "seed-r-${day}-${k}")
+                    // the provider's confirmation arrives AFTER the request, so the timeline reads in order
+                    let _c = try { sim_pump(rt + 4)? }
+                    let _d = try { sim_pump(rt + 8)? }
+                }
+            }
+            // a couple of disputes lost, one in each of three weeks
+            if pid != "" && sc == "success" && (day == 9 || day == 17 || day == 24) && k == 2 {
+                let _p = try { sim_pump(t + 20)? }
+                let d = dcall(t + 86400, "sim.disputes", [], "{\"payment_id\":${q(pid)},\"amount\":${amount / 5}}", key, "")
+                let did = jf_text(d.body, "dispute_id")
+                if did != "" { let _x = dcall(t + 90000, "sim.dispute_resolve", [did], "{\"won\":false}", key, "") }
+                let _y = try { sim_pump(t + 90100)? }
+            }
+        }
+    }
+    demo_scenario("success")
+    // an outgoing webhook endpoint whose receiver always answers 500: its messages are retried with backoff and end up
+    // as dead letters (the real delivery rules are applied to those answers)
+    let ep = dcall(now, "endpoints.create", [], "{\"id\":\"demo-receiver\",\"url\":\"https://hooks.example.com/demo\",\"secret\":\"whsec_demo_0123456789abcdef\"}", key, "")
+    if ep.status == 201 {
+        for k in 0..3 {
+            demo_scenario("success")
+            let _p = dcall(now - 9 * 86400 + k * 300, "payments.create", [], "{\"amount\":${(150000 + k * 25000)},\"reference\":\"ORD-HOOK-${k}\",\"method\":\"upi\",\"customer_name\":\"Webhook Example\",\"customer_email\":\"hooks@example.com\"}", key, "seed-hook-${k}")
+            let _q = try { sim_pump(now - 9 * 86400 + 10 + k * 300)? }
+        }
+        for round in 0..6 {
+            let at = now - 9 * 86400 + 1000 + round * 100000
+            match try { lane(Cmd.DeliveryPlan { now: at, limit: 100 })? } {
+                .Ok(o) => match o {
+                    .Jobs { v } => {
+                        let outs: Vec<events.DeliveryOutcome> = []
+                        for j in v { outs.push(events.DeliveryOutcome { job: j.clone(), sent: true, status: 500, error: "" }) }
+                        let _r = try { lane(Cmd.DeliveryRecord { outcomes: outs, now: at })? }
+                    }
+                    _ => ()
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    // switch the endpoint off: the demo must never send anything to the network after this point
+    let _off = dcall(now, "endpoints.disable", ["demo-receiver"], "", key, "")
+    // a webhook that arrives AGAIN with a different body: the second one is flagged for review, not applied
+    let _ = flagged_replay(key, now)
+}
+
+priv fn jf_text(body: str, key: str) -> str { json_text(body, key) }
+priv fn jf_int(body: str, key: str) -> i64 {
+    match try { provider_http.json_object(std.bytes.of_str(body).view_of(), false)? } {
+        .Ok(o) => match try { provider_http.ji64(o, key, false)? } {
+            .Ok(v) => v ?? 0
+            .Err(_) => 0
+        }
+        .Err(_) => 0
+    }
+}
+
+/// Send a webhook, then the same event id with a different body: a real review is opened.
+priv fn flagged_replay(key: str, now: u64) -> u64 needs { Lane, sim.Worlds, Ext, std.sys.Random } {
+    let _r = dcall(now - 600, "payments.create", [], "{\"amount\":24900,\"reference\":\"ORD-DEMO-REVIEW\",\"customer_name\":\"Review Example\",\"customer_email\":\"review@example.com\"}", key, "seed-review")
+    let hooks = match try { sim.poll("sim")? } {
+        .Ok(h) => h.clone()
+        .Err(_) => []
+    }
+    if hooks.len() == 0 { return 0 }
+    let hk = hooks[0].clone()
+    let ctx = Ctx { route: route_index("webhooks.sim"), params: [], query: "", body: std.bytes.of_str(hk.body), authorization: "", idem_key: "", content_type: "application/json", host: "127.0.0.1", request_id: 1, signature: hk.signature.clone() }
+    handle_ctx(ctx, Settings.standard(), now - 590)
+    let changed = Ctx { route: route_index("webhooks.sim"), params: [], query: "", body: std.bytes.of_str(hk.body.replace("24900", "99999")), authorization: "", idem_key: "", content_type: "application/json", host: "127.0.0.1", request_id: 2, signature: hk.signature.clone() }
+    handle_ctx(changed, Settings.standard(), now - 580)
+    for h in hooks { if h.body != hk.body { let _x = try { ingest("sim", sim_headers(h.signature), std.bytes.of_str(h.body), now - 570)? } } }
+    1
+}

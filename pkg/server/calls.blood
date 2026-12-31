@@ -4,40 +4,40 @@ namespace server
 // (the Stripe and Razorpay clients stay verified-offline-only until you set test keys, and are not
 // reachable from the API yet). Every call here is made WITHOUT the lane lock.
 
-pub fn provider_ok(name: str) -> bool { name == "sim" }
+pub fn provider_ok(name: str) -> bool needs { Ext } { name == "sim" || Ext.enabled(name) }
 
 priv fn not_configured(name: str) -> providers.ProviderError {
     providers.ProviderError.new(.Unsupported, .NothingCreated, "provider_not_configured", "provider ${name} is not configured on this server")
 }
 
-pub fn p_create(provider: str, key: str, req: providers.CreateRequest) -> Result<providers.Payment, providers.ProviderError> needs { sim.Worlds } {
+pub fn p_create(provider: str, key: str, req: providers.CreateRequest) -> Result<providers.Payment, providers.ProviderError> needs { sim.Worlds, Ext } {
     if provider == "sim" { return provide { sim.Sim("sim") } { try { providers.Provider.create_payment(key, req)? } } }
-    Result.Err(not_configured(provider))
+    try { Ext.create_payment(provider, key, req)? }
 }
 
-pub fn p_get(provider: str, id: str) -> Result<providers.Payment, providers.ProviderError> needs { sim.Worlds } {
+pub fn p_get(provider: str, id: str) -> Result<providers.Payment, providers.ProviderError> needs { sim.Worlds, Ext } {
     if provider == "sim" { return provide { sim.Sim("sim") } { try { providers.Provider.get_payment(id)? } } }
-    Result.Err(not_configured(provider))
+    try { Ext.get_payment(provider, id)? }
 }
 
-pub fn p_find(provider: str, reference: str) -> Result<providers.Lookup, providers.ProviderError> needs { sim.Worlds } {
+pub fn p_find(provider: str, reference: str) -> Result<providers.Lookup, providers.ProviderError> needs { sim.Worlds, Ext } {
     if provider == "sim" { return provide { sim.Sim("sim") } { try { providers.Provider.find_payment(reference)? } } }
-    Result.Err(not_configured(provider))
+    try { Ext.find_payment(provider, reference)? }
 }
 
-pub fn p_capture(provider: str, key: str, id: str, amount: i64) -> Result<providers.Payment, providers.ProviderError> needs { sim.Worlds } {
+pub fn p_capture(provider: str, key: str, id: str, amount: i64) -> Result<providers.Payment, providers.ProviderError> needs { sim.Worlds, Ext } {
     if provider == "sim" { return provide { sim.Sim("sim") } { try { providers.Provider.capture(key, id, amount)? } } }
-    Result.Err(not_configured(provider))
+    try { Ext.capture(provider, key, id, amount)? }
 }
 
-pub fn p_cancel(provider: str, key: str, id: str) -> Result<providers.Payment, providers.ProviderError> needs { sim.Worlds } {
+pub fn p_cancel(provider: str, key: str, id: str) -> Result<providers.Payment, providers.ProviderError> needs { sim.Worlds, Ext } {
     if provider == "sim" { return provide { sim.Sim("sim") } { try { providers.Provider.cancel(key, id)? } } }
-    Result.Err(not_configured(provider))
+    try { Ext.cancel(provider, key, id)? }
 }
 
-pub fn p_refund(provider: str, key: str, id: str, req: providers.RefundRequest) -> Result<providers.Refund, providers.ProviderError> needs { sim.Worlds } {
+pub fn p_refund(provider: str, key: str, id: str, req: providers.RefundRequest) -> Result<providers.Refund, providers.ProviderError> needs { sim.Worlds, Ext } {
     if provider == "sim" { return provide { sim.Sim("sim") } { try { providers.Provider.refund(key, id, req)? } } }
-    Result.Err(not_configured(provider))
+    try { Ext.refund(provider, key, id, req)? }
 }
 
 pub fn p_checkout(provider: str, key: str, req: providers.CheckoutRequest) -> Result<providers.Checkout, providers.ProviderError> needs { sim.Worlds } {
@@ -45,11 +45,12 @@ pub fn p_checkout(provider: str, key: str, req: providers.CheckoutRequest) -> Re
     Result.Err(not_configured(provider))
 }
 
-pub fn p_caps(provider: str) -> providers.Capabilities needs { sim.Worlds } {
-    provide { sim.Sim("sim") } { providers.Provider.capabilities() }
+pub fn p_caps(provider: str) -> providers.Capabilities needs { sim.Worlds, Ext } {
+    if provider == "sim" { return provide { sim.Sim("sim") } { providers.Provider.capabilities() } }
+    Ext.capabilities(provider)
 }
 
-pub fn p_parse(provider: str, req: providers.WebhookRequest) -> Result<providers.Parsed, providers.ProviderError> needs { sim.Worlds } {
+pub fn p_parse(provider: str, req: providers.WebhookRequest) -> Result<providers.Parsed, providers.ProviderError> needs { sim.Worlds, Ext } {
     if provider == "sim" { return provide { sim.Sim("sim") } { try { providers.Provider.parse_webhook(req)? } } }
-    Result.Err(not_configured(provider))
+    try { Ext.parse_webhook(provider, req)? }
 }

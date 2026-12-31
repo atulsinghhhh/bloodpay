@@ -11,3 +11,10 @@
 *.key
 
 /docs
+
+# demo and local databases
+bloodpay-demo.db*
+*.db
+*.db-shm
+*.db-wal
+*.sim

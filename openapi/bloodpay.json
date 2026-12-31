@@ -1,3126 +1,3964 @@
 {
- "openapi": "3.0.3",
- "info": {
-  "title": "BloodPay local API",
-  "version": "0.1.0",
-  "description": "TEST MODE ONLY. Money is always an integer in minor units plus an ISO currency; a decimal amount is refused. Binds to 127.0.0.1."
- },
- "servers": [
-  {
-   "url": "http://127.0.0.1:8787"
+  "openapi": "3.0.3",
+  "info": {
+    "title": "BloodPay local API",
+    "version": "0.1.0",
+    "description": "TEST MODE ONLY. Money is always an integer in minor units plus an ISO currency; a decimal amount is refused. Binds to 127.0.0.1."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787"
+    }
+  ],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "summary": "Liveness: the process is up.",
+        "x-route": "GET /healthz",
+        "tags": [
+          "healthz"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "operationId": "readyz",
+        "summary": "Readiness: the ledger is open and healthy.",
+        "x-route": "GET /readyz",
+        "tags": [
+          "readyz"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/openapi.json": {
+      "get": {
+        "operationId": "openapi",
+        "summary": "This document.",
+        "x-route": "GET /v1/openapi.json",
+        "tags": [
+          "openapi"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payments": {
+      "post": {
+        "operationId": "payments.create",
+        "summary": "Create a payment (test mode). The intent is saved before the provider is called. 202 means the outcome is unknown and recovery will finish it.",
+        "x-route": "POST /v1/payments",
+        "tags": [
+          "payments"
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            },
+            "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePayment"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The provider's answer is unknown (timeout). The call is saved and recovery finishes it; the body shows outcome=unknown.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "The provider declined.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "invalid_state, reference_in_use or request_in_progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid, or idempotency_key_reused, or refund_exceeds_captured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "payments.list",
+        "summary": "List payments, newest last. Filter with ?state=.",
+        "x-route": "GET /v1/payments",
+        "tags": [
+          "payments"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payments/{id}": {
+      "get": {
+        "operationId": "payments.get",
+        "summary": "One payment.",
+        "x-route": "GET /v1/payments/{id}",
+        "tags": [
+          "payments"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payments/{id}/capture": {
+      "post": {
+        "operationId": "payments.capture",
+        "summary": "Capture an authorized payment (default: the authorized amount).",
+        "x-route": "POST /v1/payments/{id}/capture",
+        "tags": [
+          "payments"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            },
+            "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The provider's answer is unknown (timeout). The call is saved and recovery finishes it; the body shows outcome=unknown.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "The provider declined.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "invalid_state, reference_in_use or request_in_progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid, or idempotency_key_reused, or refund_exceeds_captured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payments/{id}/cancel": {
+      "post": {
+        "operationId": "payments.cancel",
+        "summary": "Cancel an uncaptured payment.",
+        "x-route": "POST /v1/payments/{id}/cancel",
+        "tags": [
+          "payments"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            },
+            "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The provider's answer is unknown (timeout). The call is saved and recovery finishes it; the body shows outcome=unknown.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "The provider declined.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "invalid_state, reference_in_use or request_in_progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid, or idempotency_key_reused, or refund_exceeds_captured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payments/{id}/refunds": {
+      "post": {
+        "operationId": "refunds.create",
+        "summary": "Refund part or all of what is still refundable. The amount is reserved at once, so refunds can never exceed what was captured.",
+        "x-route": "POST /v1/payments/{id}/refunds",
+        "tags": [
+          "refunds"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            },
+            "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRefund"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refund"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "The provider's answer is unknown (timeout). The call is saved and recovery finishes it; the body shows outcome=unknown.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Payment"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "The provider declined.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "invalid_state, reference_in_use or request_in_progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid, or idempotency_key_reused, or refund_exceeds_captured.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "refunds.list",
+        "summary": "Refunds of one payment.",
+        "x-route": "GET /v1/payments/{id}/refunds",
+        "tags": [
+          "refunds"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/refunds/{id}": {
+      "get": {
+        "operationId": "refunds.get",
+        "summary": "One refund.",
+        "x-route": "GET /v1/refunds/{id}",
+        "tags": [
+          "refunds"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Refund"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/summary": {
+      "get": {
+        "operationId": "summary",
+        "summary": "Revenue, refunds, success rate and open work for the dashboard overview.",
+        "x-route": "GET /v1/summary",
+        "tags": [
+          "summary"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/accounts": {
+      "get": {
+        "operationId": "ledger.accounts",
+        "summary": "Ledger accounts and balances.",
+        "x-route": "GET /v1/ledger/accounts",
+        "tags": [
+          "ledger"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/accounts/{id}/entries": {
+      "get": {
+        "operationId": "ledger.entries",
+        "summary": "Entries of one account.",
+        "x-route": "GET /v1/ledger/accounts/{id}/entries",
+        "tags": [
+          "ledger"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/transactions/{id}": {
+      "get": {
+        "operationId": "ledger.tx",
+        "summary": "One ledger transaction.",
+        "x-route": "GET /v1/ledger/transactions/{id}",
+        "tags": [
+          "ledger"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/trial-balance": {
+      "get": {
+        "operationId": "ledger.trial_balance",
+        "summary": "Every balance, and per currency the sum (always 0).",
+        "x-route": "GET /v1/ledger/trial-balance",
+        "tags": [
+          "ledger"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/audit": {
+      "post": {
+        "operationId": "ledger.audit",
+        "summary": "Read the whole journal back from disk and check every rule. Expensive: at most one per 30 seconds (429).",
+        "x-route": "POST /v1/ledger/audit",
+        "tags": [
+          "ledger"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too soon after the last audit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events": {
+      "get": {
+        "operationId": "events.list",
+        "summary": "Inbound provider events as saved. Filter with ?status=.",
+        "x-route": "GET /v1/events",
+        "tags": [
+          "events"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events/{id}": {
+      "get": {
+        "operationId": "events.get",
+        "summary": "One saved inbound event.",
+        "x-route": "GET /v1/events/{id}",
+        "tags": [
+          "events"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/events/{id}/requeue": {
+      "post": {
+        "operationId": "events.requeue",
+        "summary": "Try a stuck or ignored event again.",
+        "x-route": "POST /v1/events/{id}/requeue",
+        "tags": [
+          "events"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/reviews": {
+      "get": {
+        "operationId": "reviews.list",
+        "summary": "Things a person must look at. ?state=open|resolved|all.",
+        "x-route": "GET /v1/reviews",
+        "tags": [
+          "reviews"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/reviews/{id}/resolve": {
+      "post": {
+        "operationId": "reviews.resolve",
+        "summary": "Mark a review as dealt with; say what you did.",
+        "x-route": "POST /v1/reviews/{id}/resolve",
+        "tags": [
+          "reviews"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveReview"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/intents": {
+      "get": {
+        "operationId": "intents.list",
+        "summary": "Provider calls we started, with their state (?state=pending|stuck|done|failed|accepted|applied).",
+        "x-route": "GET /v1/intents",
+        "tags": [
+          "intents"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/intents/{id}/settle": {
+      "post": {
+        "operationId": "intents.settle",
+        "summary": "Say how a stuck call ended (done or failed).",
+        "x-route": "POST /v1/intents/{id}/settle",
+        "tags": [
+          "intents"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SettleIntent"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/endpoints": {
+      "get": {
+        "operationId": "endpoints.list",
+        "summary": "Outgoing webhook endpoints (secrets are never shown).",
+        "x-route": "GET /v1/endpoints",
+        "tags": [
+          "endpoints"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "endpoints.create",
+        "summary": "Register an outgoing webhook endpoint. Internal addresses are refused.",
+        "x-route": "POST /v1/endpoints",
+        "tags": [
+          "endpoints"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEndpoint"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/endpoints/{id}/enable": {
+      "post": {
+        "operationId": "endpoints.enable",
+        "summary": "Enable an endpoint.",
+        "x-route": "POST /v1/endpoints/{id}/enable",
+        "tags": [
+          "endpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/endpoints/{id}/disable": {
+      "post": {
+        "operationId": "endpoints.disable",
+        "summary": "Disable an endpoint.",
+        "x-route": "POST /v1/endpoints/{id}/disable",
+        "tags": [
+          "endpoints"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/outbox": {
+      "get": {
+        "operationId": "outbox.list",
+        "summary": "Outgoing webhook messages. ?state=pending|delivered|dead.",
+        "x-route": "GET /v1/outbox",
+        "tags": [
+          "outbox"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dead-letters": {
+      "get": {
+        "operationId": "dead_letters.list",
+        "summary": "Outgoing messages that could not be delivered.",
+        "x-route": "GET /v1/dead-letters",
+        "tags": [
+          "dead-letters"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/dead-letters/{event_id}/replay": {
+      "post": {
+        "operationId": "dead_letters.replay",
+        "summary": "Send a dead or delivered message again with the same event id.",
+        "x-route": "POST /v1/dead-letters/{event_id}/replay",
+        "tags": [
+          "dead-letters"
+        ],
+        "parameters": [
+          {
+            "name": "event_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/jobs": {
+      "get": {
+        "operationId": "jobs",
+        "summary": "Last run of each background job.",
+        "x-route": "GET /v1/jobs",
+        "tags": [
+          "jobs"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/keys": {
+      "get": {
+        "operationId": "keys.list",
+        "summary": "API keys (hashes are never shown).",
+        "x-route": "GET /v1/keys",
+        "tags": [
+          "keys"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "keys.create",
+        "summary": "Create an API key; the token is shown once.",
+        "x-route": "POST /v1/keys",
+        "tags": [
+          "keys"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateKey"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/keys/{id}": {
+      "delete": {
+        "operationId": "keys.revoke",
+        "summary": "Revoke an API key.",
+        "x-route": "DELETE /v1/keys/{id}",
+        "tags": [
+          "keys"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/webhooks/sim": {
+      "post": {
+        "operationId": "webhooks.sim",
+        "summary": "Inbound webhook from the simulator (signature header instead of an API key).",
+        "x-route": "POST /webhooks/sim",
+        "tags": [
+          "webhooks"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The signature or body could not be verified.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/webhooks/stripe": {
+      "post": {
+        "operationId": "webhooks.stripe",
+        "summary": "Inbound Stripe test-mode webhook (Stripe-Signature header instead of an API key). Only when a Stripe test key is set.",
+        "x-route": "POST /webhooks/stripe",
+        "tags": [
+          "webhooks"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The signature or body could not be verified.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/webhooks/razorpay": {
+      "post": {
+        "operationId": "webhooks.razorpay",
+        "summary": "Inbound Razorpay test-mode webhook (X-Razorpay-Signature and X-Razorpay-Event-Id headers instead of an API key). Only when a Razorpay test key is set.",
+        "x-route": "POST /webhooks/razorpay",
+        "tags": [
+          "webhooks"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The signature or body could not be verified.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sim/scenarios": {
+      "post": {
+        "operationId": "sim.scenarios",
+        "summary": "Set what happens to the NEXT payment (simulator only).",
+        "x-route": "POST /v1/sim/scenarios",
+        "tags": [
+          "sim"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimScenario"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sim/advance": {
+      "post": {
+        "operationId": "sim.advance",
+        "summary": "Move the simulator's clock.",
+        "x-route": "POST /v1/sim/advance",
+        "tags": [
+          "sim"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimAdvance"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sim/mix": {
+      "post": {
+        "operationId": "sim.mix",
+        "summary": "Random failure mix in whole percent.",
+        "x-route": "POST /v1/sim/mix",
+        "tags": [
+          "sim"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimMix"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sim/disputes": {
+      "post": {
+        "operationId": "sim.disputes",
+        "summary": "Open a dispute on a payment.",
+        "x-route": "POST /v1/sim/disputes",
+        "tags": [
+          "sim"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimDispute"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sim/disputes/{id}/resolve": {
+      "post": {
+        "operationId": "sim.dispute_resolve",
+        "summary": "Resolve a dispute (won or lost).",
+        "x-route": "POST /v1/sim/disputes/{id}/resolve",
+        "tags": [
+          "sim"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SimResolve"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sim/deliver": {
+      "post": {
+        "operationId": "sim.deliver",
+        "summary": "Push the simulator's due webhooks through the real webhook path now.",
+        "x-route": "POST /v1/sim/deliver",
+        "tags": [
+          "sim"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/summary/series": {
+      "get": {
+        "operationId": "summary.series",
+        "summary": "Revenue by day (UTC day of creation): captured, refunded, payment count and failures. ?currency= and ?days= (1 to 366).",
+        "x-route": "GET /v1/summary/series",
+        "tags": [
+          "summary"
+        ],
+        "parameters": [
+          {
+            "name": "currency",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/changes": {
+      "get": {
+        "operationId": "changes",
+        "summary": "Counters that move whenever anything happens; the dashboard polls this and refetches what changed.",
+        "x-route": "GET /v1/changes",
+        "tags": [
+          "changes"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payments/{id}/timeline": {
+      "get": {
+        "operationId": "payments.timeline",
+        "summary": "What happened to one payment, oldest first: our calls, the provider's events and the reviews.",
+        "x-route": "GET /v1/payments/{id}/timeline",
+        "tags": [
+          "payments"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/payments/{id}/ledger": {
+      "get": {
+        "operationId": "payments.ledger",
+        "summary": "The ledger transactions that belong to one payment.",
+        "x-route": "GET /v1/payments/{id}/ledger",
+        "tags": [
+          "payments"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shop/products": {
+      "get": {
+        "operationId": "shop.products",
+        "summary": "The demo shop's products. Prices come from here, never from the browser.",
+        "x-route": "GET /v1/shop/products",
+        "tags": [
+          "shop"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "shop.product_create",
+        "summary": "Add or replace a demo shop product (price in minor units).",
+        "x-route": "POST /v1/shop/products",
+        "tags": [
+          "shop"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "admin",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ShopProduct"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shop/orders": {
+      "get": {
+        "operationId": "shop.orders",
+        "summary": "Recent demo shop orders; each status comes from the payment's confirmed state.",
+        "x-route": "GET /v1/shop/orders",
+        "tags": [
+          "shop"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "shop.order_create",
+        "summary": "Create an order. Only product ids and quantities are read; the server prices the cart. outcome picks what the simulator does: success, failure or pending.",
+        "x-route": "POST /v1/shop/orders",
+        "tags": [
+          "shop"
+        ],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 255
+            },
+            "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "write",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOrder"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad JSON or missing Idempotency-Key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The request is not valid.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "The (simulated) payment was declined: the order is failed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Outcome unknown; recovery finishes it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shop/orders/{id}": {
+      "get": {
+        "operationId": "shop.order_get",
+        "summary": "One order: status is created, pending, paid or failed, derived from the payment, never from the browser.",
+        "x-route": "GET /v1/shop/orders/{id}",
+        "tags": [
+          "shop"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/ledger/transactions": {
+      "get": {
+        "operationId": "ledger.txs",
+        "summary": "Journal: transactions, newest first. Optional account or payment filter.",
+        "x-route": "GET /v1/ledger/transactions",
+        "tags": [
+          "ledger"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Opaque; only valid for the listing it came from."
+          },
+          {
+            "name": "account",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only transactions touching this account."
+          },
+          {
+            "name": "payment",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            },
+            "description": "Only transactions of this payment."
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-scope": "read",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or wrong API key. Live keys are never accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The key's scope is too low.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "bp_test_... keys only. Only a hash is stored."
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "unauthorized",
+                  "forbidden",
+                  "not_found",
+                  "method_not_allowed",
+                  "bad_request",
+                  "validation_failed",
+                  "payload_too_large",
+                  "unsupported_media_type",
+                  "idempotency_key_required",
+                  "idempotency_key_reused",
+                  "request_in_progress",
+                  "payment_declined",
+                  "invalid_state",
+                  "refund_exceeds_captured",
+                  "reference_in_use",
+                  "csrf_failed",
+                  "provider_unavailable",
+                  "provider_not_configured",
+                  "outcome_unknown",
+                  "rate_limited",
+                  "busy",
+                  "unavailable",
+                  "sim_only",
+                  "internal"
+                ]
+              },
+              "message": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": "string"
+              }
+            }
+          },
+          "payment_id": {
+            "type": "string",
+            "description": "Only on a declined create: the (failed) payment that was recorded."
+          }
+        }
+      },
+      "Page": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "Payment": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Ours: bpay_..."
+          },
+          "object": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "provider_id": {
+            "type": "string"
+          },
+          "reference": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "integer"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "captured": {
+            "type": "integer"
+          },
+          "refunded": {
+            "type": "integer"
+          },
+          "refundable": {
+            "type": "integer"
+          },
+          "outcome": {
+            "type": "string",
+            "description": "accepted | unknown (only on write answers)"
+          },
+          "customer_name": {
+            "type": "string"
+          },
+          "customer_email": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "create_call": {
+            "type": "string"
+          }
+        }
+      },
+      "Refund": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "bref_..."
+          },
+          "payment_id": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string"
+          }
+        }
+      },
+      "CreatePayment": {
+        "type": "object",
+        "required": [
+          "amount"
+        ],
+        "properties": {
+          "amount": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "currency": {
+            "type": "string",
+            "enum": [
+              "INR",
+              "USD"
+            ]
+          },
+          "reference": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          },
+          "auto_capture": {
+            "type": "boolean"
+          },
+          "description": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "customer_name": {
+            "type": "string"
+          },
+          "customer_email": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateRefund": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "integer"
+          },
+          "reference": {
+            "type": "string"
+          }
+        }
+      },
+      "CaptureRequest": {
+        "type": "object",
+        "properties": {
+          "amount": {
+            "type": "integer"
+          }
+        }
+      },
+      "ResolveReview": {
+        "type": "object",
+        "required": [
+          "how"
+        ],
+        "properties": {
+          "how": {
+            "type": "string"
+          }
+        }
+      },
+      "SettleIntent": {
+        "type": "object",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "done",
+              "failed"
+            ]
+          }
+        }
+      },
+      "CreateEndpoint": {
+        "type": "object",
+        "required": [
+          "id",
+          "url",
+          "secret"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "string"
+          },
+          "filter": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateKey": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "read",
+              "write",
+              "admin"
+            ]
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      },
+      "SimScenario": {
+        "type": "object",
+        "properties": {
+          "scenario": {
+            "type": "string"
+          },
+          "refund": {
+            "type": "string"
+          },
+          "delivery": {
+            "type": "string"
+          },
+          "after_seconds": {
+            "type": "integer"
+          }
+        }
+      },
+      "SimAdvance": {
+        "type": "object",
+        "properties": {
+          "seconds": {
+            "type": "integer"
+          }
+        }
+      },
+      "SimMix": {
+        "type": "object",
+        "properties": {
+          "decline": {
+            "type": "integer"
+          },
+          "insufficient": {
+            "type": "integer"
+          },
+          "timeout": {
+            "type": "integer"
+          },
+          "delayed": {
+            "type": "integer"
+          }
+        }
+      },
+      "SimDispute": {
+        "type": "object",
+        "properties": {
+          "payment_id": {
+            "type": "string"
+          },
+          "amount": {
+            "type": "integer"
+          }
+        }
+      },
+      "SimResolve": {
+        "type": "object",
+        "properties": {
+          "won": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ShopProduct": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "price"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "price": {
+            "type": "integer"
+          },
+          "currency": {
+            "type": "string"
+          },
+          "art": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateOrder": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "qty": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "success",
+              "failure",
+              "pending"
+            ]
+          },
+          "method": {
+            "type": "string"
+          },
+          "customer_name": {
+            "type": "string"
+          },
+          "customer_email": {
+            "type": "string"
+          }
+        }
+      }
+    }
   }
- ],
- "paths": {
-  "/healthz": {
-   "get": {
-    "operationId": "healthz",
-    "summary": "Liveness: the process is up.",
-    "x-route": "GET /healthz",
-    "tags": [
-     "healthz"
-    ],
-    "security": [],
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/readyz": {
-   "get": {
-    "operationId": "readyz",
-    "summary": "Readiness: the ledger is open and healthy.",
-    "x-route": "GET /readyz",
-    "tags": [
-     "readyz"
-    ],
-    "security": [],
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/openapi.json": {
-   "get": {
-    "operationId": "openapi",
-    "summary": "This document.",
-    "x-route": "GET /v1/openapi.json",
-    "tags": [
-     "openapi"
-    ],
-    "security": [],
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/payments": {
-   "post": {
-    "operationId": "payments.create",
-    "summary": "Create a payment (test mode). The intent is saved before the provider is called. 202 means the outcome is unknown and recovery will finish it.",
-    "x-route": "POST /v1/payments",
-    "tags": [
-     "payments"
-    ],
-    "parameters": [
-     {
-      "name": "Idempotency-Key",
-      "in": "header",
-      "required": true,
-      "schema": {
-       "type": "string",
-       "maxLength": 255
-      },
-      "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/CreatePayment"
-       }
-      }
-     }
-    },
-    "responses": {
-     "201": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Payment"
-        }
-       }
-      }
-     },
-     "202": {
-      "description": "The provider's answer is unknown (timeout). The call is saved and recovery finishes it; the body shows outcome=unknown.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Payment"
-        }
-       }
-      }
-     },
-     "402": {
-      "description": "The provider declined.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "409": {
-      "description": "invalid_state, reference_in_use or request_in_progress.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "422": {
-      "description": "The request is not valid, or idempotency_key_reused, or refund_exceeds_captured.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   },
-   "get": {
-    "operationId": "payments.list",
-    "summary": "List payments, newest last. Filter with ?state=.",
-    "x-route": "GET /v1/payments",
-    "tags": [
-     "payments"
-    ],
-    "parameters": [
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/payments/{id}": {
-   "get": {
-    "operationId": "payments.get",
-    "summary": "One payment.",
-    "x-route": "GET /v1/payments/{id}",
-    "tags": [
-     "payments"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Payment"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "Not found.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/payments/{id}/capture": {
-   "post": {
-    "operationId": "payments.capture",
-    "summary": "Capture an authorized payment (default: the authorized amount).",
-    "x-route": "POST /v1/payments/{id}/capture",
-    "tags": [
-     "payments"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     },
-     {
-      "name": "Idempotency-Key",
-      "in": "header",
-      "required": true,
-      "schema": {
-       "type": "string",
-       "maxLength": 255
-      },
-      "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/CaptureRequest"
-       }
-      }
-     }
-    },
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Payment"
-        }
-       }
-      }
-     },
-     "202": {
-      "description": "The provider's answer is unknown (timeout). The call is saved and recovery finishes it; the body shows outcome=unknown.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Payment"
-        }
-       }
-      }
-     },
-     "402": {
-      "description": "The provider declined.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "409": {
-      "description": "invalid_state, reference_in_use or request_in_progress.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "422": {
-      "description": "The request is not valid, or idempotency_key_reused, or refund_exceeds_captured.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/payments/{id}/cancel": {
-   "post": {
-    "operationId": "payments.cancel",
-    "summary": "Cancel an uncaptured payment.",
-    "x-route": "POST /v1/payments/{id}/cancel",
-    "tags": [
-     "payments"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     },
-     {
-      "name": "Idempotency-Key",
-      "in": "header",
-      "required": true,
-      "schema": {
-       "type": "string",
-       "maxLength": 255
-      },
-      "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Payment"
-        }
-       }
-      }
-     },
-     "202": {
-      "description": "The provider's answer is unknown (timeout). The call is saved and recovery finishes it; the body shows outcome=unknown.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Payment"
-        }
-       }
-      }
-     },
-     "402": {
-      "description": "The provider declined.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "409": {
-      "description": "invalid_state, reference_in_use or request_in_progress.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "422": {
-      "description": "The request is not valid, or idempotency_key_reused, or refund_exceeds_captured.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/payments/{id}/refunds": {
-   "post": {
-    "operationId": "refunds.create",
-    "summary": "Refund part or all of what is still refundable. The amount is reserved at once, so refunds can never exceed what was captured.",
-    "x-route": "POST /v1/payments/{id}/refunds",
-    "tags": [
-     "refunds"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     },
-     {
-      "name": "Idempotency-Key",
-      "in": "header",
-      "required": true,
-      "schema": {
-       "type": "string",
-       "maxLength": 255
-      },
-      "description": "Any unique text. Scoped to the account, kept 7 days (never while the call is still open)."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/CreateRefund"
-       }
-      }
-     }
-    },
-    "responses": {
-     "201": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Refund"
-        }
-       }
-      }
-     },
-     "202": {
-      "description": "The provider's answer is unknown (timeout). The call is saved and recovery finishes it; the body shows outcome=unknown.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Payment"
-        }
-       }
-      }
-     },
-     "402": {
-      "description": "The provider declined.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "409": {
-      "description": "invalid_state, reference_in_use or request_in_progress.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "422": {
-      "description": "The request is not valid, or idempotency_key_reused, or refund_exceeds_captured.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   },
-   "get": {
-    "operationId": "refunds.list",
-    "summary": "Refunds of one payment.",
-    "x-route": "GET /v1/payments/{id}/refunds",
-    "tags": [
-     "refunds"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     },
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/refunds/{id}": {
-   "get": {
-    "operationId": "refunds.get",
-    "summary": "One refund.",
-    "x-route": "GET /v1/refunds/{id}",
-    "tags": [
-     "refunds"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Refund"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "Not found.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/summary": {
-   "get": {
-    "operationId": "summary",
-    "summary": "Revenue, refunds, success rate and open work for the dashboard overview.",
-    "x-route": "GET /v1/summary",
-    "tags": [
-     "summary"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/ledger/accounts": {
-   "get": {
-    "operationId": "ledger.accounts",
-    "summary": "Ledger accounts and balances.",
-    "x-route": "GET /v1/ledger/accounts",
-    "tags": [
-     "ledger"
-    ],
-    "parameters": [
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/ledger/accounts/{id}/entries": {
-   "get": {
-    "operationId": "ledger.entries",
-    "summary": "Entries of one account.",
-    "x-route": "GET /v1/ledger/accounts/{id}/entries",
-    "tags": [
-     "ledger"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     },
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "Not found.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/ledger/transactions/{id}": {
-   "get": {
-    "operationId": "ledger.tx",
-    "summary": "One ledger transaction.",
-    "x-route": "GET /v1/ledger/transactions/{id}",
-    "tags": [
-     "ledger"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "Not found.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/ledger/trial-balance": {
-   "get": {
-    "operationId": "ledger.trial_balance",
-    "summary": "Every balance, and per currency the sum (always 0).",
-    "x-route": "GET /v1/ledger/trial-balance",
-    "tags": [
-     "ledger"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/ledger/audit": {
-   "post": {
-    "operationId": "ledger.audit",
-    "summary": "Read the whole journal back from disk and check every rule. Expensive: at most one per 30 seconds (429).",
-    "x-route": "POST /v1/ledger/audit",
-    "tags": [
-     "ledger"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "admin",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "429": {
-      "description": "Too soon after the last audit.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/events": {
-   "get": {
-    "operationId": "events.list",
-    "summary": "Inbound provider events as saved. Filter with ?status=.",
-    "x-route": "GET /v1/events",
-    "tags": [
-     "events"
-    ],
-    "parameters": [
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/events/{id}": {
-   "get": {
-    "operationId": "events.get",
-    "summary": "One saved inbound event.",
-    "x-route": "GET /v1/events/{id}",
-    "tags": [
-     "events"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "Not found.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/events/{id}/requeue": {
-   "post": {
-    "operationId": "events.requeue",
-    "summary": "Try a stuck or ignored event again.",
-    "x-route": "POST /v1/events/{id}/requeue",
-    "tags": [
-     "events"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/reviews": {
-   "get": {
-    "operationId": "reviews.list",
-    "summary": "Things a person must look at. ?state=open|resolved|all.",
-    "x-route": "GET /v1/reviews",
-    "tags": [
-     "reviews"
-    ],
-    "parameters": [
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/reviews/{id}/resolve": {
-   "post": {
-    "operationId": "reviews.resolve",
-    "summary": "Mark a review as dealt with; say what you did.",
-    "x-route": "POST /v1/reviews/{id}/resolve",
-    "tags": [
-     "reviews"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/ResolveReview"
-       }
-      }
-     }
-    },
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/intents": {
-   "get": {
-    "operationId": "intents.list",
-    "summary": "Provider calls we started, with their state (?state=pending|stuck|done|failed|accepted|applied).",
-    "x-route": "GET /v1/intents",
-    "tags": [
-     "intents"
-    ],
-    "parameters": [
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/intents/{id}/settle": {
-   "post": {
-    "operationId": "intents.settle",
-    "summary": "Say how a stuck call ended (done or failed).",
-    "x-route": "POST /v1/intents/{id}/settle",
-    "tags": [
-     "intents"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "admin",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/SettleIntent"
-       }
-      }
-     }
-    },
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/endpoints": {
-   "get": {
-    "operationId": "endpoints.list",
-    "summary": "Outgoing webhook endpoints (secrets are never shown).",
-    "x-route": "GET /v1/endpoints",
-    "tags": [
-     "endpoints"
-    ],
-    "parameters": [
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   },
-   "post": {
-    "operationId": "endpoints.create",
-    "summary": "Register an outgoing webhook endpoint. Internal addresses are refused.",
-    "x-route": "POST /v1/endpoints",
-    "tags": [
-     "endpoints"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "admin",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/CreateEndpoint"
-       }
-      }
-     }
-    },
-    "responses": {
-     "201": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/endpoints/{id}/enable": {
-   "post": {
-    "operationId": "endpoints.enable",
-    "summary": "Enable an endpoint.",
-    "x-route": "POST /v1/endpoints/{id}/enable",
-    "tags": [
-     "endpoints"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "admin",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/endpoints/{id}/disable": {
-   "post": {
-    "operationId": "endpoints.disable",
-    "summary": "Disable an endpoint.",
-    "x-route": "POST /v1/endpoints/{id}/disable",
-    "tags": [
-     "endpoints"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "admin",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/outbox": {
-   "get": {
-    "operationId": "outbox.list",
-    "summary": "Outgoing webhook messages. ?state=pending|delivered|dead.",
-    "x-route": "GET /v1/outbox",
-    "tags": [
-     "outbox"
-    ],
-    "parameters": [
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/dead-letters": {
-   "get": {
-    "operationId": "dead_letters.list",
-    "summary": "Outgoing messages that could not be delivered.",
-    "x-route": "GET /v1/dead-letters",
-    "tags": [
-     "dead-letters"
-    ],
-    "parameters": [
-     {
-      "name": "limit",
-      "in": "query",
-      "schema": {
-       "type": "integer",
-       "minimum": 1,
-       "maximum": 200,
-       "default": 50
-      }
-     },
-     {
-      "name": "cursor",
-      "in": "query",
-      "schema": {
-       "type": "string"
-      },
-      "description": "Opaque; only valid for the listing it came from."
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Page"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/dead-letters/{event_id}/replay": {
-   "post": {
-    "operationId": "dead_letters.replay",
-    "summary": "Send a dead or delivered message again with the same event id.",
-    "x-route": "POST /v1/dead-letters/{event_id}/replay",
-    "tags": [
-     "dead-letters"
-    ],
-    "parameters": [
-     {
-      "name": "event_id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/jobs": {
-   "get": {
-    "operationId": "jobs",
-    "summary": "Last run of each background job.",
-    "x-route": "GET /v1/jobs",
-    "tags": [
-     "jobs"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "read",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/keys": {
-   "get": {
-    "operationId": "keys.list",
-    "summary": "API keys (hashes are never shown).",
-    "x-route": "GET /v1/keys",
-    "tags": [
-     "keys"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "admin",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   },
-   "post": {
-    "operationId": "keys.create",
-    "summary": "Create an API key; the token is shown once.",
-    "x-route": "POST /v1/keys",
-    "tags": [
-     "keys"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "admin",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/CreateKey"
-       }
-      }
-     }
-    },
-    "responses": {
-     "201": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/keys/{id}": {
-   "delete": {
-    "operationId": "keys.revoke",
-    "summary": "Revoke an API key.",
-    "x-route": "DELETE /v1/keys/{id}",
-    "tags": [
-     "keys"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "admin",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/webhooks/sim": {
-   "post": {
-    "operationId": "webhooks.sim",
-    "summary": "Inbound webhook from the simulator (signature header instead of an API key).",
-    "x-route": "POST /webhooks/sim",
-    "tags": [
-     "webhooks"
-    ],
-    "security": [],
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "The signature or body could not be verified.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/sim/scenarios": {
-   "post": {
-    "operationId": "sim.scenarios",
-    "summary": "Set what happens to the NEXT payment (simulator only).",
-    "x-route": "POST /v1/sim/scenarios",
-    "tags": [
-     "sim"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/SimScenario"
-       }
-      }
-     }
-    },
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/sim/advance": {
-   "post": {
-    "operationId": "sim.advance",
-    "summary": "Move the simulator's clock.",
-    "x-route": "POST /v1/sim/advance",
-    "tags": [
-     "sim"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/SimAdvance"
-       }
-      }
-     }
-    },
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/sim/mix": {
-   "post": {
-    "operationId": "sim.mix",
-    "summary": "Random failure mix in whole percent.",
-    "x-route": "POST /v1/sim/mix",
-    "tags": [
-     "sim"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/SimMix"
-       }
-      }
-     }
-    },
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/sim/disputes": {
-   "post": {
-    "operationId": "sim.disputes",
-    "summary": "Open a dispute on a payment.",
-    "x-route": "POST /v1/sim/disputes",
-    "tags": [
-     "sim"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/SimDispute"
-       }
-      }
-     }
-    },
-    "responses": {
-     "201": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/sim/disputes/{id}/resolve": {
-   "post": {
-    "operationId": "sim.dispute_resolve",
-    "summary": "Resolve a dispute (won or lost).",
-    "x-route": "POST /v1/sim/disputes/{id}/resolve",
-    "tags": [
-     "sim"
-    ],
-    "parameters": [
-     {
-      "name": "id",
-      "in": "path",
-      "required": true,
-      "schema": {
-       "type": "string"
-      }
-     }
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "requestBody": {
-     "required": true,
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/SimResolve"
-       }
-      }
-     }
-    },
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "Bad JSON, bad cursor or missing Idempotency-Key.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  },
-  "/v1/sim/deliver": {
-   "post": {
-    "operationId": "sim.deliver",
-    "summary": "Push the simulator's due webhooks through the real webhook path now.",
-    "x-route": "POST /v1/sim/deliver",
-    "tags": [
-     "sim"
-    ],
-    "security": [
-     {
-      "bearerAuth": []
-     }
-    ],
-    "x-scope": "write",
-    "responses": {
-     "200": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "Missing or wrong API key. Live keys are never accepted.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "The key's scope is too low.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
-        }
-       }
-      }
-     }
-    }
-   }
-  }
- },
- "components": {
-  "securitySchemes": {
-   "bearerAuth": {
-    "type": "http",
-    "scheme": "bearer",
-    "description": "bp_test_... keys only. Only a hash is stored."
-   }
-  },
-  "schemas": {
-   "Error": {
-    "type": "object",
-    "properties": {
-     "error": {
-      "type": "object",
-      "properties": {
-       "code": {
-        "type": "string",
-        "enum": [
-         "unauthorized",
-         "forbidden",
-         "not_found",
-         "method_not_allowed",
-         "bad_request",
-         "validation_failed",
-         "payload_too_large",
-         "unsupported_media_type",
-         "idempotency_key_required",
-         "idempotency_key_reused",
-         "request_in_progress",
-         "payment_declined",
-         "invalid_state",
-         "refund_exceeds_captured",
-         "reference_in_use",
-         "provider_unavailable",
-         "provider_not_configured",
-         "outcome_unknown",
-         "rate_limited",
-         "busy",
-         "unavailable",
-         "sim_only",
-         "internal"
-        ]
-       },
-       "message": {
-        "type": "string"
-       },
-       "request_id": {
-        "type": "string"
-       }
-      }
-     }
-    }
-   },
-   "Page": {
-    "type": "object",
-    "properties": {
-     "data": {
-      "type": "array",
-      "items": {
-       "type": "object"
-      }
-     },
-     "has_more": {
-      "type": "boolean"
-     },
-     "next_cursor": {
-      "type": "string",
-      "nullable": true
-     }
-    }
-   },
-   "Payment": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "type": "string",
-      "description": "Ours: bpay_..."
-     },
-     "object": {
-      "type": "string"
-     },
-     "provider": {
-      "type": "string"
-     },
-     "provider_id": {
-      "type": "string"
-     },
-     "reference": {
-      "type": "string"
-     },
-     "amount": {
-      "type": "integer"
-     },
-     "currency": {
-      "type": "string"
-     },
-     "state": {
-      "type": "string"
-     },
-     "captured": {
-      "type": "integer"
-     },
-     "refunded": {
-      "type": "integer"
-     },
-     "refundable": {
-      "type": "integer"
-     },
-     "outcome": {
-      "type": "string",
-      "description": "accepted | unknown (only on write answers)"
-     }
-    }
-   },
-   "Refund": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "type": "string",
-      "description": "bref_..."
-     },
-     "payment_id": {
-      "type": "string"
-     },
-     "amount": {
-      "type": "integer"
-     },
-     "state": {
-      "type": "string"
-     },
-     "outcome": {
-      "type": "string"
-     }
-    }
-   },
-   "CreatePayment": {
-    "type": "object",
-    "required": [
-     "amount"
-    ],
-    "properties": {
-     "amount": {
-      "type": "integer",
-      "minimum": 1
-     },
-     "currency": {
-      "type": "string",
-      "enum": [
-       "INR",
-       "USD"
-      ]
-     },
-     "reference": {
-      "type": "string"
-     },
-     "method": {
-      "type": "string"
-     },
-     "auto_capture": {
-      "type": "boolean"
-     },
-     "description": {
-      "type": "string"
-     },
-     "provider": {
-      "type": "string"
-     }
-    }
-   },
-   "CreateRefund": {
-    "type": "object",
-    "properties": {
-     "amount": {
-      "type": "integer"
-     },
-     "reference": {
-      "type": "string"
-     }
-    }
-   },
-   "CaptureRequest": {
-    "type": "object",
-    "properties": {
-     "amount": {
-      "type": "integer"
-     }
-    }
-   },
-   "ResolveReview": {
-    "type": "object",
-    "required": [
-     "how"
-    ],
-    "properties": {
-     "how": {
-      "type": "string"
-     }
-    }
-   },
-   "SettleIntent": {
-    "type": "object",
-    "required": [
-     "state"
-    ],
-    "properties": {
-     "state": {
-      "type": "string",
-      "enum": [
-       "done",
-       "failed"
-      ]
-     }
-    }
-   },
-   "CreateEndpoint": {
-    "type": "object",
-    "required": [
-     "id",
-     "url",
-     "secret"
-    ],
-    "properties": {
-     "id": {
-      "type": "string"
-     },
-     "url": {
-      "type": "string"
-     },
-     "secret": {
-      "type": "string"
-     },
-     "filter": {
-      "type": "string"
-     }
-    }
-   },
-   "CreateKey": {
-    "type": "object",
-    "properties": {
-     "scope": {
-      "type": "string",
-      "enum": [
-       "read",
-       "write",
-       "admin"
-      ]
-     },
-     "label": {
-      "type": "string"
-     }
-    }
-   },
-   "SimScenario": {
-    "type": "object",
-    "properties": {
-     "scenario": {
-      "type": "string"
-     },
-     "refund": {
-      "type": "string"
-     },
-     "delivery": {
-      "type": "string"
-     },
-     "after_seconds": {
-      "type": "integer"
-     }
-    }
-   },
-   "SimAdvance": {
-    "type": "object",
-    "properties": {
-     "seconds": {
-      "type": "integer"
-     }
-    }
-   },
-   "SimMix": {
-    "type": "object",
-    "properties": {
-     "decline": {
-      "type": "integer"
-     },
-     "insufficient": {
-      "type": "integer"
-     },
-     "timeout": {
-      "type": "integer"
-     },
-     "delayed": {
-      "type": "integer"
-     }
-    }
-   },
-   "SimDispute": {
-    "type": "object",
-    "properties": {
-     "payment_id": {
-      "type": "string"
-     },
-     "amount": {
-      "type": "integer"
-     }
-    }
-   },
-   "SimResolve": {
-    "type": "object",
-    "properties": {
-     "won": {
-      "type": "boolean"
-     }
-    }
-   }
-  }
- }
 }

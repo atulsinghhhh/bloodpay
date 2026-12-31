@@ -6,11 +6,13 @@ namespace server
 pub struct Settings {
     /// The OpenAPI text served at /v1/openapi.json ("" = not available).
     openapi: str
+    /// Demo mode: the one-time sign-in link (/ui/enter) exists only when this is true.
+    demo: bool
     /// Seconds between two audits (an audit reads the whole journal back from disk).
     audit_gap: u64
 }
 
-pub fn Settings.standard() -> Settings { Settings { openapi: "", audit_gap: 30 } }
+pub fn Settings.standard() -> Settings { Settings { openapi: "", demo: false, audit_gap: 30 } }
 
 priv fn page_args(c: Ctx, listing: str) -> (i64, u64) fails { ApiError } {
     let limit = match limit_of(c.query) {
@@ -43,11 +45,14 @@ priv fn parse_idem_id(s: str, prefix: str) -> Option<i64> {
 
 // ── webhooks in ──────────────────────────────────────────────────────────────
 
+pub fn sim_headers(signature: str) -> Vec<providers.Header> {
+    [providers.Header { name: sim.SIGNATURE_HEADER, value: signature.clone() }].to_vec()
+}
+
 /// Verify (by the provider's rules), store and apply one inbound webhook. The answer is 2xx only after the
 /// Hub committed (also for duplicates, ignored and unrecognized events, which are stored).
-pub fn ingest(provider: str, signature: str, body: Vec<u8>, now: u64) -> Resp needs { Lane, sim.Worlds } fails { ApiError } {
-    let hs: Vec<providers.Header> = [providers.Header { name: sim.SIGNATURE_HEADER, value: signature.clone() }].to_vec()
-    let parsed = match p_parse(provider, providers.WebhookRequest { headers: hs, body: body.clone(), now }) {
+pub fn ingest(provider: str, hs: Vec<providers.Header>, body: Vec<u8>, now: u64) -> Resp needs { Lane, sim.Worlds, Ext } fails { ApiError } {
+    let parsed = match p_parse(provider, providers.WebhookRequest { headers: hs.clone(), body: body.clone(), now }) {
         .Ok(x) => x.clone()
         .Err(e) => {
             if e.kind == providers.ErrorKind.BadWebhook { fail ApiError.new(400, "bad_request", "the webhook could not be verified") }
@@ -83,20 +88,20 @@ priv fn secs(o: std.json.Cursor, key: str, default: u64) -> u64 fails { ApiError
 }
 
 /// Push every webhook the simulator has due through the real webhook path. Returns how many.
-pub fn sim_pump(now: u64) -> u64 needs { Lane, sim.Worlds } fails { ApiError } {
+pub fn sim_pump(now: u64) -> u64 needs { Lane, sim.Worlds, Ext } fails { ApiError } {
     let hooks = match sim_exec(sim.Cmd.Poll)? {
         .Webhooks { hooks } => hooks.clone()
         _ => fail err_internal()
     }
     let n: u64 = 0
     for h in hooks {
-        ingest("sim", h.signature, std.bytes.of_str(h.body), now)?
+        ingest("sim", sim_headers(h.signature), std.bytes.of_str(h.body), now)?
         n += 1
     }
     n
 }
 
-priv fn sim_route(c: Ctx, name: str, now: u64) -> Resp needs { Lane, sim.Worlds } fails { ApiError } {
+priv fn sim_route(c: Ctx, name: str, now: u64) -> Resp needs { Lane, sim.Worlds, Ext } fails { ApiError } {
     let o = body_object(c)?
     if name == "sim.scenarios" {
         let s = f_str(o, "scenario")?
@@ -224,14 +229,14 @@ priv fn payment_get(c: Ctx) -> Resp needs { Lane } fails { ApiError } {
 }
 
 /// The whole API. Never fails: an error becomes the error response.
-pub fn handle_ctx(c: Ctx, settings: Settings, now: u64) -> Resp needs { Lane, sim.Worlds, std.sys.Random } {
+pub fn handle_ctx(c: Ctx, settings: Settings, now: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } {
     match try { route(c, settings, now)? } {
         .Ok(r) => r.with("X-Request-Id", "req_${c.request_id}")
         .Err(e) => error_resp(e, c.request_id).with("X-Request-Id", "req_${c.request_id}")
     }
 }
 
-priv fn route(c: Ctx, settings: Settings, now: u64) -> Resp needs { Lane, sim.Worlds, std.sys.Random } fails { ApiError } {
+priv fn route(c: Ctx, settings: Settings, now: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
     let table = route_table()
     if c.route == 0 || c.route.to_u64() > table.len() { fail err_not_found("route") }
     let rt = table[c.route.to_u64() - 1].clone()
@@ -251,11 +256,33 @@ priv fn route(c: Ctx, settings: Settings, now: u64) -> Resp needs { Lane, sim.Wo
         if settings.openapi == "" { fail err_not_found("the OpenAPI file") }
         return Resp.json(200, settings.openapi)
     }
-    if name == "webhooks.sim" { return ingest("sim", c.signature, c.body, now)? }
+    if name == "webhooks.sim" { return ingest("sim", sim_headers(c.signature), c.body, now)? }
+    if name == "webhooks.stripe" { return ingest("stripe", [providers.Header { name: "stripe-signature", value: c.stripe_sig.clone() }].to_vec(), c.body, now)? }
+    if name == "webhooks.razorpay" {
+        let hs: Vec<providers.Header> = [providers.Header { name: "x-razorpay-signature", value: c.rzp_sig.clone() }, providers.Header { name: "x-razorpay-event-id", value: c.rzp_event.clone() }].to_vec()
+        return ingest("razorpay", hs, c.body, now)?
+    }
+    if rt.ui { return ui_route(c, rt, settings, now)? }
     let w = authenticate(c)?
     need(w, rt.auth)?
+    api_dispatch(c, rt, w, settings, now)?
+}
+
+/// The handlers shared by the API (API key) and its dashboard twins (session).
+pub fn api_dispatch(c: Ctx, rt: Route, w: Who, settings: Settings, now: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
+    let name = rt.name.clone()
     let path = rt.path.clone()
     if name == "payments.create" { return create_payment(c, w, path, now)? }
+    if name == "changes" { return ok(lane_text(Cmd.Read { what: "changes", a: "", after: 0, limit: 1 })?) }
+    if name == "summary.series" {
+        let cur = query_param(c.query, "currency") ?? "INR"
+        let days = parse_u(query_param(c.query, "days") ?? "30") ?? 30
+        if (cur != "INR" && cur != "USD") || days < 1 || days > 366 { fail err_bad("currency must be INR or USD and days between 1 and 366") }
+        return ok(lane_text(Cmd.Read { what: "series", a: "${cur}|${days}|${now}", after: 0, limit: 1 })?)
+    }
+    if name == "payments.timeline" { return ok(lane_text(Cmd.Read { what: "timeline", a: param(c, 0)?, after: 0, limit: 1 })?) }
+    if name == "payments.ledger" { return ok(lane_text(Cmd.Read { what: "pledger", a: param(c, 0)?, after: 0, limit: 1 })?) }
+    if name.starts_with("shop.") { return shop_route(c, w, rt, now)? }
     if name == "payments.list" { return read_list(c, "payments", query_param(c.query, "state") ?? "")? }
     if name == "payments.get" { return payment_get(c)? }
     if name == "payments.capture" { return change_payment(c, w, "/v1/payments/${param(c, 0)?}/capture", "capture", param(c, 0)?, now)? }
@@ -269,10 +296,11 @@ priv fn route(c: Ctx, settings: Settings, now: u64) -> Resp needs { Lane, sim.Wo
     if name == "summary" { return ok(lane_text(Cmd.Read { what: "summary", a: "", after: 0, limit: 1 })?) }
     if name == "ledger.accounts" { return read_list(c, "accounts", "")? }
     if name == "ledger.entries" { return read_list(c, "entries", param(c, 0)?)? }
+    if name == "ledger.txs" { return read_list(c, "txs", "${query_param(c.query, "account") ?? ""}|${query_param(c.query, "payment") ?? ""}")? }
     if name == "ledger.tx" { return ok(lane_text(Cmd.Read { what: "tx", a: param(c, 0)?, after: 0, limit: 1 })?) }
     if name == "ledger.trial_balance" { return ok(lane_text(Cmd.Read { what: "trial_balance", a: "", after: 0, limit: 1 })?) }
     if name == "ledger.audit" { return audit_route(w, now, settings)? }
-    if name == "events.list" { return read_list(c, "events", query_param(c.query, "status") ?? "")? }
+    if name == "events.list" { return read_list(c, "events", "${query_param(c.query, "status") ?? ""}|${query_param(c.query, "payment_id") ?? ""}")? }
     if name == "events.get" { return ok(lane_text(Cmd.Read { what: "event", a: param(c, 0)?, after: 0, limit: 1 })?) }
     if name == "events.requeue" {
         let rows = rows_of(Cmd.Query { sql: "SELECT provider, event_id FROM events_in WHERE ord = ?", params: [int(parse_i(param(c, 0)?) ?? 0)].to_vec() })?

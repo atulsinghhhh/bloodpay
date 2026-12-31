@@ -14,6 +14,16 @@ pub struct Ctx {
     host: str
     request_id: u64
     signature: str
+    /// Browser sessions (dashboard): the Cookie header, the X-CSRF-Token header, Origin and Sec-Fetch-Site.
+    cookie: str = ""
+    csrf_token: str = ""
+    origin: str = ""
+    fetch_site: str = ""
+    if_none_match: str = ""
+    /// Provider webhook headers (Stripe-Signature, X-Razorpay-Signature, X-Razorpay-Event-Id).
+    stripe_sig: str = ""
+    rzp_sig: str = ""
+    rzp_event: str = ""
 }
 
 /// Who is calling: the API key's id, its scope and the ACCOUNT it belongs to.
@@ -119,8 +129,11 @@ pub fn key_hash(token: str) -> [u8; 32] { std.crypto.sha256(std.bytes.of_str(tok
 pub fn authenticate(c: Ctx) -> Who needs { Lane } fails { ApiError } {
     let h = c.authorization.clone()
     if !h.starts_with("Bearer ") { fail err_unauthorized() }
-    let token = h[7..h.len()].clone()
-    if token.contains("_live_") { fail ApiError.new(401, "unauthorized", "live keys are never accepted: this server is test mode only") }
+    who_of_token(h[7..h.len()].clone())?
+}
+
+/// The caller an API key belongs to. Only the key's SHA-256 is ever looked up.
+pub fn who_of_token(token: str) -> Who needs { Lane } fails { ApiError } {    if token.contains("_live_") { fail ApiError.new(401, "unauthorized", "live keys are never accepted: this server is test mode only") }
     if !token.starts_with("bp_test_") || token.len() > 200 { fail err_unauthorized() }
     let sha = key_hash(token)
     let rows = rows_of(Cmd.Query { sql: "SELECT id, scope, account, sha FROM api_keys WHERE sha = ? AND revoked_at = 0", params: [ledger_store.Param.Blob { v: sha.to_vec() }].to_vec() })?

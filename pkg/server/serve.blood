@@ -11,7 +11,7 @@ pub fn ServeCfg.standard(port: u16) -> ServeCfg {
 }
 
 /// Seconds-resolution timer loop. Stops when `stop` is notified (checked every half second).
-priv fn timer_loop(cfg: ServeCfg, stop: std.sync.WaitFlag, done: std.sync.Atomic<u8>) -> () needs { Lane, sim.Worlds, provider_http.Http, crypto.Crypto, std.sys.Clock } {
+priv fn timer_loop(cfg: ServeCfg, stop: std.sync.WaitFlag, done: std.sync.Atomic<u8>) -> () needs { Lane, sim.Worlds, Ext, provider_http.Http, crypto.Crypto, std.sys.Clock } {
     let clocks = Clocks.new()
     while done.load(std.sync.Ordering.Acquire) == 0u8 {
         run_due_jobs(mut clocks, cfg.intervals, cfg.policy, now_secs())
@@ -37,7 +37,7 @@ priv fn signal_loop(handle: http.ServerHandle, done: std.sync.Atomic<u8>) -> () 
 }
 
 /// Serve until a signal arrives; prints the address it bound.
-pub fn serve(cfg: ServeCfg, settings: Settings) -> () needs { Lane, sim.Worlds, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, provider_http.Http, crypto.Crypto, std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+pub fn serve(cfg: ServeCfg, settings: Settings) -> () needs { Lane, sim.Worlds, Ext, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, provider_http.Http, crypto.Crypto, std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
     let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: cfg.max_in_flight, retry_after_secs: Option.Some(2) }, workers: cfg.workers, max_response_bytes: 0 })?
     defer pool.release()
     let done = std.sync.Atomic.new<u8>(0u8)

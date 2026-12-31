@@ -36,7 +36,7 @@ priv fn currency_of(it: events.Intent) -> money.Currency {
 }
 
 /// Make the call an intent describes (with its saved provider key). No lock is held.
-pub fn perform(it: events.Intent) -> Result<CallOk, providers.ProviderError> needs { sim.Worlds } {
+pub fn perform(it: events.Intent) -> Result<CallOk, providers.ProviderError> needs { sim.Worlds, Ext } {
     let pid = field(it, "provider_id")
     if it.kind == "create" {
         let req = providers.CreateRequest { reference: it.reference.clone(), amount: it.amount, currency: currency_of(it), method: providers.Method.parse(field(it, "method")), auto_capture: field(it, "auto") == "1", description: field(it, "description") }
@@ -103,10 +103,43 @@ pub fn settle(it: events.Intent, r: Result<CallOk, providers.ProviderError>, now
             }
             let ae = from_provider(e)
             let rr = error_resp(ae, request_id)
-            lane(Cmd.Fail { id: it.id, error: "${e.code}", now, resp: .Some(events.IdemResp { status: rr.status.to_i64(), body: std.bytes.of_str(rr.body) }) })?
+            let declined = e.kind == providers.ErrorKind.Declined || e.kind == providers.ErrorKind.InsufficientFunds
+            lane(Cmd.Fail { id: it.id, error: if declined { "declined:${e.code}" } else { e.code.clone() }, now, resp: .Some(events.IdemResp { status: rr.status.to_i64(), body: std.bytes.of_str(rr.body) }) })?
+            // a declined payment is FAILED, not "created": record that as an event, through the same state machine
+            if declined { local_failures(now)? }
+            // the payment exists (failed): tell the client which one
+            if it.kind == "create" { return Resp.json(rr.status, with_field(with_field(rr.body, "payment_id", q(it.payment)), "reference", q(it.reference))) }
             rr
         }
     }
+}
+
+/// For every create call the provider DECLINED, make sure the payment has its `payment.failed` event (a local
+/// event with a stable id, so doing it twice is harmless). Run right after a decline and again by the recovery
+/// job, so a crash between the two leaves nothing "created" forever.
+pub fn local_failures(now: u64) -> u64 needs { Lane } fails { ApiError } {
+    // (two plain queries: the embedded SQL engine does not run a correlated NOT EXISTS over two columns)
+    let all = rows_of(Cmd.Query { sql: "SELECT id, provider, payment, reference, currency, error FROM intents WHERE kind = 'create' AND state = 'failed' AND error LIKE 'declined:%'", params: no_params() })?
+    let have = rows_of(Cmd.Query { sql: "SELECT event_id FROM events_in WHERE event_id LIKE 'local:failed:%'", params: no_params() })?
+    let rows: Vec<Vec<ledger_store.Param>> = []
+    for r in all {
+        let want = "local:failed:${cell_int(r, 0)}"
+        let found = false
+        for h in have { if cell_text(h, 0) == want { found = true } }
+        if !found { rows.push(r.clone()) }
+    }
+    let n: u64 = 0
+    for r in rows {
+        let cur = match try { money.Currency.from_code(cell_text(r, 4))? } {
+            .Ok(c) => c
+            .Err(_) => money.Currency.INR
+        }
+        let code = cell_text(r, 5)
+        let ev = providers.Event { id: "local:failed:${cell_int(r, 0)}", provider: cell_text(r, 1), kind: .PaymentFailed, payment_id: cell_text(r, 2), refund_id: "", dispute_id: "", amount: 0, currency: cur, occurred_at: now, code: if code.len() > 9 { code[9..code.len()].clone() } else { "declined" }, attempt_id: "", reference: cell_text(r, 3), mode: mode.Mode.Test }
+        lane(Cmd.Receive { ev, raw: std.bytes.of_str("local: the provider declined the create call (${code})"), now })?
+        n += 1
+    }
+    n
 }
 
 // ── the idempotency check shared by every money-moving POST ─────────────────
@@ -148,9 +181,9 @@ priv fn new_payment_id() -> str needs { std.sys.Random } fails { ApiError } {
 
 priv fn provider_key(id: str, now: u64) -> str { providers.new_key(now, id) }
 
-pub struct CreateIn { amount: i64, currency: money.Currency, reference: str, method: str, auto: bool, description: str, provider: str }
+pub struct CreateIn { amount: i64, currency: money.Currency, reference: str, method: str, auto: bool, description: str, provider: str, customer_name: str, customer_email: str }
 
-pub fn parse_create(c: Ctx) -> CreateIn fails { ApiError } {
+pub fn parse_create(c: Ctx) -> CreateIn needs { Ext } fails { ApiError } {
     let o = body_object(c)?
     let amount = f_int(o, "amount")? ?? fail err_invalid("amount is required (a whole number of minor units, e.g. 49900 for INR 499.00)")
     if amount < 1 || amount > 100000000000 { fail err_invalid("amount must be between 1 and 100000000000") }
@@ -163,12 +196,16 @@ pub fn parse_create(c: Ctx) -> CreateIn fails { ApiError } {
     if method != "card" && method != "upi" && method != "netbanking" && method != "wallet" && method != "other" { fail err_invalid("method must be card, upi, netbanking, wallet or other") }
     let description = f_str(o, "description")? ?? ""
     if !plain_text_ok(description, 200) { fail err_invalid("description must be plain text up to 200 bytes") }
+    let customer_name = f_str(o, "customer_name")? ?? ""
+    if !plain_text_ok(customer_name, 100) { fail err_invalid("customer_name must be plain text up to 100 bytes") }
+    let customer_email = f_str(o, "customer_email")? ?? ""
+    if !plain_text_ok(customer_email, 120) { fail err_invalid("customer_email must be plain text up to 120 bytes") }
     let provider = f_str(o, "provider")? ?? "sim"
     if !provider_ok(provider) { fail ApiError.new(422, "provider_not_configured", "provider ${provider} is not configured on this server (only sim is available)") }
-    CreateIn { amount, currency, reference, method, auto: f_bool(o, "auto_capture")? ?? true, description, provider }
+    CreateIn { amount, currency, reference, method, auto: f_bool(o, "auto_capture")? ?? true, description, provider, customer_name, customer_email }
 }
 
-pub fn create_payment(c: Ctx, w: Who, path: str, now: u64) -> Resp needs { Lane, sim.Worlds, std.sys.Random } fails { ApiError } {
+pub fn create_payment(c: Ctx, w: Who, path: str, now: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
     need(w, "write")?
     let in_ = parse_create(c)?
     let chk = idem_check(c, w, "POST", path)?
@@ -176,14 +213,19 @@ pub fn create_payment(c: Ctx, w: Who, path: str, now: u64) -> Resp needs { Lane,
         .Replay { r } => return r
         .Go { idem } => idem
     }
+    create_core(in_, idem, w, now, c.request_id)?
+}
+
+/// Save the intent, call the provider (no lock), record the answer. `idem` is the already-checked idempotency key.
+pub fn create_core(in_: CreateIn, idem: events.IdemRef, w: Who, now: u64, request_id: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
     let id = new_payment_id()?
     let reference = if in_.reference != "" { in_.reference.clone() } else { id.clone() }
     if lane(Cmd.ReferenceTaken { provider: in_.provider.clone(), reference: reference.clone() })? is .Bool { v } {
         if v { fail ApiError.new(409, "reference_in_use", "a payment with this reference already exists") }
     }
     let skeleton = providers.Payment.new(id, in_.provider, reference, in_.currency, in_.amount, providers.Method.parse(in_.method), in_.auto, now)
-    let ni = events.NewIntent { kind: "create", provider: in_.provider.clone(), payment: id.clone(), reference: reference.clone(), amount: in_.amount, currency: money.Currency.code(in_.currency), provider_key: provider_key(id, now), fp: "create", account: w.account.clone(), request: "{\"method\":${q(in_.method)},\"auto\":${q(if in_.auto { "1" } else { "0" })},\"description\":${q(in_.description)}}" }
-    let iid = match lane(Cmd.Begin { ni, payment: .Some(skeleton), idem: .Some(idem), now })? {
+    let ni = events.NewIntent { kind: "create", provider: in_.provider.clone(), payment: id.clone(), reference: reference.clone(), amount: in_.amount, currency: money.Currency.code(in_.currency), provider_key: provider_key(id, now), fp: "create", account: w.account.clone(), request: "{\"method\":${q(in_.method)},\"auto\":${q(if in_.auto { "1" } else { "0" })},\"description\":${q(in_.description)},\"customer_name\":${q(in_.customer_name)},\"customer_email\":${q(in_.customer_email)}}" }
+    let iid = match lane(Cmd.Begin { ni, payment: .Some(skeleton), idem: .Some(idem.clone()), now })? {
         .Id { v } => v
         _ => fail err_internal()
     }
@@ -192,11 +234,11 @@ pub fn create_payment(c: Ctx, w: Who, path: str, now: u64) -> Resp needs { Lane,
         _ => fail err_internal()
     }
     // the provider is called here, with no lock held
-    settle(it, perform(it), now, c.request_id)?
+    settle(it, perform(it), now, request_id)?
 }
 
 /// capture / cancel / refund of an existing payment.
-pub fn change_payment(c: Ctx, w: Who, path: str, kind: str, payment: str, now: u64) -> Resp needs { Lane, sim.Worlds, std.sys.Random } fails { ApiError } {
+pub fn change_payment(c: Ctx, w: Who, path: str, kind: str, payment: str, now: u64) -> Resp needs { Lane, sim.Worlds, Ext, std.sys.Random } fails { ApiError } {
     need(w, "write")?
     let o = if c.body.len() > 0 { body_object(c)? } else { provider_http.json_object(std.bytes.of_str("{}").view_of(), false) ?? fail err_internal() }
     let chk = idem_check(c, w, "POST", path)?
